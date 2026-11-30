@@ -556,12 +556,34 @@ class SnipeTest(unittest.TestCase):
             task.cancel()
             nethttp.http_net("api.predict.fun")["limits"] = ""
         run(go())
-        # off by default, and never past SNIPE_SHARE of the budget
+        # off by default; a burst never past SNIPE_SHARE of a minute's budget (220 a minute: 110 reads in its 14.5 s)
         self.assertIsNone(make_taker(START)[0].snipe_every())
         every = make_taker(START, RULE_SNIPE_MS="20", PREDICT_RATE_PER_MIN="220")[0].snipe_every()
-        self.assertAlmostEqual(every, 60 / (T.SNIPE_SHARE * 220))
+        self.assertAlmostEqual(every, 14.5 / (T.SNIPE_SHARE * 220))
+        # a 2000 key at 1800 a minute: 20 ms, as asked (900 reads would fit; 725 are taken)
+        self.assertEqual(make_taker(START, RULE_SNIPE_MS="20", PREDICT_RATE_PER_MIN="1800")[0].snipe_every(), 0.02)
         with self.assertRaises(ValueError):
             make_taker(START, RULE_SNIPE_MS="5")
+
+    def test_the_snipe_reads_go_through_the_main_key_and_wait_while_it_cools(self) -> None:
+        async def go() -> tuple:
+            taker, api, _stream, _clock = await at_the_moment(2_000, RULE_SNIPE_MS="20", PREDICT_RATE_PER_MIN="1800")
+            task = asyncio.create_task(taker.verify_loop())
+            await asyncio.sleep(0.2)
+            burst = getattr(api, "bursts", 0)
+            # the main key cooling, a spare free (no pause for the other requests): the burst waits for the main key
+            api.main_until = time.monotonic() + 30
+            await asyncio.sleep(0.03)
+            held = taker.snipes
+            await asyncio.sleep(0.1)
+            out = (burst, taker.snipes - held, taker.cooling() <= 0, taker.fast_line(taker.now()))
+            task.cancel()
+            return out
+        burst, more, free, line = run(go())
+        self.assertTrue(burst >= 6, f"{burst} reads through the main key alone (orderbook_burst)")
+        self.assertEqual(more, 0)
+        self.assertTrue(free)
+        self.assertIn("主用 Key 限流冷却中，暂停", line)
 
     def test_an_offer_a_rest_read_brings_first_is_bought_and_told_so(self) -> None:
         from ruletaker.predict import predict_levels

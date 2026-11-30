@@ -109,13 +109,15 @@ pub const SPRINT_MS: i64 = 15 * 60_000;
 pub const HOT_BEFORE_MS: i64 = 10_000;
 pub const HOT_AFTER_MS: i64 = 120_000;
 /// RULE_SNIPE_MS's reads: the seconds after a window's makers' moment they run in (most offers recorded showed 2–15 s after
-/// the quarter hour, 7 s the median), at most SNIPE_PARALLEL on their way at once, within SNIPE_SHARE of PREDICT_RATE_PER_MIN,
-/// and only while the key's own budget left this minute (Predict's ratelimit-remaining) stays above SNIPE_RESERVE — an
-/// order never refused for reads spent.
+/// the quarter hour, 7 s the median), at most SNIPE_PARALLEL on their way at once, the whole burst within SNIPE_SHARE of a
+/// minute's budget (PREDICT_RATE_PER_MIN) — the key's limit is a minute's: a burst of 15 s spends from it what it takes,
+/// not the steady pace the other requests keep — through the main key alone (a spare may be another program's too), and
+/// only while that key is free and its budget left this minute (Predict's ratelimit-remaining) stays above SNIPE_RESERVE —
+/// an order never refused for reads spent.
 pub const SNIPE_FROM_MS: i64 = 500;
 pub const SNIPE_UNTIL_MS: i64 = 15_000;
 pub const SNIPE_PARALLEL: usize = 3;
-pub const SNIPE_SHARE: f64 = 0.7;
+pub const SNIPE_SHARE: f64 = 0.5;
 pub const SNIPE_RESERVE: i64 = 300;
 /// The REST reads' own clock: looked at this often while the taker checks every second — a quiet book wakes no turn, and the
 /// reads went no faster than the turns (one a second) before.

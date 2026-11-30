@@ -487,23 +487,55 @@ impl PredictApi {
         };
         push_cap(&mut self.trips.borrow_mut(), (method.to_string(), (mono() - began) * 1000.0), 300);
         self.last_ok.set(mono());
-        let answer: Value = if raw.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&raw).map_err(|_| RemoteError::new("Predict 接口未返回有效 JSON"))?
-        };
-        let ok = match &answer {
-            Value::Object(o) => matches!(o.get("success"), None | Some(Value::Bool(true))),
-            _ => false,
-        };
-        if !ok {
-            let why = if answer.is_object() { http_error_text(&answer) } else { type_name(&answer).to_string() };
-            return Err(RemoteError::new(format!(
-                "Predict 应答不是已确认成功的数据（{method} {}）：{why}",
-                path.split('?').next().unwrap_or(path)
-            )));
+        confirmed(method, path, &raw)
+    }
+
+    /// One read of a market's book through the main key alone, outside the steady pace the other requests keep: RULE_SNIPE_MS's
+    /// burst at the makers' moment. Its pace and Predict's own figure for the key (the taker's snipe_every, SNIPE_RESERVE)
+    /// keep it inside the key's minute; it takes a read's slot as any read does (an order's connection never waits for it),
+    /// and is counted with the others. A 429 cools the main key and is not tried again through a spare — the spares may be
+    /// other programs' too: the burst pauses until the main key is free.
+    pub async fn orderbook_burst(&self, market_id: &str) -> Res<(Vec<Level>, Vec<Level>, i64)> {
+        let left = self.key_cooling(0);
+        if left > 0.0 {
+            return Err(Self::cooling_error(left));
         }
-        Ok(answer)
+        push_cap(&mut self.pacer.borrow_mut().sent, mono(), 4096);
+        self.calls.set(self.calls.get() + 1);
+        let path = format!("/markets/{}/orderbook", quote(market_id));
+        let _read = self.read_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
+        let _slot = self.gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
+        let began = mono();
+        let req = Req {
+            url: format!("{}{path}", self.base),
+            payload: None,
+            timeout: API_TIMEOUT,
+            headers: self.headers_for(0),
+            gate: None,
+            trace: None,
+        };
+        let raw = match self.transport.request(req).await {
+            Ok(raw) => raw,
+            Err(error) => {
+                if error.retry_after > 0 || error.status() == 429 {
+                    // (cooled as send() cools a key: a 429 the main key alone, any other wait asked for every key)
+                    let until = mono() + (error.retry_after as f64).max(Self::BACKOFF_SECONDS);
+                    for (i, b) in self.blocked.borrow_mut().iter_mut().enumerate() {
+                        if i == 0 || error.status() != 429 {
+                            *b = b.max(until);
+                        }
+                    }
+                    if error.status() == 429 {
+                        push_cap(&mut self.limited.borrow_mut(), mono(), 500);
+                        self.pacer.borrow_mut().note_429();
+                    }
+                }
+                return Err(error);
+            }
+        };
+        push_cap(&mut self.trips.borrow_mut(), ("GET".to_string(), (mono() - began) * 1000.0), 300);
+        self.last_ok.set(mono());
+        book_of(confirmed("GET", &path, &raw)?)
     }
 
     async fn send(
@@ -715,17 +747,7 @@ impl PredictApi {
     pub async fn orderbook_stamped(&self, market_id: &str) -> Res<(Vec<Level>, Vec<Level>, i64)> {
         let answer =
             self.call("GET", &format!("/markets/{}/orderbook", quote(market_id)), None, API_TIMEOUT, false, None).await?;
-        let data = answer.get("data").cloned().unwrap_or(answer);
-        let Some(d) = data.as_object().filter(|d| d.contains_key("bids") || d.contains_key("asks")) else {
-            return Err(RemoteError::new("订单簿格式异常"));
-        };
-        let stamp = d.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
-        let stamp = if stamp > 0.0 && stamp <= (crate::util::now_ms() + 60_000) as f64 { stamp as i64 } else { 0 };
-        Ok((
-            predict_levels(d.get("bids").unwrap_or(&Value::Null), true),
-            predict_levels(d.get("asks").unwrap_or(&Value::Null), false),
-            stamp,
-        ))
+        book_of(answer)
     }
 
     /// A rule order's last check: before_send of its hash (None while no taker has put its before_send here).
@@ -873,6 +895,39 @@ pub fn dec_of(v: &Value) -> Option<Decimal> {
         _ => return None,
     };
     Decimal::from_str(&text).ok().or_else(|| Decimal::from_scientific(&text).ok())
+}
+
+/// Predict's answer to a request, parsed — an error unless it is confirmed data (an explicit success=false is a refusal).
+fn confirmed(method: &str, path: &str, raw: &[u8]) -> Res<Value> {
+    let answer: Value =
+        if raw.is_empty() { json!({}) } else { serde_json::from_slice(raw).map_err(|_| RemoteError::new("Predict 接口未返回有效 JSON"))? };
+    let ok = match &answer {
+        Value::Object(o) => matches!(o.get("success"), None | Some(Value::Bool(true))),
+        _ => false,
+    };
+    if !ok {
+        let why = if answer.is_object() { http_error_text(&answer) } else { type_name(&answer).to_string() };
+        return Err(RemoteError::new(format!(
+            "Predict 应答不是已确认成功的数据（{method} {}）：{why}",
+            path.split('?').next().unwrap_or(path)
+        )));
+    }
+    Ok(answer)
+}
+
+/// A book as Predict answers it: its bids, its asks and Predict's own time of it (updateTimestampMs; 0: none stated).
+fn book_of(answer: Value) -> Res<(Vec<Level>, Vec<Level>, i64)> {
+    let data = answer.get("data").cloned().unwrap_or(answer);
+    let Some(d) = data.as_object().filter(|d| d.contains_key("bids") || d.contains_key("asks")) else {
+        return Err(RemoteError::new("订单簿格式异常"));
+    };
+    let stamp = d.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
+    let stamp = if stamp > 0.0 && stamp <= (crate::util::now_ms() + 60_000) as f64 { stamp as i64 } else { 0 };
+    Ok((
+        predict_levels(d.get("bids").unwrap_or(&Value::Null), true),
+        predict_levels(d.get("asks").unwrap_or(&Value::Null), false),
+        stamp,
+    ))
 }
 
 /// [[price, size], ...] or [{price, size}, ...] -> sorted (price, size), empty levels dropped, PREDICT_DEPTH a side.

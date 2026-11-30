@@ -337,7 +337,7 @@ pub struct Config {
     /// key's budget
     pub verify_ms: f64,
     /// RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (ms; 0 = no such burst),
-    /// never above SNIPE_SHARE of the key's budget
+    /// the burst never above SNIPE_SHARE of a minute's budget, through the main key alone
     pub snipe_ms: f64,
     pub max_daily_loss_usd: f64,
     pub state_db: String,

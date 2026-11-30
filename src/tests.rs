@@ -3274,11 +3274,56 @@ fn the_snipe_reads_run_dense_just_after_the_moment_within_the_key_s_budget() {
         crate::sync::sleep(0.1).await;
         assert_eq!(r.me.borrow().snipes, after);
         task.abort();
-        // off by default, and never past SNIPE_SHARE of the budget
+        // off by default; a burst never past SNIPE_SHARE of a minute's budget (220 a minute: 110 reads in its 14.5 s)
         assert_eq!(rig(start(), &[]).me.borrow().snipe_every(), None);
         let every = rig(start(), &[("RULE_SNIPE_MS", "20"), ("PREDICT_RATE_PER_MIN", "220")]).me.borrow().snipe_every();
-        assert!((every.unwrap() - 60.0 / (taker::SNIPE_SHARE * 220.0)).abs() < 1e-9);
+        assert!((every.unwrap() - 14.5 / (taker::SNIPE_SHARE * 220.0)).abs() < 1e-9);
+        // a 2000 key at 1800 a minute: 20 ms, as asked (900 reads would fit; 725 are taken)
+        let every = rig(start(), &[("RULE_SNIPE_MS", "20"), ("PREDICT_RATE_PER_MIN", "1800")]).me.borrow().snipe_every();
+        assert_eq!(every, Some(0.02));
         assert!(Config::from_env(&env_of(&[("RULE_SNIPE_MS", "5")])).is_err());
+    });
+}
+
+#[test]
+fn the_snipe_reads_go_through_the_main_key_alone_outside_the_steady_pace() {
+    run(async {
+        let pairs = [("RULE_SNIPE_MS", "20"), ("PREDICT_RATE_PER_MIN", "1800"), ("RULE_API_KEY_2", "B")];
+        let r = at_the_moment(2_000, &pairs).await;
+        let api = r.me.borrow().api.clone();
+        assert_eq!(api.keys, vec!["k", "B"]);
+        // the other requests' steady pace down to one a minute, none in hand: a read waiting for it would wait a minute
+        {
+            let mut p = api.pacer.borrow_mut();
+            p.per_min = 1.0;
+            p.tokens = 0.0;
+            p.at = crate::util::mono();
+        }
+        let books = || r.api.calls.borrow().iter().filter(|c| c.ends_with("/orderbook")).count();
+        let (snipes, read) = (r.me.borrow().snipes, books());
+        let task = crate::sync::spawn(flow::verify_loop(Rc::downgrade(&r.me)));
+        crate::sync::sleep(0.3).await;
+        let (snipes, read) = (r.me.borrow().snipes - snipes, books() - read);
+        assert!((10..=16).contains(&snipes) && read as i64 + 3 >= snipes as i64, "{snipes} reads asked for, {read} answered in 0.3 s");
+        assert!(api.pacer.borrow().last_minute() >= read, "counted with the other requests");
+        // the main key's budget spent: one 429, the main key cooled — never tried again through the spare (another program's
+        // too, maybe), and no more of them until the main key is free
+        r.api.limited_keys.borrow_mut().insert("k".into());
+        for _ in 0..200 {
+            if api.key_cooling(0) > 0.0 {
+                break;
+            }
+            crate::sync::sleep(0.01).await;
+        }
+        let state = || (api.key_cooling(0), api.key_cooling(1), api.active.get(), api.limited.borrow().len());
+        assert!(api.key_cooling(0) > 0.0 && api.key_cooling(1) <= 0.0, "{:?}", state());
+        let read = books();
+        let held = r.me.borrow().snipes;
+        crate::sync::sleep(0.1).await;
+        assert_eq!((r.me.borrow().snipes, books()), (held, read), "held while the main key cools");
+        assert_eq!(api.active.get(), 0, "the spare not taken up for them: {:?}", state());
+        assert!(r.me.borrow().fast_line(r.me.borrow().now()).contains("主用 Key 限流冷却中，暂停"));
+        task.abort();
     });
 }
 

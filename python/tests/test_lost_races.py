@@ -247,6 +247,50 @@ class SpeedCommandTest(unittest.TestCase):
 
 
 class SpareKeyTest(unittest.TestCase):
+    def test_a_snipe_read_goes_through_the_main_key_alone_outside_the_steady_pace(self) -> None:
+        from ruletaker.predict import PredictApi
+        from ruletaker.util import RemoteError
+        limited: set = set()
+        asked: list = []
+
+        def fake_request(url, payload=None, timeout=15, headers=None, gate=None, trace=None):
+            key = (headers or {}).get("x-api-key")
+            asked.append(key)
+            if key in limited:
+                raise RemoteError("HTTP 429: Rate limit exceeded", 30)  # (refused before anything is done)
+            return b'{"success": true, "data": {"bids": [[0.4, 5]], "asks": [[0.55, 10]], "updateTimestampMs": 1}}'
+
+        async def go() -> list:
+            # the steady pace down to one a minute, none in hand: a read waiting for it would wait a minute
+            api = PredictApi("https://api.predict.fun/v1", "k", None, 1).with_spares(["B"])
+            api.active = 1  # (the other requests on the spare since a 429: these still on the main key)
+            saved = nethttp.request
+            nethttp.request = fake_request
+            try:
+                _bids, asks, _ = await asyncio.wait_for(api.orderbook_burst("1"), 1.0)
+                out = [str(asks[0][0]), asked[:], api.pacer.last_minute()]
+                limited.add("k")  # the main key's budget spent: cooled, never tried again through the spare
+                try:
+                    await api.orderbook_burst("1")
+                    out.append("answered")
+                except RemoteError:
+                    out.append("refused")
+                out += [asked[:], api.key_cooling(0) > 0, api.key_cooling(1) <= 0, api.active]
+                asked.clear()
+                try:
+                    await api.orderbook_burst("1")  # while it cools: not even asked
+                except RemoteError as error:
+                    out.append(str(error))
+                out.append(asked[:])
+            finally:
+                nethttp.request = saved
+            return out
+        out = run(go())
+        self.assertEqual(out[:3], ["0.55", ["k"], 1])
+        self.assertEqual(out[3:8], ["refused", ["k", "k"], True, True, 1])
+        self.assertIn("限流冷却中", out[8])
+        self.assertEqual(out[9], [])
+
     def test_a_429_on_the_key_in_use_sends_the_request_again_through_a_spare(self) -> None:
         from ruletaker.predict import PredictApi
         from ruletaker.util import RemoteError

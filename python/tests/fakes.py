@@ -100,6 +100,16 @@ class FakeApi:
         """``orderbook`` with Predict's stamp on the book (``rest_stamps``; 0: none stated)."""
         return (*await self.orderbook(mid), getattr(self, "rest_stamps", {}).get(mid, 0))
 
+    async def orderbook_burst(self, mid: str) -> tuple:
+        """``orderbook_stamped`` through the main key alone (RULE_SNIPE_MS's reads): the same answer here."""
+        self.bursts = getattr(self, "bursts", 0) + 1
+        return await self.orderbook_stamped(mid)
+
+    def key_cooling(self, k: int) -> float:
+        """Seconds key ``k`` still cools: ``main_until`` the main key's own (a spare free meanwhile), else every key's."""
+        until = max(self.blocked_until, getattr(self, "main_until", 0.0)) if k == 0 else self.blocked_until
+        return until - time.monotonic()
+
     async def orderbook(self, mid: str) -> tuple:
         self.calls.append(("book", mid))
         if self.clock is not None:

@@ -110,10 +110,12 @@ LAG_EVERY_S = 0.1
 SPRINT_MS = 15 * 60_000       # a window sprints from WARM_MS before the makers' moment to this long after it...
 HOT_BEFORE_MS, HOT_AFTER_MS = 10_000, 120_000  # ...and around the moment itself its book is the one read over REST
 # RULE_SNIPE_MS's reads: the seconds after a window's makers' moment they run in (most offers recorded showed 2–15 s after the
-# quarter hour, 7 s the median), at most SNIPE_PARALLEL on their way at once, within SNIPE_SHARE of PREDICT_RATE_PER_MIN, and only
-# while the key's own budget left this minute (Predict's ratelimit-remaining) stays above SNIPE_RESERVE — an order never refused
-# for reads spent
-SNIPE_FROM_MS, SNIPE_UNTIL_MS, SNIPE_PARALLEL, SNIPE_SHARE, SNIPE_RESERVE = 500, 15_000, 3, 0.7, 300
+# quarter hour, 7 s the median), at most SNIPE_PARALLEL on their way at once, the whole burst within SNIPE_SHARE of a minute's
+# budget (PREDICT_RATE_PER_MIN) — the key's limit is a minute's: a burst of 15 s spends from it what it takes, not the steady pace
+# the other requests keep — through the main key alone (a spare may be another program's too), and only while that key is free
+# and its budget left this minute (Predict's ratelimit-remaining) stays above SNIPE_RESERVE — an order never refused for reads
+# spent
+SNIPE_FROM_MS, SNIPE_UNTIL_MS, SNIPE_PARALLEL, SNIPE_SHARE, SNIPE_RESERVE = 500, 15_000, 3, 0.5, 300
 VERIFY_POLL_S = 0.01  # the REST reads' own clock while the taker checks every second (a quiet book wakes no turn)
 ALLOWANCE_MS = 60_000
 ALLOWANCE_UNLIMITED, ALLOWANCE_LONG_MS = 10 ** 40, 3_600_000
@@ -1094,11 +1096,23 @@ class RuleTaker:
         return ""
 
     def snipe_every(self) -> float | None:
-        """How often RULE_SNIPE_MS's reads may run (s), never more than SNIPE_SHARE of the key's budget; None when they are off."""
+        """How often RULE_SNIPE_MS's reads may go out (s): RULE_SNIPE_MS, never so often that one burst (SNIPE_FROM_MS to
+        SNIPE_UNTIL_MS) spends more than SNIPE_SHARE of a minute's budget (PREDICT_RATE_PER_MIN); None when they are off."""
         if self.config.snipe_ms <= 0:
             return None
-        budget = 60 / (SNIPE_SHARE * self.config.rate_per_min) if self.config.rate_per_min > 0 else 0.0
+        burst = (SNIPE_UNTIL_MS - SNIPE_FROM_MS) / 1000
+        budget = burst / (SNIPE_SHARE * self.config.rate_per_min) if self.config.rate_per_min > 0 else 0.0
         return max(self.config.snipe_ms / 1000, budget)
+
+    def snipe_held(self) -> str:
+        """Why RULE_SNIPE_MS's reads are held now ("" when they may go): the main key cooling (they never go through a spare),
+        or its budget left this minute down to SNIPE_RESERVE."""
+        if self.api.key_cooling(0) > 0:
+            return "主用 Key 限流冷却中，暂停"
+        left = self.key_left()
+        if left is not None and left < SNIPE_RESERVE:
+            return "这把 Key 这一分钟剩的额度太少，暂停"
+        return ""
 
     def in_snipe(self, w: dict, now: int) -> bool:
         """Whether window ``w`` is in its sniping seconds: SNIPE_FROM_MS to SNIPE_UNTIL_MS after its makers' moment, its market
@@ -1115,8 +1129,8 @@ class RuleTaker:
         """RULE_SNIPE_MS: the windows in their sniping seconds — just after their makers' moment, where the offers show — read
         over REST one after another every snipe_every(), up to SNIPE_PARALLEL reads on their way at once, beside the pushes:
         whichever brings the offer first, the order goes out on it (a read's book is looked at on the spot, as a push's is).
-        Never while the key's own budget left this minute is under SNIPE_RESERVE. True when a window is in those seconds (the
-        pace of the other reads leaves it be)."""
+        Through the main key alone, never while it cools or its budget left this minute is under SNIPE_RESERVE. True when a
+        window is in those seconds (the pace of the other reads leaves it be)."""
         every = self.snipe_every()
         if every is None:
             return False
@@ -1128,14 +1142,13 @@ class RuleTaker:
             return False
         self.sniping = [t for t in self.sniping if not t.done()]
         mono = time.monotonic()
-        left = self.key_left()
-        if (len(self.sniping) >= SNIPE_PARALLEL or mono - self.snipe_at < every or self.cooling() > 0
-                or (self.settings.mode == "on" and self.block(0.0)) or (left is not None and left < SNIPE_RESERVE)):
+        if (len(self.sniping) >= SNIPE_PARALLEL or mono - self.snipe_at < every or self.snipe_held()
+                or (self.settings.mode == "on" and self.block(0.0))):
             return True
         w = self.track[min(due)[1]]  # (the window read longest ago: two windows of the same moment take turns)
         w["rest_at"] = self.snipe_at = mono
         self.snipes += 1
-        self.sniping.append(asyncio.create_task(self.verify(str(w["market"]["id"])), name="rules-snipe"))
+        self.sniping.append(asyncio.create_task(self.verify(str(w["market"]["id"]), burst=True), name="rules-snipe"))
         return True
 
     async def verify_loop(self) -> None:
@@ -1241,12 +1254,14 @@ class RuleTaker:
         except Exception as error:
             self.note(f"撮合状态没读到：{clean_error(error) or type(error).__name__}")
 
-    async def verify(self, mid: str) -> None:
+    async def verify(self, mid: str, burst: bool = False) -> None:
+        """The REST read beside the pushes, merged into the book in hand; ``burst``: RULE_SNIPE_MS's, through the main key alone
+        and outside the steady pace (PredictApi.orderbook_burst)."""
         asked = time.monotonic()
         try:
             self.reads += 1
             self.verifies += 1
-            bids, asks, stamp = await self.book_stamped(mid)
+            bids, asks, stamp = await (self.api.orderbook_burst(mid) if burst else self.book_stamped(mid))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -2932,9 +2947,9 @@ class RuleTaker:
                      + (f"；等撮合开启时读状态 {self.status_reads} 次" if self.status_reads else "")
                      + (f"；核对读取失败：{self.verify_error}" if self.verify_error else ""))
             if (every := self.snipe_every()) is not None:
-                left = self.key_left()
+                held = self.snipe_held()
                 text += (f"；对手挂单时刻后 {SNIPE_FROM_MS / 1000:g}～{SNIPE_UNTIL_MS // 1000} 秒每 {every * 1000:.0f} ms 读一次（RULE_SNIPE_MS，"
-                         f"已读 {self.snipes} 次{'，这把 Key 这一分钟剩的额度太少，暂停' if left is not None and left < SNIPE_RESERVE else ''}）")
+                         f"已读 {self.snipes} 次{'，' + held if held else ''}）")
         elif wait is not None:
             text += f"｜下一次 {bj(now + wait, False)} 开始" + ("，正在准备（登录、授权额度、撮合状态、推送订阅）" if wait <= WARM_MS else "，提前 1 分钟准备")
         else:

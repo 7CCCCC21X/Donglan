@@ -50,10 +50,9 @@ impl Taker {
                     SNIPE_UNTIL_MS / 1000,
                     every * 1000.0,
                     self.snipes,
-                    if self.key_left().is_some_and(|left| left < SNIPE_RESERVE) {
-                        "，这把 Key 这一分钟剩的额度太少，暂停"
-                    } else {
-                        ""
+                    match self.snipe_held() {
+                        "" => String::new(),
+                        why => format!("，{why}"),
                     }
                 ),
                 None => String::new(),

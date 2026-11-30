@@ -282,14 +282,39 @@ class PredictApi:
                 raw, began = await self.send(method, path, payload, timeout, False, check)
         self.trips.append((method, (time.perf_counter() - began) * 1000))
         self.last_ok = time.monotonic()
-        try:
-            answer = loads(raw) if raw else {}
-        except (ValueError, UnicodeDecodeError):
-            raise RemoteError("Predict 接口未返回有效 JSON") from None
-        if not isinstance(answer, dict) or answer.get("success", True) is not True:
-            raise RemoteError(f"Predict 应答不是已确认成功的数据（{method} {path.split('?')[0]}）："
-                              + (http_error_text(answer) if isinstance(answer, dict) else type(answer).__name__))
-        return answer
+        return confirmed(method, path, raw)
+
+    async def orderbook_burst(self, market_id: str) -> tuple[tuple, tuple, int]:
+        """One read of a market's book through the main key alone, outside the steady pace the other requests keep: RULE_SNIPE_MS's
+        burst at the makers' moment. Its pace and Predict's own figure for the key (the taker's snipe_every, SNIPE_RESERVE) keep
+        it inside the key's minute; it takes a read's slot as any read does (an order's connection never waits for it), and is
+        counted with the others. A 429 cools the main key and is not tried again through a spare — the spares may be other
+        programs' too: the burst pauses until the main key is free."""
+        if (left := self.key_cooling(0)) > 0:
+            raise RemoteError(f"Predict 接口限流冷却中（{int(left) + 1} 秒后重试）", int(left) + 1)
+        self.pacer.sent.append(time.monotonic())
+        self.calls += 1
+        path = f"/markets/{urllib.parse.quote(str(market_id))}/orderbook"
+        gate, read_gate = self.gates()
+        async with read_gate, gate:
+            began = time.perf_counter()
+            try:
+                raw = await asyncio.get_running_loop().run_in_executor(READ_POOL, functools.partial(
+                    http.request, self.base + path, None, API_TIMEOUT, self.headers_for(0)))
+            except RemoteError as error:
+                if error.retry_after or http_status(error) == 429:
+                    # (cooled as send() cools a key: a 429 the main key alone, any other wait asked for every key)
+                    until = time.monotonic() + max(error.retry_after, self.BACKOFF_SECONDS)
+                    for i in range(len(self._blocked)):
+                        if i == 0 or http_status(error) != 429:
+                            self._blocked[i] = max(self._blocked[i], until)
+                    if http_status(error) == 429:
+                        self.limited.append(time.monotonic())
+                        self.pacer.note_429()
+                raise
+        self.trips.append(("GET", (time.perf_counter() - began) * 1000))
+        self.last_ok = time.monotonic()
+        return book_of(confirmed("GET", path, raw))
 
     async def send(self, method: str, path: str, payload: Any, timeout: float, write: bool, check: str) -> tuple[bytes, float]:
         if (left := self.cooling()) > 0:  # a cooldown that began while this request waited for its slot
@@ -441,13 +466,7 @@ class PredictApi:
     async def orderbook_stamped(self, market_id: str) -> tuple[tuple, tuple, int]:
         """``orderbook`` with Predict's own timestamp on the book (updateTimestampMs, wall ms; 0 when it states none or an
         impossible one): how old the book a REST read found is, as the pushes' are timed."""
-        answer = await self.call("GET", f"/markets/{urllib.parse.quote(str(market_id))}/orderbook")
-        data = answer.get("data", answer) if isinstance(answer, dict) else {}
-        if not isinstance(data, dict) or ("bids" not in data and "asks" not in data):
-            raise RemoteError("订单簿格式异常")
-        stamp = data.get("updateTimestampMs")
-        ok = isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= time.time() * 1000 + 60_000
-        return predict_levels(data.get("bids"), True), predict_levels(data.get("asks"), False), int(stamp) if ok else 0
+        return book_of(await self.call("GET", f"/markets/{urllib.parse.quote(str(market_id))}/orderbook"))
 
     async def create_order(self, body: Any, digest: str, checked: bool = True, check: str = "") -> dict:
         """POST /orders -> {"order_id", "hash"}; ``body`` the request (a dict, or its JSON bytes made beforehand), ``digest`` the
@@ -517,6 +536,30 @@ async def category_market(api: PredictApi, slug: str) -> dict | None:
 
 
 # --- what the answers say ----------------------------------------------------------------------------------------------------------
+
+def confirmed(method: str, path: str, raw: bytes) -> Any:
+    """Predict's answer to a request, parsed — an error unless it is confirmed data (an explicit success=false is a refusal)."""
+    try:
+        answer = loads(raw) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        raise RemoteError("Predict 接口未返回有效 JSON") from None
+    if not isinstance(answer, dict) or answer.get("success", True) is not True:
+        raise RemoteError(f"Predict 应答不是已确认成功的数据（{method} {path.split('?')[0]}）："
+                          + (http_error_text(answer) if isinstance(answer, dict) else type(answer).__name__))
+    return answer
+
+
+def book_of(answer: Any) -> tuple[tuple, tuple, int]:
+    """A book as Predict answers it: its bids, its asks and Predict's own time of it (updateTimestampMs, wall ms; 0 when it
+    states none or an impossible one)."""
+    data = answer.get("data", answer) if isinstance(answer, dict) else {}
+    if not isinstance(data, dict) or ("bids" not in data and "asks" not in data):
+        raise RemoteError("订单簿格式异常")
+    stamp = data.get("updateTimestampMs")
+    ok = isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= time.time() * 1000 + 60_000
+    return predict_levels(data.get("bids"), True), predict_levels(data.get("asks"), False), int(stamp) if ok else 0
+
+
 def predict_levels(rows: Any, bids: bool) -> tuple[tuple[D, D], ...]:
     """[[price, size], ...] or [{price, size}, ...] -> sorted (price, size), empty levels dropped, PREDICT_DEPTH a side."""
     out = []

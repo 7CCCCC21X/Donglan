@@ -302,13 +302,27 @@ impl Taker {
         (self.config.verify_ms / 1000.0).max(budget)
     }
 
-    /// How often RULE_SNIPE_MS's reads may run (s), never more than SNIPE_SHARE of the key's budget; None when they are off.
+    /// How often RULE_SNIPE_MS's reads may go out (s): RULE_SNIPE_MS, never so often that one burst (SNIPE_FROM_MS to
+    /// SNIPE_UNTIL_MS) spends more than SNIPE_SHARE of a minute's budget (PREDICT_RATE_PER_MIN); None when they are off.
     pub fn snipe_every(&self) -> Option<f64> {
         if self.config.snipe_ms <= 0.0 {
             return None;
         }
-        let budget = if self.config.rate_per_min > 0.0 { 60.0 / (SNIPE_SHARE * self.config.rate_per_min) } else { 0.0 };
+        let burst = (SNIPE_UNTIL_MS - SNIPE_FROM_MS) as f64 / 1000.0;
+        let budget = if self.config.rate_per_min > 0.0 { burst / (SNIPE_SHARE * self.config.rate_per_min) } else { 0.0 };
         Some((self.config.snipe_ms / 1000.0).max(budget))
+    }
+
+    /// Why RULE_SNIPE_MS's reads are held now ("" when they may go): the main key cooling (they never go through a spare), or
+    /// its budget left this minute down to SNIPE_RESERVE.
+    pub fn snipe_held(&self) -> &'static str {
+        if self.api.key_cooling(0) > 0.0 {
+            "主用 Key 限流冷却中，暂停"
+        } else if self.key_left().is_some_and(|left| left < SNIPE_RESERVE) {
+            "这把 Key 这一分钟剩的额度太少，暂停"
+        } else {
+            ""
+        }
     }
 
     /// Whether window ``w`` is in its sniping seconds: SNIPE_FROM_MS to SNIPE_UNTIL_MS after its makers' moment, its market
@@ -1061,9 +1075,8 @@ pub fn snipe_tick(me: &Me) -> bool {
         let m = mono();
         if t.sniping.len() >= SNIPE_PARALLEL
             || m - t.snipe_at < every
-            || t.cooling() > 0.0
+            || !t.snipe_held().is_empty()
             || (t.settings.mode == "on" && !t.block(0.0, None).is_empty())
-            || t.key_left().is_some_and(|left| left < SNIPE_RESERVE)
         {
             return true;
         }
@@ -1075,7 +1088,7 @@ pub fn snipe_tick(me: &Me) -> bool {
         t.snipes += 1;
         w.borrow().mid().unwrap_or_default()
     };
-    let task = spawn(verify(me.clone(), mid));
+    let task = spawn(snipe(me.clone(), mid));
     me.borrow_mut().sniping.push(task);
     true
 }
@@ -1280,6 +1293,15 @@ pub async fn verify_status(me: Me, slug: String, w: W) {
 }
 
 pub async fn verify(me: Me, mid: String) {
+    read_book(me, mid, false).await
+}
+
+/// RULE_SNIPE_MS's read: as verify, through the main key alone and outside the steady pace (PredictApi::orderbook_burst).
+pub async fn snipe(me: Me, mid: String) {
+    read_book(me, mid, true).await
+}
+
+async fn read_book(me: Me, mid: String, burst: bool) {
     let asked = mono();
     let api = {
         let mut t = me.borrow_mut();
@@ -1287,7 +1309,8 @@ pub async fn verify(me: Me, mid: String) {
         t.verifies += 1;
         t.api.clone()
     };
-    match api.orderbook_stamped(&mid).await {
+    let got = if burst { api.orderbook_burst(&mid).await } else { api.orderbook_stamped(&mid).await };
+    match got {
         Err(e) => {
             let mut t = me.borrow_mut();
             t.verify_error = format!("{} {}", bj(t.now(), false), clean(&e));
