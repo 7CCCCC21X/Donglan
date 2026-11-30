@@ -308,6 +308,7 @@ def races(recs: dict[str, dict], mode: str, since_ms: int) -> list[dict]:
                         "after": int(o["sent_wall"]) - shown if o.get("sent_wall") and shown else None,
                         "first": bool(shown) and 0 <= int(o.get("book_ts") or 0) - shown <= FIRST_BOOK_MS,
                         "lag": int(o["seen_wall"]) - int(o["book_ts"]) if o.get("book_ts") and o.get("seen_wall") else None,
+                        **({"rest": True} if o.get("via") == "rest" else {}),  # (a REST read brought the book, no push had it yet)
                         "own": int(o["sent_wall"]) - int(o["seen_wall"]) if o.get("sent_wall") and o.get("seen_wall") else None,
                         "wake": int(o["look_wall"]) - int(o["seen_wall"]) if o.get("look_wall") and o.get("seen_wall") and int(o["look_wall"]) >= int(o["seen_wall"]) else None,
                         "prep": int(o["signed_wall"]) - max(int(o["look_wall"]), int(o.get("seen_wall") or 0)) if o.get("signed_wall") and o.get("look_wall") else None,
@@ -365,7 +366,7 @@ def race_text(row: dict) -> str:
             text += f"｜第 {i} 张 要 {o['shares']:g}：没下成" + (f"（{o['error']}）" if o.get("error") else "")
             continue
         parts = [] if o["after"] is None else [f"出现后 {o['after']} ms 发出" if o.get("first") else f"首次出现 {ago(o['after'])}后才发出（跟的是后来的盘口）"]
-        parts += [f"推送 {o['lag']} ms"] if o["lag"] is not None else []
+        parts += [f"REST 读到 {o['lag']} ms" if o.get("rest") else f"推送 {o['lag']} ms"] if o["lag"] is not None else []
         if o["own"] is not None:
             split = [f"{name} {o[key]} ms" for name, key in (("到达→开始处理", "wake"), ("处理→签好", "prep"), ("签好→发出", "out")) if o.get(key) is not None]
             if o.get("presigned"):
@@ -437,13 +438,19 @@ def speed_stats(recs: dict[str, dict], since_ms: int) -> dict | None:
     marked = any("fresh" in o for o in rows)
     quick = [o for o in rows if o.get("fresh")] if marked else rows
     mid = lambda xs: statistics.median(xs) if xs else None
-    lag = [int(o["seen_wall"]) - int(o["book_ts"]) for o in rows if o.get("book_ts") and o.get("seen_wall")]
+    seen = lambda rest: [int(o["seen_wall"]) - int(o["book_ts"]) for o in rows
+                         if o.get("book_ts") and o.get("seen_wall") and (o.get("via") == "rest") == rest]
+    lag, rest = seen(False), seen(True)
     own = [int(o["sent_wall"]) - int(o["seen_wall"]) for o in quick if o.get("seen_wall")]
     wake = [int(o["look_wall"]) - int(o["seen_wall"]) for o in quick if o.get("seen_wall") and o.get("look_wall")]
     trip = [int(o["answered_wall"]) - int(o["sent_wall"]) for o in rows if o.get("answered_wall")]
-    return {"orders": len(rows), "filled": sum(1 for o in rows if float(o.get("filled") or 0) > DUST),
-            "lag": mid(lag), "own": mid(own), "trip": mid(trip), "wake": mid(wake), "timed": len(own),
-            "best": {"lag": min(lag, default=None), "own": min(own, default=None), "trip": min(trip, default=None)}}
+    out = {"orders": len(rows), "filled": sum(1 for o in rows if float(o.get("filled") or 0) > DUST),
+           "lag": mid(lag), "own": mid(own), "trip": mid(trip), "wake": mid(wake), "timed": len(own),
+           "best": {"lag": min(lag, default=None), "own": min(own, default=None), "trip": min(trip, default=None)}}
+    if rest:  # (the orders whose offer a REST read brought first: their book's age when read, apart from the pushes')
+        out.update(rest_orders=len(rest), rest=mid(rest))
+        out["best"]["rest"] = min(rest)
+    return out
 
 
 def course_speed(recs: dict[str, dict], since_ms: int) -> dict | None:

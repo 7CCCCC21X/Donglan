@@ -60,7 +60,8 @@ class BookStream:
         self.arrivals = 0
         self.pushed = asyncio.Event()
         self.on_change: Callable[[str], bool] | None = None  # told of a change on the spot; True: it took everything there was
-        self.stamps: dict[str, tuple[int, int]] = {}  # market id -> (Predict's stamp on the book in hand — 0 for a REST read —, its arrival, wall ms)
+        self.stamps: dict[str, tuple[int, int]] = {}  # market id -> (Predict's stamp on the book in hand — 0 when it states none —, its arrival, wall ms)
+        self.rest_books: set[str] = set()  # markets whose book in hand a REST read brought (a push of a changed book takes it off)
         self.lags: collections.deque = collections.deque(maxlen=300)
         self.conns: list[_Conn] = [_Conn(self, i) for i in range(self.count)]
         self.stopping = asyncio.Event()
@@ -105,19 +106,25 @@ class BookStream:
             self.arrivals += 1
             self.told(mid)
 
+    def via_rest(self, mid: str) -> bool:
+        """Whether the book in hand is one a REST read brought (no push had it then)."""
+        return mid in self.rest_books
+
     def told(self, mid: str) -> None:
         if not (self.on_change is not None and self.on_change(mid)):
             self.pushed.set()
 
-    def merge(self, mid: str, bids: tuple, asks: tuple, asked: float) -> bool:
+    def merge(self, mid: str, bids: tuple, asks: tuple, asked: float, stamp: int = 0) -> bool:
         """A REST read of a window's book beside the pushes: dropped when a push came after the read was asked for; else the
-        book in hand. True when it differed from a book held — a change no push brought."""
+        book in hand, with Predict's own ``stamp`` on it (0: none stated). True when it differed from a book held — a change no
+        push brought."""
         old = self.books.get(mid)
         if old is not None and old[2] > asked:
             return False
         self.books[mid] = (bids, asks, time.monotonic())
         if old is None or (bids, asks) != (old[0], old[1]):
-            self.stamps[mid] = (0, int(time.time() * 1000))
+            self.stamps[mid] = (int(stamp or 0), int(time.time() * 1000))
+            self.rest_books.add(mid)
             self.changed.add(mid)
             self.arrivals += 1
             self.told(mid)
@@ -149,6 +156,7 @@ class BookStream:
             stamp, wall = data.get("updateTimestampMs"), int(time.time() * 1000)
             stamp = int(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= wall + 60_000 else 0
             self.stamps[mid] = (stamp, wall)
+            self.rest_books.discard(mid)
             if stamp and old is not None:
                 self.lags.append(wall - stamp)
             self.changed.add(mid)

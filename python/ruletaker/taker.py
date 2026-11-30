@@ -109,6 +109,12 @@ JOURNAL_SUFFIX = ".rule-orders"
 LAG_EVERY_S = 0.1
 SPRINT_MS = 15 * 60_000       # a window sprints from WARM_MS before the makers' moment to this long after it...
 HOT_BEFORE_MS, HOT_AFTER_MS = 10_000, 120_000  # ...and around the moment itself its book is the one read over REST
+# RULE_SNIPE_MS's reads: the seconds after a window's makers' moment they run in (most offers recorded showed 2–15 s after the
+# quarter hour, 7 s the median), at most SNIPE_PARALLEL on their way at once, within SNIPE_SHARE of PREDICT_RATE_PER_MIN, and only
+# while the key's own budget left this minute (Predict's ratelimit-remaining) stays above SNIPE_RESERVE — an order never refused
+# for reads spent
+SNIPE_FROM_MS, SNIPE_UNTIL_MS, SNIPE_PARALLEL, SNIPE_SHARE, SNIPE_RESERVE = 500, 15_000, 3, 0.7, 300
+VERIFY_POLL_S = 0.01  # the REST reads' own clock while the taker checks every second (a quiet book wakes no turn)
 ALLOWANCE_MS = 60_000
 ALLOWANCE_UNLIMITED, ALLOWANCE_LONG_MS = 10 ** 40, 3_600_000
 RECHECKED = ("规则吃单的设置刚改过", "盘中：")
@@ -351,6 +357,9 @@ class RuleTaker:
         self.warmed = False
         self.warming: asyncio.Task | None = None
         self.verifying: asyncio.Task | None = None
+        self.sniping: list[asyncio.Task] = []  # RULE_SNIPE_MS's reads on their way (at most SNIPE_PARALLEL)
+        self.snipe_at = 0.0                     # monotonic: the last of them asked
+        self.snipes = 0
         self.prewarming: asyncio.Task | None = None  # a connection being opened to be kept ready (keep_warm)
         self.verify_at = 0.0
         self.verifies = self.verify_diffs = self.fast_looks = self.status_reads = 0
@@ -707,7 +716,7 @@ class RuleTaker:
             self.index.needed = self.index_needed
             self.index.wanted = self.index_wanted
         side = [asyncio.create_task(self.stream.run(), name="rules-stream"), asyncio.create_task(self.lag_loop(), name="rules-lag"),
-                asyncio.create_task(self.ready_loop(), name="rules-ready")]
+                asyncio.create_task(self.ready_loop(), name="rules-ready"), asyncio.create_task(self.verify_loop(), name="rules-verify-clock")]
         if self.index is not None:
             side.append(asyncio.create_task(self.index.run(), name="rules-index"))
         self.running, self.started_ms = True, self.now()
@@ -740,7 +749,7 @@ class RuleTaker:
             self.stream.stop()
             if self.index is not None:
                 self.index.stop()
-            extra = [t for t in (self.warming, self.verifying, self.prewarming) if t is not None]
+            extra = [t for t in (self.warming, self.verifying, self.prewarming, *self.sniping) if t is not None]
             for task in [*side, *self.side_tasks, *extra]:
                 task.cancel()
             await asyncio.gather(*side, *self.side_tasks, *extra, return_exceptions=True)
@@ -1073,11 +1082,67 @@ class RuleTaker:
             return f"Predict 拒绝了 {MAX_REJECTS} 次，这一场不再下单"
         return ""
 
+    def snipe_every(self) -> float | None:
+        """How often RULE_SNIPE_MS's reads may run (s), never more than SNIPE_SHARE of the key's budget; None when they are off."""
+        if self.config.snipe_ms <= 0:
+            return None
+        budget = 60 / (SNIPE_SHARE * self.config.rate_per_min) if self.config.rate_per_min > 0 else 0.0
+        return max(self.config.snipe_ms / 1000, budget)
+
+    def in_snipe(self, w: dict, now: int) -> bool:
+        """Whether window ``w`` is in its sniping seconds: SNIPE_FROM_MS to SNIPE_UNTIL_MS after its makers' moment, its market
+        open for matching."""
+        at = self.moment(w)
+        return bool(at) and SNIPE_FROM_MS <= now - at < SNIPE_UNTIL_MS and w["market"] is not None and bool(w["open_ms"])
+
+    def key_left(self) -> int | None:
+        """What is left of the key's budget this minute as Predict's last answer stated it (ratelimit-remaining); None: not stated."""
+        got = nethttp.budget_of((nethttp.HTTP_NET.get(getattr(self.api, "host", "")) or {}).get("limits", ""))
+        return got[1] if got else None
+
+    def snipe_tick(self) -> bool:
+        """RULE_SNIPE_MS: the windows in their sniping seconds — just after their makers' moment, where the offers show — read
+        over REST one after another every snipe_every(), up to SNIPE_PARALLEL reads on their way at once, beside the pushes:
+        whichever brings the offer first, the order goes out on it (a read's book is looked at on the spot, as a push's is).
+        Never while the key's own budget left this minute is under SNIPE_RESERVE. True when a window is in those seconds (the
+        pace of the other reads leaves it be)."""
+        every = self.snipe_every()
+        if every is None:
+            return False
+        now = self.now()
+        due = [(w.get("rest_at", 0.0), slug) for slug, w in self.track.items()
+               if self.in_snipe(w, now) and self.phase(w, now) == "before" and self.settings.price(w["rule"]) > 0
+               and not self.finished(slug, RULE_OF[w["rule"]], False)]
+        if not due:
+            return False
+        self.sniping = [t for t in self.sniping if not t.done()]
+        mono = time.monotonic()
+        left = self.key_left()
+        if (len(self.sniping) >= SNIPE_PARALLEL or mono - self.snipe_at < every or self.cooling() > 0
+                or (self.settings.mode == "on" and self.block(0.0)) or (left is not None and left < SNIPE_RESERVE)):
+            return True
+        w = self.track[min(due)[1]]  # (the window read longest ago: two windows of the same moment take turns)
+        w["rest_at"] = self.snipe_at = mono
+        self.snipes += 1
+        self.sniping.append(asyncio.create_task(self.verify(str(w["market"]["id"])), name="rules-snipe"))
+        return True
+
+    async def verify_loop(self) -> None:
+        """The REST reads beside the pushes on a clock of their own (VERIFY_POLL_S) while the taker checks every second: a turn
+        waits for a push or for a second, so the reads of a quiet book — the one an offer is about to show on — went no faster
+        than a second, whatever RULE_VERIFY_MS asked."""
+        while not self.stop.is_set():
+            fast = self.fast and self.settings.mode != "off"
+            if fast:
+                self.verify_tick()
+            await asyncio.sleep(VERIFY_POLL_S if fast else 0.25)
+
     def verify_tick(self) -> None:
         """The REST read beside the pushes (in the per-second stretches): one window's book at a time, the longest unread
         first, three a second at most and a window not again within a second — a change the push did not bring is seen within
         seconds, the push down the looks go on on these reads, and the connection to Predict stays warm. At the makers'
         moment the reads are that window's; a market not yet seen open for matching is asked its status instead."""
+        snipe_on = self.snipe_tick() or self.snipe_every() is not None
         if self.verifying is not None and not self.verifying.done():
             return
         mono = time.monotonic()
@@ -1087,6 +1152,7 @@ class RuleTaker:
         now = self.now()
         open_to = [(slug, w) for slug, w in self.track.items()
                    if w["market"] is not None and (phase := self.phase(w, now)) and now >= w["look_ms"]
+                   and not (snipe_on and phase == "before" and self.in_snipe(w, now))  # (read at that pace: snipe_tick)
                    and (self.live_cents(RULE_OF[w["rule"]]) if phase == "live" else self.settings.price(w["rule"])) > 0
                    and not self.finished(slug, RULE_OF[w["rule"]], phase == "live")
                    and not (phase == "live" and self.live_guard(slug, RULE_OF[w["rule"]], now))]
@@ -1169,7 +1235,7 @@ class RuleTaker:
         try:
             self.reads += 1
             self.verifies += 1
-            bids, asks = await self.book(mid)
+            bids, asks, stamp = await self.book_stamped(mid)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -1177,7 +1243,7 @@ class RuleTaker:
             return
         self.verify_error = ""
         self.verify_ms.append(int((time.monotonic() - asked) * 1000))
-        if self.stream.merge(mid, bids, asks, asked):
+        if self.stream.merge(mid, bids, asks, asked, stamp):
             self.verify_diffs += 1
 
     def verify_every(self) -> float:
@@ -1454,16 +1520,18 @@ class RuleTaker:
                     w["rest_at"] = asked
         if pushed is None:
             self.reads += 1
-        bids, asks = pushed if pushed is not None else await self.book(mid)
+        bids, asks, read_stamp = (*pushed, 0) if pushed is not None else await self.book_stamped(mid)
         if pushed is None:
             got = self.stream.held(mid)
             if got is not None and got[2] > asked:
                 bids, asks = got[0], got[1]  # a book was pushed while this read was out: the push is the newer
                 pushed = (bids, asks)
             else:
-                self.stream.merge(mid, bids, asks, asked)
+                self.stream.merge(mid, bids, asks, asked, read_stamp)
             self.stream.changed.discard(mid)
-        w["book_at"] = self.stream.stamps.get(mid, (0, 0)) if pushed is not None else (0, int(time.time() * 1000))
+        w["book_at"] = self.stream.stamps.get(mid, (0, 0)) if pushed is not None else (read_stamp, int(time.time() * 1000))
+        # (who brought the book: a REST read — the look's own, or one beside the pushes merged in — or a push)
+        w["book_rest"] = pushed is None or self.stream.via_rest(mid)
         limit = D(cents) / 100
         levels = offered(bids, asks, rule.side, limit) if limit > 0 else []
         if course and self.settings.mode == "paper" and rec and levels:
@@ -1596,6 +1664,12 @@ class RuleTaker:
 
     async def book(self, market_id: str) -> tuple[tuple, tuple]:
         return await self.api.orderbook(market_id)
+
+    async def book_stamped(self, market_id: str) -> tuple[tuple, tuple, int]:
+        """``book`` with Predict's own timestamp on it (0: none stated)."""
+        if hasattr(self.api, "orderbook_stamped"):
+            return await self.api.orderbook_stamped(market_id)
+        return (*await self.book(market_id), 0)
 
     def new_record(self, slug: str, w: dict, rule: Rule, index_set: int, mode: str | None = None) -> dict:
         card, start = rule.spec, w["start"]
@@ -1734,7 +1808,7 @@ class RuleTaker:
         order = {"hash": digest.lower(), "id": "", "state": "placing", "shares": float(take), "limit": float(limit), "filled": 0.0,
                  "avg": None, "fee_bps": info.fee_bps, "at": now, "expires": expires,
                  "book": [[float(p), float(q)] for p, q in levels[:5]],
-                 "book_ts": int(book_ts), "seen_wall": int(seen_wall),
+                 "book_ts": int(book_ts), "seen_wall": int(seen_wall), **({"via": "rest"} if w.get("book_rest") else {}),
                  "fresh": bool(w.get("fresh")), "look_wall": int(w.get("look_wall") or 0), "signed_wall": int(time.time() * 1000),
                  **({"presigned": True} if ahead else {}),
                  **({"open_wait": int(w["open_wall"]) - int(w["rush_wall"]), "open_reads": int(w.get("rush_reads") or 0)}
@@ -2820,6 +2894,10 @@ class RuleTaker:
                      + (f"，一次往返中位 {trip:.0f} ms" if trip is not None else "")
                      + (f"；等撮合开启时读状态 {self.status_reads} 次" if self.status_reads else "")
                      + (f"；核对读取失败：{self.verify_error}" if self.verify_error else ""))
+            if (every := self.snipe_every()) is not None:
+                left = self.key_left()
+                text += (f"；对手挂单时刻后 {SNIPE_FROM_MS / 1000:g}～{SNIPE_UNTIL_MS // 1000} 秒每 {every * 1000:.0f} ms 读一次（RULE_SNIPE_MS，"
+                         f"已读 {self.snipes} 次{'，这把 Key 这一分钟剩的额度太少，暂停' if left is not None and left < SNIPE_RESERVE else ''}）")
         elif wait is not None:
             text += f"｜下一次 {bj(now + wait, False)} 开始" + ("，正在准备（登录、授权额度、撮合状态、推送订阅）" if wait <= WARM_MS else "，提前 1 分钟准备")
         else:
@@ -2909,8 +2987,9 @@ class RuleTaker:
         best = sp.get("best") or {}
         ms = lambda key: "—" if sp.get(key) is None else f"{sp[key]:.0f} ms" + (f"（最快 {best[key]:.0f}）" if best.get(key) is not None else "")
         cs = course_speed(self.recs, now - 30 * DAY_MS)
-        return (f"下单速度（近 30 天真实订单 {sp['orders']} 张，{sp['filled']} 张有成交）：盘口变化→推送到达 中位 {ms('lag')}、"
-                f"到达→发出 {ms('own')}" + (f"［其中到达→开始处理 {sp['wake']:.0f} ms］" if sp.get("wake") is not None else "")
+        return (f"下单速度（近 30 天真实订单 {sp['orders']} 张，{sp['filled']} 张有成交）：盘口变化→推送到达 中位 {ms('lag')}"
+                + (f"（REST 先看到的 {sp['rest_orders']} 张：盘口变化→读到 中位 {ms('rest')}）" if sp.get("rest_orders") else "")
+                + f"、到达→发出 {ms('own')}" + (f"［其中到达→开始处理 {sp['wake']:.0f} ms］" if sp.get("wake") is not None else "")
                 + f"、发出→应答 {ms('trip')}"
                 + (f"｜盘中由指数带来的 {cs['orders']} 张：指数到达→发出 中位 {cs['own']:.0f} ms（最快 {cs['best']:.0f}）" if cs else ""))
 

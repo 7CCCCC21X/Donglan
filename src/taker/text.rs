@@ -43,8 +43,23 @@ impl Taker {
             let mut trips: Vec<f64> = self.verify_ms.iter().map(|x| *x as f64).collect();
             let (lag, trip) = (median(&mut lags), median(&mut trips));
             let in_course = self.track.values().any(|w| self.phase(&w.borrow(), now) == "live");
+            let snipe = match self.snipe_every() {
+                Some(every) => format!(
+                    "；对手挂单时刻后 {}～{} 秒每 {:.0} ms 读一次（RULE_SNIPE_MS，已读 {} 次{}）",
+                    SNIPE_FROM_MS as f64 / 1000.0,
+                    SNIPE_UNTIL_MS / 1000,
+                    every * 1000.0,
+                    self.snipes,
+                    if self.key_left().is_some_and(|left| left < SNIPE_RESERVE) {
+                        "，这把 Key 这一分钟剩的额度太少，暂停"
+                    } else {
+                        ""
+                    }
+                ),
+                None => String::new(),
+            };
             text += &format!(
-                "｜进行中{}：每秒看 {listed} 场（已看 {} 次）；{}{}；REST 核对 {} 次{}{}{}{}",
+                "｜进行中{}：每秒看 {listed} 场（已看 {} 次）；{}{}；REST 核对 {} 次{}{}{}{}{snipe}",
                 if in_course { "（有场次在盘中）" } else { "" },
                 self.fast_looks,
                 if self.stream.alive() { "推送正常" } else { "推送断开，靠 REST 轮流读" },
@@ -244,10 +259,15 @@ impl Taker {
         };
         let cs = course_speed(&self.recs, now - 30 * DAY_MS);
         format!(
-            "下单速度（近 30 天真实订单 {} 张，{} 张有成交）：盘口变化→推送到达 中位 {}、到达→发出 {}{}、发出→应答 {}{}",
+            "下单速度（近 30 天真实订单 {} 张，{} 张有成交）：盘口变化→推送到达 中位 {}{}、到达→发出 {}{}、发出→应答 {}{}",
             sp.i("orders"),
             sp.i("filled"),
             ms("lag"),
+            if sp.i("rest_orders") > 0 {
+                format!("（REST 先看到的 {} 张：盘口变化→读到 中位 {}）", sp.i("rest_orders"), ms("rest"))
+            } else {
+                String::new()
+            },
             ms("own"),
             sp.get("wake").and_then(Value::as_f64).map(|w| format!("［其中到达→开始处理 {w:.0} ms］")).unwrap_or_default(),
             ms("trip"),

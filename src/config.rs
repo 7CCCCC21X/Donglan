@@ -333,6 +333,9 @@ pub struct Config {
     /// how often the REST read beside the pushes may run at the makers' moment (ms; RULE_VERIFY_MS), never above 80% of the
     /// key's budget
     pub verify_ms: f64,
+    /// RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (ms; 0 = no such burst),
+    /// never above SNIPE_SHARE of the key's budget
+    pub snipe_ms: f64,
     pub max_daily_loss_usd: f64,
     pub state_db: String,
     pub telegram_token: String,
@@ -369,6 +372,7 @@ impl Default for Config {
             fee_bps: 200,
             rate_per_min: 220.0,
             verify_ms: 340.0,
+            snipe_ms: 0.0,
             max_daily_loss_usd: 0.0,
             state_db: "data/ruletaker.sqlite3".into(),
             telegram_token: String::new(),
@@ -515,6 +519,13 @@ impl Config {
             fee_bps: bounded(e, "PREDICT_FEE_BPS", 200.0, 0.0, 1000.0, true)? as i64,
             rate_per_min: bounded(e, "PREDICT_RATE_PER_MIN", 220.0, 0.0, 6000.0, false)?,
             verify_ms: bounded(e, "RULE_VERIFY_MS", 340.0, 50.0, 2000.0, false)?,
+            snipe_ms: {
+                let v = bounded(e, "RULE_SNIPE_MS", 0.0, 0.0, 1000.0, false)?;
+                if v > 0.0 && v < 15.0 {
+                    return Err(format!("RULE_SNIPE_MS 是 0（不开）或 15～1000 毫秒，现在是 {}", g(v)));
+                }
+                v
+            },
             max_daily_loss_usd: bounded(e, "RULE_MAX_DAILY_LOSS_USD", 0.0, 0.0, 1_000_000.0, false)?,
             state_db: {
                 let v = get(e, "STATE_DB", "").trim();

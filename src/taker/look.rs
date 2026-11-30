@@ -462,20 +462,20 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         (mid, pushed, asked)
     };
     let stream = me.borrow().stream.clone();
-    let (bids, asks, from_push) = match pushed {
-        Some((b, a)) => (b, a, true),
+    let (bids, asks, from_push, read_stamp) = match pushed {
+        Some((b, a)) => (b, a, true, 0),
         None => {
-            let (b, a) = api.orderbook(&mid).await?;
+            let (b, a, stamp) = api.orderbook_stamped(&mid).await?;
             match stream.held(&mid) {
                 Some(got) if got.2 > asked => {
                     stream.changed.borrow_mut().remove(&mid);
-                    (got.0, got.1, true) // a book was pushed while this read was out: the push is the newer
+                    (got.0, got.1, true, 0) // a book was pushed while this read was out: the push is the newer
                 }
                 _ => {
                     let (b, a) = (Rc::new(b), Rc::new(a));
-                    stream.merge(&mid, (*b).clone(), (*a).clone(), asked);
+                    stream.merge(&mid, (*b).clone(), (*a).clone(), asked, stamp);
                     stream.changed.borrow_mut().remove(&mid);
-                    (b, a, false)
+                    (b, a, false, stamp)
                 }
             }
         }
@@ -486,7 +486,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let t = &mut *held_t;
         let now = t.now();
         let mut b = w.borrow_mut();
-        b.book_at = if from_push { t.stream.stamp(&mid).unwrap_or((0, 0)) } else { (0, now_ms()) };
+        b.book_at = if from_push { t.stream.stamp(&mid).unwrap_or((0, 0)) } else { (read_stamp, now_ms()) };
+        // (who brought the book: a REST read — the look's own, or one beside the pushes merged in — or a push)
+        b.book_rest = !from_push || t.stream.via_rest(&mid);
         let limit = Decimal::from(cents) / Decimal::from(100);
         let mut levels = if limit > Decimal::ZERO { offered(&bids, &asks, rule.side, limit) } else { vec![] };
         if course && t.settings.mode == "paper" && !levels.is_empty() {
@@ -738,6 +740,9 @@ pub async fn place(
         o.insert("book".into(), levels_json(levels));
         o.insert("book_ts".into(), json!(book_ts));
         o.insert("seen_wall".into(), json!(seen_wall));
+        if b.book_rest {
+            o.insert("via".into(), json!("rest"));
+        }
         o.insert("fresh".into(), json!(b.fresh));
         o.insert("look_wall".into(), json!(b.look_wall));
         o.insert("signed_wall".into(), json!(now_ms()));

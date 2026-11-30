@@ -107,8 +107,10 @@ pub struct BookStream {
     pub pushed: Event,
     /// told of a change on the spot; true: it took everything there was
     pub on_change: RefCell<Option<OnChange>>,
-    /// market id -> (Predict's stamp on the book in hand — 0 for a REST read —, its arrival, wall ms)
+    /// market id -> (Predict's stamp on the book in hand — 0 when it states none —, its arrival, wall ms)
     pub stamps: RefCell<HashMap<String, (i64, i64)>>,
+    /// markets whose book in hand a REST read brought (a push of a changed book takes it off): who saw it first
+    pub rest_books: RefCell<HashSet<String>>,
     pub lags: RefCell<VecDeque<i64>>,
     pub conns: Vec<ConnState>,
     pub stopping: Event,
@@ -141,6 +143,7 @@ impl BookStream {
             pushed: Event::new(),
             on_change: RefCell::new(None),
             stamps: RefCell::new(HashMap::new()),
+            rest_books: RefCell::new(HashSet::new()),
             lags: RefCell::new(VecDeque::new()),
             conns: (0..connections.max(1))
                 .map(|_| ConnState { backoff: Cell::new(Self::BACKOFF.0), ..Default::default() })
@@ -201,6 +204,11 @@ impl BookStream {
         self.stamps.borrow().get(mid).copied()
     }
 
+    /// Whether the book in hand is one a REST read brought (no push had it then).
+    pub fn via_rest(&self, mid: &str) -> bool {
+        self.rest_books.borrow().contains(mid)
+    }
+
     /// The taker looks at these markets now though their books have not changed. (Never called while the taker is borrowed:
     /// it is told on the spot.)
     pub fn nudge(&self, mids: &[String]) {
@@ -220,8 +228,9 @@ impl BookStream {
     }
 
     /// A REST read of a window's book beside the pushes: dropped when a push came after the read was asked for; else the book
-    /// in hand. True when it differed from a book held — a change no push brought.
-    pub fn merge(&self, mid: &str, bids: Vec<Level>, asks: Vec<Level>, asked: f64) -> bool {
+    /// in hand, with Predict's own ``stamp`` on it (0: none stated). True when it differed from a book held — a change no push
+    /// brought.
+    pub fn merge(&self, mid: &str, bids: Vec<Level>, asks: Vec<Level>, asked: f64, stamp: i64) -> bool {
         let differed = {
             let mut books = self.books.borrow_mut();
             let old = books.get(mid);
@@ -236,7 +245,8 @@ impl BookStream {
             if same {
                 return false;
             }
-            self.stamps.borrow_mut().insert(mid.to_string(), (0, now_ms()));
+            self.stamps.borrow_mut().insert(mid.to_string(), (stamp, now_ms()));
+            self.rest_books.borrow_mut().insert(mid.to_string());
             self.changed.borrow_mut().insert(mid.to_string());
             self.arrivals.set(self.arrivals.get() + 1);
             had
@@ -294,6 +304,7 @@ impl BookStream {
                 let stamp = data.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
                 let stamp = if stamp > 0.0 && stamp <= (wall + 60_000) as f64 { stamp as i64 } else { 0 };
                 self.stamps.borrow_mut().insert(mid.to_string(), (stamp, wall));
+                self.rest_books.borrow_mut().remove(mid);
                 if stamp != 0 && had {
                     push_cap(&mut self.lags.borrow_mut(), wall - stamp, 300);
                 }
@@ -601,7 +612,7 @@ mod tests {
         assert_eq!(told.get(), 2);
         s.take("8", &json!({"asks": [[0.5, 1]]})); // not wanted
         assert!(s.held("8").is_none());
-        assert!(!s.merge("7", (*bids).clone(), (*asks).clone(), mono()));
+        assert!(!s.merge("7", (*bids).clone(), (*asks).clone(), mono(), 0));
         assert_eq!(told.get(), 2);
     }
 

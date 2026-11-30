@@ -553,6 +553,9 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
                 "lag".into(),
                 opt_i(if both("book_ts", "seen_wall") { Some(o.i("seen_wall") - o.i("book_ts")) } else { None }),
             );
+            if o.sv("via") == "rest" {
+                x.insert("rest".into(), json!(true)); // (a REST read brought the book, no push had it yet)
+            }
             x.insert(
                 "own".into(),
                 opt_i(if both("sent_wall", "seen_wall") { Some(o.i("sent_wall") - o.i("seen_wall")) } else { None }),
@@ -694,7 +697,7 @@ pub fn race_text(row: &Obj) -> String {
             });
         }
         if let Some(l) = num("lag") {
-            parts.push(format!("推送 {l} ms"));
+            parts.push(if o.t("rest") { format!("REST 读到 {l} ms") } else { format!("推送 {l} ms") });
         }
         if let Some(own) = num("own") {
             let mut split: Vec<String> = [("到达→开始处理", "wake"), ("处理→签好", "prep"), ("签好→发出", "out")]
@@ -844,13 +847,18 @@ pub fn speed_stats(recs: &Recs, since_ms: i64) -> Option<Obj> {
     }
     let marked = rows.iter().any(|o| o.has("fresh"));
     let quick: Vec<&Obj> = if marked { rows.iter().copied().filter(|o| o.t("fresh")).collect() } else { rows.clone() };
-    let lag: Vec<i64> =
-        rows.iter().filter(|o| o.t("book_ts") && o.t("seen_wall")).map(|o| o.i("seen_wall") - o.i("book_ts")).collect();
+    let seen = |rest: bool| -> Vec<i64> {
+        rows.iter()
+            .filter(|o| o.t("book_ts") && o.t("seen_wall") && (o.sv("via") == "rest") == rest)
+            .map(|o| o.i("seen_wall") - o.i("book_ts"))
+            .collect()
+    };
+    let (lag, rest) = (seen(false), seen(true));
     let own: Vec<i64> = quick.iter().filter(|o| o.t("seen_wall")).map(|o| o.i("sent_wall") - o.i("seen_wall")).collect();
     let wake: Vec<i64> =
         quick.iter().filter(|o| o.t("seen_wall") && o.t("look_wall")).map(|o| o.i("look_wall") - o.i("seen_wall")).collect();
     let trip: Vec<i64> = rows.iter().filter(|o| o.t("answered_wall")).map(|o| o.i("answered_wall") - o.i("sent_wall")).collect();
-    let best = json!({
+    let mut best = json!({
         "lag": lag.iter().min().copied(), "own": own.iter().min().copied(), "trip": trip.iter().min().copied(),
     });
     let mut out = Obj::new();
@@ -862,6 +870,12 @@ pub fn speed_stats(recs: &Recs, since_ms: i64) -> Option<Obj> {
     out.insert("trip".into(), mid_i(trip));
     out.insert("wake".into(), mid_i(wake));
     out.insert("timed".into(), json!(timed));
+    if !rest.is_empty() {
+        // (the orders whose offer a REST read brought first: their book's age when read, apart from the pushes')
+        best["rest"] = json!(rest.iter().min().copied());
+        out.insert("rest_orders".into(), json!(rest.len()));
+        out.insert("rest".into(), mid_i(rest));
+    }
     out.insert("best".into(), best);
     Some(out)
 }

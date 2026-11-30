@@ -190,7 +190,7 @@ function renderState(s){
   const lines=[];
   lines.push("服务在 "+(n.region||"未知区域")+"｜"+(p.runtime==="rust"?"Rust 版（盘口一到当场处理、当场发单）":"Python "+p.python+(p.eager?"（盘口一到当场处理）":"（建议 3.12 以上）"))+"｜签名 "+(p.native_signing?"原生 secp256k1":"纯 Python")+"｜主循环延迟中位 "+ms(p.loop_lag_ms)+"，最长 "+ms(p.loop_lag_max_ms));
   lines.push("到 "+(n.host||"Predict")+"："+(n.connect_ms!=null?"新建连接 "+ms(n.connect_ms)+"，":"")+"读一次 "+ms(n.read_ms)+(n.read_best_ms!=null?"（最快 "+ms(n.read_best_ms)+"）":"")+"，下单 / 撤单一次 "+ms(n.write_ms)+(n.edge?"｜入口 "+n.edge:""));
-  if(sp)lines.push("近 30 天真实订单 "+sp.orders+" 张（"+sp.filled+" 张有成交）：盘口变化→推送到达 "+ms(sp.lag)+(b.lag!=null?"（最快 "+ms(b.lag)+"）":"")+"、到达→发出 "+ms(sp.own)+(b.own!=null?"（最快 "+ms(b.own)+"）":"")+"、发出→应答 "+ms(sp.trip)+(b.trip!=null?"（最快 "+ms(b.trip)+"）":""));
+  if(sp)lines.push("近 30 天真实订单 "+sp.orders+" 张（"+sp.filled+" 张有成交）：盘口变化→推送到达 "+ms(sp.lag)+(b.lag!=null?"（最快 "+ms(b.lag)+"）":"")+(sp.rest_orders?"；REST 先看到的 "+sp.rest_orders+" 张：盘口变化→读到 "+ms(sp.rest)+(b.rest!=null?"（最快 "+ms(b.rest)+"）":""):"")+"、到达→发出 "+ms(sp.own)+(b.own!=null?"（最快 "+ms(b.own)+"）":"")+"、发出→应答 "+ms(sp.trip)+(b.trip!=null?"（最快 "+ms(b.trip)+"）":""));
   lines.push("预先签好 "+p.presigned+" 张，下单时用上 "+p.presign_hits+" 张；推送当场处理 "+p.first_ticks+" 次"+(s.fast_line?"｜"+s.fast_line:""));
   $("speed").replaceChildren(...lines.map(x=>h("div",{class:"line"},x)));
   $("errors").replaceChildren(...((s.errors||[]).length?s.errors.map(e=>h("div",{class:"line"},h("span",{class:"tiny"},bj(e.at)+" "),e.text)):[h("div",{class:"empty"},"没有")]));

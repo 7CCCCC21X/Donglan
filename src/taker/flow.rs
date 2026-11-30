@@ -302,6 +302,27 @@ impl Taker {
         (self.config.verify_ms / 1000.0).max(budget)
     }
 
+    /// How often RULE_SNIPE_MS's reads may run (s), never more than SNIPE_SHARE of the key's budget; None when they are off.
+    pub fn snipe_every(&self) -> Option<f64> {
+        if self.config.snipe_ms <= 0.0 {
+            return None;
+        }
+        let budget = if self.config.rate_per_min > 0.0 { 60.0 / (SNIPE_SHARE * self.config.rate_per_min) } else { 0.0 };
+        Some((self.config.snipe_ms / 1000.0).max(budget))
+    }
+
+    /// Whether window ``w`` is in its sniping seconds: SNIPE_FROM_MS to SNIPE_UNTIL_MS after its makers' moment, its market
+    /// open for matching.
+    pub fn in_snipe(&self, w: &Win, now: i64) -> bool {
+        let at = self.moment(w);
+        at != 0 && SNIPE_FROM_MS <= now - at && now - at < SNIPE_UNTIL_MS && w.market.is_some() && w.open_ms != 0
+    }
+
+    /// What is left of the key's budget this minute as Predict's last answer stated it (ratelimit-remaining); None: not stated.
+    pub fn key_left(&self) -> Option<i64> {
+        crate::http::budget_of(&crate::http::http().net_of(&self.api.host).limits).map(|(_, left)| left)
+    }
+
     pub fn clamp(&self, take: Decimal, limit: Decimal, now: i64) -> Decimal {
         let mut take = take;
         if let Some(usd_left) = self.usd(None) {
@@ -541,7 +562,12 @@ pub async fn run(me: Me) {
         let t = me.borrow();
         (t.stream.clone(), t.index.clone(), t.stop.clone())
     };
-    let mut side = vec![spawn(stream.clone().run()), spawn(lag_loop(Rc::downgrade(&me))), spawn(ready_loop(me.clone()))];
+    let mut side = vec![
+        spawn(stream.clone().run()),
+        spawn(lag_loop(Rc::downgrade(&me))),
+        spawn(ready_loop(me.clone())),
+        spawn(verify_loop(Rc::downgrade(&me))),
+    ];
     if let Some(index) = index.clone() {
         side.push(spawn(index.run()));
     }
@@ -573,7 +599,15 @@ pub async fn run(me: Me) {
     }
     let mut held = me.borrow_mut();
     let t = &mut *held;
-    for task in side.into_iter().chain(t.side_tasks.drain(..)).chain(t.warming.take()).chain(t.verifying.take()).chain(t.prewarming.take()) {
+    let sniping: Vec<JoinHandle<()>> = t.sniping.drain(..).collect();
+    for task in side
+        .into_iter()
+        .chain(t.side_tasks.drain(..))
+        .chain(t.warming.take())
+        .chain(t.verifying.take())
+        .chain(t.prewarming.take())
+        .chain(sniping)
+    {
         task.abort();
     }
 }
@@ -997,7 +1031,82 @@ async fn warm_inner(me: &Me) -> Res<()> {
 /// The REST read beside the pushes (in the per-second stretches): one window's book at a time, the longest unread first,
 /// at most every verify_every() (three a second by default) and a window not again within a second. At the makers' moment the reads are that window's; a market
 /// not yet seen open for matching is asked its status instead.
+/// RULE_SNIPE_MS: the windows in their sniping seconds — just after their makers' moment, where the offers show — read over
+/// REST one after another every snipe_every(), up to SNIPE_PARALLEL reads on their way at once, beside the pushes: whichever
+/// brings the offer first, the order goes out on it (a read's book is looked at on the spot, as a push's is). Never while the
+/// key's own budget left this minute is under SNIPE_RESERVE. True when a window is in those seconds (the pace of the other
+/// reads leaves it be).
+pub fn snipe_tick(me: &Me) -> bool {
+    let mid = {
+        let mut held = me.borrow_mut();
+        let t = &mut *held;
+        let Some(every) = t.snipe_every() else { return false };
+        let now = t.now();
+        let mut due: Vec<(f64, String, W)> = vec![];
+        for (slug, w) in &t.track {
+            let b = w.borrow();
+            if !t.in_snipe(&b, now) || t.phase(&b, now) != "before" {
+                continue;
+            }
+            let rule = b.rule();
+            if t.settings.price(rule.key) <= 0 || !t.finished(slug, rule, false).is_empty() {
+                continue;
+            }
+            due.push((b.rest_at.unwrap_or(0.0), slug.clone(), w.clone()));
+        }
+        if due.is_empty() {
+            return false;
+        }
+        t.sniping.retain(|task| !task.is_finished());
+        let m = mono();
+        if t.sniping.len() >= SNIPE_PARALLEL
+            || m - t.snipe_at < every
+            || t.cooling() > 0.0
+            || (t.settings.mode == "on" && !t.block(0.0, None).is_empty())
+            || t.key_left().is_some_and(|left| left < SNIPE_RESERVE)
+        {
+            return true;
+        }
+        // (the window read longest ago: two windows of the same moment take turns)
+        due.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+        let w = due[0].2.clone();
+        w.borrow_mut().rest_at = Some(m);
+        t.snipe_at = m;
+        t.snipes += 1;
+        w.borrow().mid().unwrap_or_default()
+    };
+    let task = spawn(verify(me.clone(), mid));
+    me.borrow_mut().sniping.push(task);
+    true
+}
+
+/// The REST reads beside the pushes on a clock of their own (VERIFY_POLL_S) while the taker checks every second: a turn waits
+/// for a push or for a second, so the reads of a quiet book — the one an offer is about to show on — went no faster than a
+/// second, whatever RULE_VERIFY_MS asked.
+pub async fn verify_loop(me: Weak<RefCell<Taker>>) {
+    loop {
+        let wait = {
+            let Some(me) = me.upgrade() else { return };
+            let fast = {
+                let t = me.borrow();
+                if t.stop.is_set() {
+                    return;
+                }
+                t.fast && t.settings.mode != "off"
+            };
+            if fast {
+                verify_tick(&me);
+                VERIFY_POLL_S
+            } else {
+                0.25
+            }
+        };
+        sleep(wait).await;
+    }
+}
+
 pub fn verify_tick(me: &Me) {
+    let snipe_on = snipe_tick(me) || me.borrow().snipe_every().is_some();
     let pick = {
         let t = me.borrow();
         if running(&t.verifying) {
@@ -1016,8 +1125,8 @@ pub fn verify_tick(me: &Me) {
                 continue;
             }
             let phase = t.phase(&b, now);
-            if phase.is_empty() || now < b.look_ms {
-                continue;
+            if phase.is_empty() || now < b.look_ms || (snipe_on && phase == "before" && t.in_snipe(&b, now)) {
+                continue; // (one in its sniping seconds is read at that pace: snipe_tick)
             }
             let rule = b.rule();
             let cents = if phase == "live" { t.live_cents(rule) } else { t.settings.price(rule.key) };
@@ -1178,19 +1287,19 @@ pub async fn verify(me: Me, mid: String) {
         t.verifies += 1;
         t.api.clone()
     };
-    match api.orderbook(&mid).await {
+    match api.orderbook_stamped(&mid).await {
         Err(e) => {
             let mut t = me.borrow_mut();
             t.verify_error = format!("{} {}", bj(t.now(), false), clean(&e));
         }
-        Ok((bids, asks)) => {
+        Ok((bids, asks, stamp)) => {
             let stream = {
                 let mut t = me.borrow_mut();
                 t.verify_error.clear();
                 push_cap_i(&mut t.verify_ms, ((mono() - asked) * 1000.0) as i64, 120);
                 t.stream.clone()
             };
-            if stream.merge(&mid, bids, asks, asked) {
+            if stream.merge(&mid, bids, asks, asked, stamp) {
                 me.borrow_mut().verify_diffs += 1;
             }
         }

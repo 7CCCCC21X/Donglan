@@ -183,6 +183,14 @@ class RuleSettings:
                    tuple(live.items()), lead)
 
 
+def snipe_ms(e: Mapping) -> float:
+    """RULE_SNIPE_MS: 0 (none) or 15 to 1000 ms."""
+    value = float(bounded(e, "RULE_SNIPE_MS", 0, 0, 1000, float))
+    if 0 < value < 15:
+        raise ValueError(f"RULE_SNIPE_MS 是 0（不开）或 15～1000 毫秒，现在是 {value:g}")
+    return value
+
+
 def bounded(e: Mapping, name: str, default: float, low: float, high: float, kind: type = int) -> float:
     raw = str(e.get(name, "")).strip()
     try:
@@ -221,6 +229,7 @@ class Config:
     fee_bps: int = 200
     rate_per_min: float = 220.0
     verify_ms: float = 340.0  # how often the REST read beside the pushes may run at the makers' moment (RULE_VERIFY_MS)
+    snipe_ms: float = 0.0     # RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (0 = none)
     max_daily_loss_usd: float = 0.0
     state_db: str = "data/ruletaker.sqlite3"
     telegram_token: str = dataclasses.field(default="", repr=False)
@@ -309,6 +318,7 @@ class Config:
             fee_bps=int(bounded(e, "PREDICT_FEE_BPS", 200, 0, 1000)),
             rate_per_min=float(bounded(e, "PREDICT_RATE_PER_MIN", 220, 0, 6000, float)),
             verify_ms=float(bounded(e, "RULE_VERIFY_MS", 340, 50, 2000, float)),
+            snipe_ms=snipe_ms(e),
             max_daily_loss_usd=float(bounded(e, "RULE_MAX_DAILY_LOSS_USD", 0, 0, 1_000_000, float)),
             state_db=str(e.get("STATE_DB", "")).strip() or "data/ruletaker.sqlite3",
             telegram_token=str(e.get("TELEGRAM_BOT_TOKEN", "")).strip(),

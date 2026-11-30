@@ -506,6 +506,88 @@ class WithdrawTest(unittest.TestCase):
         self.assertEqual(order_fill({"status": "OPEN", "amount": "0.8", "amountFilled": "0.4"}, 10.0)[0], 5.0)
 
 
+async def at_the_moment(after_ms: int, **env: str):
+    """A taker ``after_ms`` past the window's makers' moment (RULE_LEAD_MINUTES 300; the tests' own is 0), the window found, its
+    market open for matching, the taker checking every second."""
+    taker, api, _chain, stream, clock = make_taker(START - 300 * 60_000 + after_ms, RULE_LEAD_MINUTES="300", **env)
+    w = await found(taker, api)
+    w["open_ms"] = taker.now()
+    assert taker.fast, "checking every second at the makers' moment"
+    return taker, api, stream, clock
+
+
+class SnipeTest(unittest.TestCase):
+    def test_the_rest_reads_keep_their_own_pace_with_no_push_coming(self) -> None:
+        async def go() -> int:
+            # a quiet book at the makers' moment: no push wakes a turn — the reads go at RULE_VERIFY_MS all the same
+            taker, _api, _stream, _clock = await at_the_moment(5_000, RULE_VERIFY_MS="100", PREDICT_RATE_PER_MIN="1100")
+            before = taker.verifies
+            task = asyncio.create_task(taker.verify_loop())
+            await asyncio.sleep(0.55)
+            task.cancel()
+            return taker.verifies - before
+        reads = run(go())
+        self.assertTrue(4 <= reads <= 7, f"{reads} reads in 0.55 s at 100 ms")
+
+    def test_the_snipe_reads_run_dense_just_after_the_moment_within_the_key_s_budget(self) -> None:
+        from ruletaker import http as nethttp
+
+        async def go() -> None:
+            taker, _api, _stream, clock = await at_the_moment(2_000, RULE_SNIPE_MS="20", PREDICT_RATE_PER_MIN="6000")
+            self.assertEqual(taker.snipe_every(), 0.02)
+            task = asyncio.create_task(taker.verify_loop())
+            await asyncio.sleep(0.3)
+            self.assertTrue(10 <= taker.snipes <= 16, f"{taker.snipes} reads in 0.3 s at 20 ms")
+            # the key's own budget this minute down to the reserve: no more of them (an order is never refused for reads spent)
+            nethttp.http_net("api.predict.fun")["limits"] = "ratelimit-limit: 5000; ratelimit-remaining: 299"
+            held = taker.snipes
+            await asyncio.sleep(0.1)
+            self.assertEqual(taker.snipes, held)
+            self.assertIn("剩的额度太少，暂停", taker.fast_line(taker.now()))
+            nethttp.http_net("api.predict.fun")["limits"] = "ratelimit-limit: 5000; ratelimit-remaining: 4000"
+            await asyncio.sleep(0.1)
+            self.assertGreater(taker.snipes, held)
+            # past the sniping seconds: none (the usual pace from then on)
+            clock.ms += T.SNIPE_UNTIL_MS
+            await asyncio.sleep(0.03)
+            after = taker.snipes
+            await asyncio.sleep(0.1)
+            self.assertEqual(taker.snipes, after)
+            task.cancel()
+            nethttp.http_net("api.predict.fun")["limits"] = ""
+        run(go())
+        # off by default, and never past SNIPE_SHARE of the budget
+        self.assertIsNone(make_taker(START)[0].snipe_every())
+        every = make_taker(START, RULE_SNIPE_MS="20", PREDICT_RATE_PER_MIN="220")[0].snipe_every()
+        self.assertAlmostEqual(every, 60 / (T.SNIPE_SHARE * 220))
+        with self.assertRaises(ValueError):
+            make_taker(START, RULE_SNIPE_MS="5")
+
+    def test_an_offer_a_rest_read_brings_first_is_bought_and_told_so(self) -> None:
+        from ruletaker.predict import predict_levels
+        from ruletaker.rules import race_text, races
+
+        async def go() -> tuple:
+            taker, api, _stream, _clock = await at_the_moment(2_000, RULE_SNIPE_MS="20", PREDICT_RATE_PER_MIN="6000")
+            # Predict's book has the offer (stamped 30 ms ago); no push has brought it
+            api.books[MID] = ((), predict_levels([["0.55", "100"]], False))
+            api.rest_stamps = {MID: int(time.time() * 1000) - 30}
+            task = asyncio.create_task(taker.verify_loop())
+            await asyncio.sleep(0.1)
+            task.cancel()
+            await asyncio.gather(*taker.sends)
+            order = taker.record(SLUG, "on")["orders"][0]
+            text = race_text(races(taker.recs, "on", 0)[0])
+            return len(api.created), order, text, taker.status()
+        created, order, text, status = run(go())
+        self.assertEqual(created, 1)
+        self.assertEqual(order.get("via"), "rest", order)
+        self.assertTrue(25 <= order["seen_wall"] - order["book_ts"] <= 200, order)
+        self.assertIn("REST 读到 ", text)
+        self.assertNotIn("推送 ", text)
+        self.assertIn("（REST 先看到的 1 张：盘口变化→读到 中位 ", status)
+
+
 class InPlayTest(unittest.TestCase):
     def test_course_buys_only_with_the_index_ahead(self) -> None:
         from ruletaker.index import IndexFeed

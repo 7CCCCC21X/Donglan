@@ -692,15 +692,25 @@ impl PredictApi {
     }
 
     pub async fn orderbook(&self, market_id: &str) -> Res<(Vec<Level>, Vec<Level>)> {
+        let (bids, asks, _) = self.orderbook_stamped(market_id).await?;
+        Ok((bids, asks))
+    }
+
+    /// ``orderbook`` with Predict's own timestamp on the book (updateTimestampMs, wall ms; 0 when it states none or an
+    /// impossible one): how old the book a REST read found is, as the pushes' are timed.
+    pub async fn orderbook_stamped(&self, market_id: &str) -> Res<(Vec<Level>, Vec<Level>, i64)> {
         let answer =
             self.call("GET", &format!("/markets/{}/orderbook", quote(market_id)), None, API_TIMEOUT, false, None).await?;
         let data = answer.get("data").cloned().unwrap_or(answer);
         let Some(d) = data.as_object().filter(|d| d.contains_key("bids") || d.contains_key("asks")) else {
             return Err(RemoteError::new("订单簿格式异常"));
         };
+        let stamp = d.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let stamp = if stamp > 0.0 && stamp <= (crate::util::now_ms() + 60_000) as f64 { stamp as i64 } else { 0 };
         Ok((
             predict_levels(d.get("bids").unwrap_or(&Value::Null), true),
             predict_levels(d.get("asks").unwrap_or(&Value::Null), false),
+            stamp,
         ))
     }
 

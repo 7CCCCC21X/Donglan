@@ -422,11 +422,19 @@ class PredictApi:
         return market
 
     async def orderbook(self, market_id: str) -> tuple[tuple, tuple]:
+        bids, asks, _ = await self.orderbook_stamped(market_id)
+        return bids, asks
+
+    async def orderbook_stamped(self, market_id: str) -> tuple[tuple, tuple, int]:
+        """``orderbook`` with Predict's own timestamp on the book (updateTimestampMs, wall ms; 0 when it states none or an
+        impossible one): how old the book a REST read found is, as the pushes' are timed."""
         answer = await self.call("GET", f"/markets/{urllib.parse.quote(str(market_id))}/orderbook")
         data = answer.get("data", answer) if isinstance(answer, dict) else {}
         if not isinstance(data, dict) or ("bids" not in data and "asks" not in data):
             raise RemoteError("订单簿格式异常")
-        return predict_levels(data.get("bids"), True), predict_levels(data.get("asks"), False)
+        stamp = data.get("updateTimestampMs")
+        ok = isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= time.time() * 1000 + 60_000
+        return predict_levels(data.get("bids"), True), predict_levels(data.get("asks"), False), int(stamp) if ok else 0
 
     async def create_order(self, body: Any, digest: str, checked: bool = True, check: str = "") -> dict:
         """POST /orders -> {"order_id", "hash"}; ``body`` the request (a dict, or its JSON bytes made beforehand), ``digest`` the

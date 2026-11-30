@@ -3166,6 +3166,100 @@ fn the_rest_reads_at_the_moment_keep_within_the_key_s_budget() {
     assert!((every(&[("PREDICT_RATE_PER_MIN", "1100")]) - 0.34).abs() < 1e-9); // (a bigger budget alone changes nothing)
 }
 
+/// A rig at ``after_ms`` past the soonest window's makers' moment, the window found, its market open for matching and the
+/// taker checking every second.
+async fn at_the_moment(after_ms: i64, pairs: &[(&str, &str)]) -> Rig {
+    let lead = 300 * 60_000; // (RULE_LEAD_MINUTES' default; the rig's own is 0)
+    let mut all = vec![("RULE_LEAD_MINUTES", "300")];
+    all.extend_from_slice(pairs);
+    let r = rig(start() - lead + after_ms, &all);
+    r.found().await;
+    {
+        let t = r.me.borrow();
+        let w = t.track.get(&slug_of(start())).unwrap();
+        w.borrow_mut().open_ms = t.now();
+        assert!(t.fast, "checking every second at the makers' moment");
+    }
+    r
+}
+
+#[test]
+fn the_rest_reads_keep_their_own_pace_with_no_push_coming() {
+    run(async {
+        // a quiet book at the makers' moment: no push wakes a turn — the reads go at RULE_VERIFY_MS all the same
+        let r = at_the_moment(5_000, &[("RULE_VERIFY_MS", "100"), ("PREDICT_RATE_PER_MIN", "1100")]).await;
+        let before = r.me.borrow().verifies;
+        let task = crate::sync::spawn(flow::verify_loop(Rc::downgrade(&r.me)));
+        crate::sync::sleep(0.55).await;
+        task.abort();
+        let reads = r.me.borrow().verifies - before;
+        assert!((4..=7).contains(&reads), "{reads} reads in 0.55 s at 100 ms");
+    });
+}
+
+#[test]
+fn the_snipe_reads_run_dense_just_after_the_moment_within_the_key_s_budget() {
+    run(async {
+        let pairs = [("RULE_SNIPE_MS", "20"), ("PREDICT_RATE_PER_MIN", "6000")];
+        let r = at_the_moment(2_000, &pairs).await;
+        assert_eq!(r.me.borrow().snipe_every(), Some(0.02));
+        let task = crate::sync::spawn(flow::verify_loop(Rc::downgrade(&r.me)));
+        crate::sync::sleep(0.3).await;
+        let snipes = r.me.borrow().snipes;
+        assert!((10..=16).contains(&snipes), "{snipes} reads in 0.3 s at 20 ms");
+        // the key's own budget this minute down to the reserve: no more of them (an order is never refused for reads spent)
+        crate::http::http().net.borrow_mut().entry("api.predict.fun".into()).or_default().limits =
+            "ratelimit-limit: 5000; ratelimit-remaining: 299".into();
+        let held = r.me.borrow().snipes;
+        crate::sync::sleep(0.1).await;
+        assert_eq!(r.me.borrow().snipes, held);
+        assert!(r.me.borrow().fast_line(r.me.borrow().now()).contains("剩的额度太少，暂停"));
+        crate::http::http().net.borrow_mut().entry("api.predict.fun".into()).or_default().limits =
+            "ratelimit-limit: 5000; ratelimit-remaining: 4000".into();
+        crate::sync::sleep(0.1).await;
+        assert!(r.me.borrow().snipes > held);
+        // past the sniping seconds: none (the usual pace from then on)
+        r.advance(taker::SNIPE_UNTIL_MS);
+        crate::sync::sleep(0.03).await;
+        let after = r.me.borrow().snipes;
+        crate::sync::sleep(0.1).await;
+        assert_eq!(r.me.borrow().snipes, after);
+        task.abort();
+        // off by default, and never past SNIPE_SHARE of the budget
+        assert_eq!(rig(start(), &[]).me.borrow().snipe_every(), None);
+        let every = rig(start(), &[("RULE_SNIPE_MS", "20"), ("PREDICT_RATE_PER_MIN", "220")]).me.borrow().snipe_every();
+        assert!((every.unwrap() - 60.0 / (taker::SNIPE_SHARE * 220.0)).abs() < 1e-9);
+        assert!(Config::from_env(&env_of(&[("RULE_SNIPE_MS", "5")])).is_err());
+    });
+}
+
+#[test]
+fn an_offer_a_rest_read_brings_first_is_bought_and_told_so() {
+    run(async {
+        let r = at_the_moment(2_000, &[("RULE_SNIPE_MS", "20"), ("PREDICT_RATE_PER_MIN", "6000")]).await;
+        // Predict's book has the offer (stamped 30 ms ago); no push has brought it
+        let mut offer = book(&[("0.55", "100")], &[]);
+        offer["updateTimestampMs"] = json!(crate::util::now_ms() - 30);
+        r.api.books.borrow_mut().insert(MID.into(), offer);
+        let task = crate::sync::spawn(flow::verify_loop(Rc::downgrade(&r.me)));
+        crate::sync::sleep(0.1).await;
+        task.abort();
+        r.sends().await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        let o = r.order(0);
+        assert_eq!(o.s("via"), "rest", "{o:?}");
+        assert!((25..=200).contains(&(o.i("seen_wall") - o.i("book_ts"))), "{o:?}");
+        let text = {
+            let t = r.me.borrow();
+            let rows = crate::rules::races(&t.recs, "on", 0);
+            crate::rules::race_text(&rows[0])
+        };
+        assert!(text.contains("REST 读到 ") && !text.contains("推送 "), "{text}");
+        let status = r.me.borrow().status();
+        assert!(status.contains("（REST 先看到的 1 张：盘口变化→读到 中位 "), "{status}");
+    });
+}
+
 #[test]
 fn an_order_s_round_trip_is_told_in_parts() {
     run(async {

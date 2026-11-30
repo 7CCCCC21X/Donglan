@@ -96,6 +96,10 @@ class FakeApi:
             await asyncio.sleep(self.market_delay)  # (Predict slow to answer: answered as it stands once the wait is over)
         return dict(self.markets[mid])
 
+    async def orderbook_stamped(self, mid: str) -> tuple:
+        """``orderbook`` with Predict's stamp on the book (``rest_stamps``; 0: none stated)."""
+        return (*await self.orderbook(mid), getattr(self, "rest_stamps", {}).get(mid, 0))
+
     async def orderbook(self, mid: str) -> tuple:
         self.calls.append(("book", mid))
         if self.clock is not None:

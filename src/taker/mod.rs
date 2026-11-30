@@ -108,6 +108,18 @@ pub const LAG_EVERY_S: f64 = 0.1;
 pub const SPRINT_MS: i64 = 15 * 60_000;
 pub const HOT_BEFORE_MS: i64 = 10_000;
 pub const HOT_AFTER_MS: i64 = 120_000;
+/// RULE_SNIPE_MS's reads: the seconds after a window's makers' moment they run in (most offers recorded showed 2–15 s after
+/// the quarter hour, 7 s the median), at most SNIPE_PARALLEL on their way at once, within SNIPE_SHARE of PREDICT_RATE_PER_MIN,
+/// and only while the key's own budget left this minute (Predict's ratelimit-remaining) stays above SNIPE_RESERVE — an
+/// order never refused for reads spent.
+pub const SNIPE_FROM_MS: i64 = 500;
+pub const SNIPE_UNTIL_MS: i64 = 15_000;
+pub const SNIPE_PARALLEL: usize = 3;
+pub const SNIPE_SHARE: f64 = 0.7;
+pub const SNIPE_RESERVE: i64 = 300;
+/// The REST reads' own clock: looked at this often while the taker checks every second — a quiet book wakes no turn, and the
+/// reads went no faster than the turns (one a second) before.
+pub const VERIFY_POLL_S: f64 = 0.01;
 pub const ALLOWANCE_MS: i64 = 60_000;
 /// (the Python version's 10**40 is past u128: an allowance read on-chain saturates at u128::MAX, so 10**37 tells the same apart —
 /// the "approve max" allowance from any finite one an order could spend)
@@ -187,6 +199,8 @@ pub struct Win {
     pub index_wall: i64,
     pub indexed: i64,
     pub book_at: (i64, i64),
+    /// the book of the last look a REST read brought (no push had it then)
+    pub book_rest: bool,
     pub there: f64,
     /// monotonic: the window's last REST read beside the pushes
     pub rest_at: Option<f64>,
@@ -268,6 +282,11 @@ pub struct Taker {
     pub warmed: bool,
     pub warming: Option<JoinHandle<()>>,
     pub verifying: Option<JoinHandle<()>>,
+    /// RULE_SNIPE_MS's reads on their way (at most SNIPE_PARALLEL)
+    pub sniping: Vec<JoinHandle<()>>,
+    /// monotonic: the last of them asked
+    pub snipe_at: f64,
+    pub snipes: u64,
     /// a connection being opened to be kept ready (flow::keep_warm, out of the busy stretches)
     pub prewarming: Option<JoinHandle<()>>,
     pub verify_at: f64,
@@ -449,6 +468,9 @@ impl Taker {
             warmed: false,
             warming: None,
             verifying: None,
+            sniping: vec![],
+            snipe_at: 0.0,
+            snipes: 0,
             prewarming: None,
             verify_at: 0.0,
             verifies: 0,
