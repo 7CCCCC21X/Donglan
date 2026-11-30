@@ -194,7 +194,7 @@ seal_secrets() {  # seal_secrets FILE: FILE's lines kept encrypted in SSTORE —
 }
 
 drop_copy() {  # drop_copy FILE...: copies of the settings file no longer wanted, their bytes overwritten — but a name that is
-  # the settings file itself (a hard link to it) only taken away: overwriting it would empty the file in use (11-30 00:50: a
+  # the settings file itself (a hard link to it) only taken away: overwriting it would empty the file in use (12-01 00:49: a
   # key set again left the file as it was, its "copy" was a second name of it, and its overwrite left the service on nothing)
   local f
   for f in "$@"; do

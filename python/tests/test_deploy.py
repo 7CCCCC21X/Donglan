@@ -398,7 +398,7 @@ class VmKeyTest(unittest.TestCase):
             self.assertNotIn("restart", f.read())
 
     def test_a_key_set_again_or_an_empty_one_leaves_the_rest_of_the_settings_file(self) -> None:
-        # (11-30 00:50: a key set when nothing in the settings file was to change — the same one again, an empty one never kept
+        # (12-01 00:49: a key set when nothing in the settings file was to change — the same one again, an empty one never kept
         # — had its "copy" made a second name of the file in use; overwriting that copy emptied the file, and the service came
         # back on nothing: RULE_TAKER=off, no Telegram commands, no PREDICT_ACCOUNT)
         rest = ["RULE_TAKER=paper", "PREDICT_ACCOUNT=0x" + "ab" * 20, "TELEGRAM_CHAT_ID=1", "RULE_WS_CONNECTIONS=3",
