@@ -51,11 +51,14 @@ def http_net(host: str) -> dict:
         return HTTP_NET.setdefault(host, {"connect": collections.deque(maxlen=40), "edge": "", "limits": ""})
 
 
-def _note_limits(host: str, headers: Any) -> None:
-    """The answer's rate-limit headers, as sent ("x-ratelimit-limit: 600; …"), kept for the host when it had any."""
+def _note_limits(host: str, headers: Any, trace: dict | None = None) -> None:
+    """The answer's rate-limit headers, as sent ("x-ratelimit-limit: 600; …"), kept for the host when it had any — and in the
+    request's own ``trace`` (this answer's own, whatever other requests' answers bring meanwhile)."""
     found = [f"{k.lower()}: {str(v)[:40]}" for k, v in headers if "ratelimit" in k.lower() or "rate-limit" in k.lower()]
     if found:
         http_net(host)["limits"] = "; ".join(found)
+        if trace is not None:
+            trace["limits"] = "; ".join(found)
 
 
 def budget_of(limits: str) -> tuple[int, int] | None:
@@ -264,18 +267,18 @@ def request(url: str, payload: Any = None, timeout: float = 15, headers: dict[st
     if trace is not None:  # (an order's way out: the moment its thread took it up)
         trace["started"] = time.monotonic()
     if split.scheme != "https" or not host or _proxied(host):
-        return _request_urllib(url, data, hdrs, timeout, host)
+        return _request_urllib(url, data, hdrs, timeout, host, trace)
     return _request_keepalive(url, split, data, hdrs, timeout, gate, trace)
 
 
-def _request_urllib(url: str, data: bytes | None, hdrs: dict[str, str], timeout: float, host: str) -> bytes:
+def _request_urllib(url: str, data: bytes | None, hdrs: dict[str, str], timeout: float, host: str, trace: dict | None = None) -> bytes:
     req = urllib.request.Request(url, data=data, headers={k: v for k, v in hdrs.items() if k.lower() not in SECRET_HEADERS})
     for name, value in hdrs.items():
         if name.lower() in SECRET_HEADERS:
             req.add_unredirected_header(name, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as response:
-            _note_limits(host, response.headers.items())
+            _note_limits(host, response.headers.items(), trace)
             raw = _read_body(response, timeout)
             return _inflate(raw, response.headers.get("Content-Encoding", ""))
     except urllib.error.HTTPError as error:
@@ -347,7 +350,7 @@ def _request_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str,
         status = response.status
         if edge := (response.getheader("cf-ray") or response.getheader("server")):
             http_net(host)["edge"] = str(edge)[:40]
-        _note_limits(host, response.getheaders())
+        _note_limits(host, response.getheaders(), trace)
         try:
             if status >= 400:
                 raw = b""

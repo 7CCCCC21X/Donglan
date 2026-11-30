@@ -218,6 +218,9 @@ class Config:
     # the spare keys (RULE_API_KEY_2 … RULE_API_KEY_9, in that order; empty ones and repeats of the main one left out): a 429 on
     # the key in use moves the requests to the next free one
     api_spares: tuple = dataclasses.field(default=(), repr=False)
+    # PREDICT_API_KEY when RULE_API_KEY is set to another key (and it is no spare): not used here — the self-check reads through it
+    # once, to show its budget beside the ones in use (whose it is, which to give this service)
+    other_api_key: str = dataclasses.field(default="", repr=False)
     private_key: str = dataclasses.field(default="", repr=False)
     key_kept: str = ""                # where the key came from: "stored" (kept encrypted on this machine), "settings" (the
                                       # settings file: plain text), "both" (the same key in both: the plain copy is to go), "" (none)
@@ -311,7 +314,8 @@ class Config:
             rules=rules,
             trading_allowed=allowed(e.get("LIVE_TRADING_ALLOWED")),
             api_key=key, own_key=bool(own) and own != shared,
-            api_spares=tuple(dict.fromkeys(k for k in (str(e.get(f"RULE_API_KEY_{n}", "")).strip() for n in range(2, 10)) if k and k != key)),
+            api_spares=(spares := tuple(dict.fromkeys(k for k in (str(e.get(f"RULE_API_KEY_{n}", "")).strip() for n in range(2, 10)) if k and k != key))),
+            other_api_key=shared if own and shared and own != shared and shared not in spares else "",
             private_key=private_key, key_kept=key_kept, key_store=stored.store, secrets_kept=secrets_kept, account=account,
             chain_id=int(bounded(e, "PREDICT_CHAIN_ID", 56, 1, 10 ** 9)),
             rpc_url=str(e.get("BSC_RPC_URL", "")).strip().rstrip("/"),

@@ -384,21 +384,35 @@ impl PredictApi {
     /// One read through key ``k`` alone (a spare checked before it is needed): its round trip, ms — or why Predict refused it.
     /// Outside the budget and the cooling: the self-check's, a handful a check.
     pub async fn try_key(&self, k: usize, path: &str) -> Res<f64> {
+        let key = self.keys.get(k).cloned().unwrap_or_default();
+        self.try_with(&key, path).await.0
+    }
+
+    /// One read through ``key`` alone — a spare, or a key this service does not use, checked before it is relied on: its round
+    /// trip (ms) or why Predict refused it, and the key's own budget as that very answer stated it ((limit, left) this minute;
+    /// None when it stated none). No sign-in token goes with it (a market read needs none). Outside the budget and the cooling:
+    /// the self-check's, a handful a check.
+    pub async fn try_with(&self, key: &str, path: &str) -> (Res<f64>, Option<(i64, i64)>) {
         let began = mono();
+        let trace = Rc::new(crate::http::Trace::default());
         let req = Req {
             url: format!("{}{path}", self.base),
             payload: None,
             timeout: API_TIMEOUT,
-            headers: self.headers_for(k),
+            headers: if key.is_empty() { vec![] } else { vec![("x-api-key".to_string(), key.to_string())] },
             gate: None,
-            trace: None,
+            trace: Some(trace.clone()),
         };
-        let raw = self.transport.request(req).await?;
-        let answer: Value = serde_json::from_slice(&raw).map_err(|_| RemoteError::new("Predict 接口未返回有效 JSON"))?;
-        match answer.get("success") {
-            None | Some(Value::Bool(true)) => Ok((mono() - began) * 1000.0),
-            _ => Err(RemoteError::new(http_error_text(&answer))),
-        }
+        let got = self.transport.request(req).await;
+        let budget = crate::http::budget_of(&trace.limits.borrow());
+        let result = got.and_then(|raw| {
+            let answer: Value = serde_json::from_slice(&raw).map_err(|_| RemoteError::new("Predict 接口未返回有效 JSON"))?;
+            match answer.get("success") {
+                None | Some(Value::Bool(true)) => Ok((mono() - began) * 1000.0),
+                _ => Err(RemoteError::new(http_error_text(&answer))),
+            }
+        });
+        (result, budget)
     }
 
     /// The key a request goes through: the one in use while it is free, else the next free one (then in use from now on).

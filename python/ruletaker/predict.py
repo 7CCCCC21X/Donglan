@@ -230,16 +230,29 @@ class PredictApi:
     async def try_key(self, k: int, path: str) -> float:
         """One read through key ``k`` alone (a spare checked before it is needed): its round trip, ms — or why Predict refused it
         (RemoteError). Outside the budget and the cooling: the self-check's, a handful a check."""
-        began = time.perf_counter()
-        raw = await asyncio.get_running_loop().run_in_executor(READ_POOL, functools.partial(
-            http.request, self.base + path, None, API_TIMEOUT, self.headers_for(k)))
+        got, _ = await self.try_with(self.keys[k] if 0 <= k < len(self.keys) else self.api_key, path)
+        if isinstance(got, BaseException):
+            raise got
+        return got
+
+    async def try_with(self, key: str, path: str) -> tuple[Any, tuple[int, int] | None]:
+        """One read through ``key`` alone — a spare, or a key this service does not use, checked before it is relied on: its round
+        trip (ms) or why Predict refused it (the RemoteError itself), and the key's own budget as that very answer stated it
+        ((limit, left) this minute; None when it stated none). No sign-in token goes with it (a market read needs none)."""
+        began, trace = time.perf_counter(), {}
         try:
-            answer = loads(raw) if raw else {}
-        except (ValueError, UnicodeDecodeError):
-            raise RemoteError("Predict 接口未返回有效 JSON") from None
-        if not isinstance(answer, dict) or answer.get("success", True) is not True:
-            raise RemoteError(http_error_text(answer) if isinstance(answer, dict) else type(answer).__name__)
-        return (time.perf_counter() - began) * 1000
+            raw = await asyncio.get_running_loop().run_in_executor(READ_POOL, functools.partial(
+                http.request, self.base + path, None, API_TIMEOUT, {"x-api-key": key} if key else {}, trace=trace))
+            try:
+                answer = loads(raw) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                raise RemoteError("Predict 接口未返回有效 JSON") from None
+            if not isinstance(answer, dict) or answer.get("success", True) is not True:
+                raise RemoteError(http_error_text(answer) if isinstance(answer, dict) else type(answer).__name__)
+            got: Any = (time.perf_counter() - began) * 1000
+        except RemoteError as error:
+            got = error
+        return got, http.budget_of(trace.get("limits", ""))
 
     async def call(self, method: str, path: str, payload: Any = None, timeout: float = API_TIMEOUT, priority: bool = False,
                    check: str = "") -> Any:

@@ -327,16 +327,56 @@ class SpareKeyTest(unittest.TestCase):
             api.keys, api.active, api.switches = ["k", "B", "WRONGKEY"], 0, collections.deque()
             api.key_cooling = lambda k: 0.0
 
-            async def try_key(k: int, path: str) -> float:
-                if api.keys[k] == "WRONGKEY":
-                    raise RemoteError("HTTP 401: Invalid API key")
-                return 12.0
-            api.try_key = try_key
+            async def try_with(key: str, path: str) -> tuple:
+                if key == "WRONGKEY":
+                    return RemoteError("HTTP 401: Invalid API key"), None
+                return 12.0, None
+            api.try_with = try_with
             return await taker.self_check()
         text = run(go())
         self.assertIn("API Key：主用 + 备用 2 把，现在用第 1 把｜第 2 把（…B）可用 12 ms", text)
         self.assertIn("❌ 备用 API Key 被 Predict 拒绝：第 3 把（…GKEY）", text)
         self.assertNotIn("WRONGKEY", text)  # never the whole key
+
+    def test_the_self_check_shows_each_key_s_budget_and_the_one_to_put_first(self) -> None:
+        import collections
+
+        from ruletaker import http as nethttp
+        from ruletaker.config import Config
+        from ruletaker.util import RemoteError
+        budgets = {"BIGKEY": (5000, 4998), "OLDKEY": (5000, 800)}
+
+        async def go(main: str) -> str:
+            taker, api, *_ = make_taker(START - 3_600_000, RULE_API_KEY="k", PREDICT_API_KEY="OLDKEY", RULE_API_KEY_2="BIGKEY")
+            await found(taker, api)
+            api.keys, api.active, api.switches = ["k", "BIGKEY"], 0, collections.deque()
+            api.key_cooling = lambda k: 0.0
+            nethttp.http_net("api.predict.fun")["limits"] = main  # (the main key's own answer to the read before)
+
+            async def try_with(key: str, path: str) -> tuple:
+                return RemoteError("HTTP 404: not found"), budgets.get(key)  # (that quarter not listed yet: the key passed)
+            api.try_with = try_with
+            try:
+                return await taker.self_check()
+            finally:
+                nethttp.http_net("api.predict.fun")["limits"] = ""
+        text = run(go("ratelimit-limit: 240; ratelimit-remaining: 230"))
+        # the spare: usable, its own budget (nobody else on it)
+        self.assertIn("第 2 把（…GKEY）可用，额度每分钟 5000，这一分钟已用 2", text)
+        # the settings' PREDICT_API_KEY RULE_API_KEY stands in for: read once — huice on it (as src/taker/control.rs says it)
+        self.assertIn("原来那把 Key（PREDICT_API_KEY，…DKEY）：这边没在用（RULE_API_KEY 优先）｜可用，额度每分钟 5000，这一分钟已用 4200"
+                      "（别的程序在用）——别的程序在用（多半是 huice），留给它", text)
+        # the spare's budget is bigger than the main one's: put it first (never the one huice is on)
+        self.assertIn("第 2 把（…GKEY）（每分钟 5000）的额度比主用那把（每分钟 240）大", text)
+        self.assertNotIn("原来那把 Key（PREDICT_API_KEY，…DKEY）（每分钟", text)
+        self.assertTrue("OLDKEY" not in text and "BIGKEY" not in text, text)  # never a whole key
+        self.assertNotIn("换成主用更好", run(go("ratelimit-limit: 5000; ratelimit-remaining: 4990")))
+        for env in ({"RULE_API_KEY": "k"}, {"PREDICT_API_KEY": "k"}, {"RULE_API_KEY": "k", "PREDICT_API_KEY": "k"},
+                    {"RULE_API_KEY": "k", "PREDICT_API_KEY": "OLDKEY", "RULE_API_KEY_2": "OLDKEY"}):
+            self.assertEqual(Config.from_env(env).other_api_key, "", env)
+        c = Config.from_env({"RULE_API_KEY": "k", "PREDICT_API_KEY": "OLDKEY"})
+        self.assertEqual(c.other_api_key, "OLDKEY")
+        self.assertNotIn("OLDKEY", repr(c))
 
     def test_the_spare_keys_are_read_from_the_settings(self) -> None:
         from ruletaker.config import Config

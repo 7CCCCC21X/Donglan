@@ -317,6 +317,9 @@ pub struct Config {
     /// the spare keys (RULE_API_KEY_2 … RULE_API_KEY_9, in that order; empty ones and repeats of the main one left out): a 429
     /// on the key in use moves the requests to the next free one
     pub api_spares: Vec<String>,
+    /// PREDICT_API_KEY when RULE_API_KEY is set to another key (and it is no spare): not used here — the self-check reads
+    /// through it once, to show its budget beside the ones in use (whose it is, which to give this service)
+    pub other_api_key: String,
     pub private_key: String,
     /// where the private key came from: "stored" (kept encrypted on this machine), "settings" (the settings file: plain text),
     /// "both" (the same key in both: the plain copy is to go), "" (none)
@@ -362,6 +365,7 @@ impl Default for Config {
             api_key: String::new(),
             own_key: false,
             api_spares: vec![],
+            other_api_key: String::new(),
             private_key: String::new(),
             key_kept: "",
             key_store: false,
@@ -490,6 +494,13 @@ impl Config {
             let v = get(e, name, default).trim().trim_end_matches('/').to_string();
             if v.is_empty() { default.to_string() } else { v }
         };
+        let mut spares: Vec<String> = vec![];
+        for n in 2..=9 {
+            let k = get(e, &format!("RULE_API_KEY_{n}"), "").trim().to_string();
+            if !k.is_empty() && k != key && !spares.contains(&k) {
+                spares.push(k);
+            }
+        }
         let mut log_level = get(e, "LOG_LEVEL", "INFO").trim().to_uppercase();
         if log_level.is_empty() {
             log_level = "INFO".into();
@@ -498,16 +509,12 @@ impl Config {
             rules,
             trading_allowed: allowed(e.get("LIVE_TRADING_ALLOWED").map(String::as_str)),
             own_key: !own.is_empty() && own != shared,
-            api_spares: {
-                let mut spares: Vec<String> = vec![];
-                for n in 2..=9 {
-                    let k = get(e, &format!("RULE_API_KEY_{n}"), "").trim().to_string();
-                    if !k.is_empty() && k != key && !spares.contains(&k) {
-                        spares.push(k);
-                    }
-                }
-                spares
+            other_api_key: if !own.is_empty() && !shared.is_empty() && own != shared && !spares.contains(&shared) {
+                shared
+            } else {
+                String::new()
             },
+            api_spares: spares,
             api_key: key,
             private_key,
             key_kept,

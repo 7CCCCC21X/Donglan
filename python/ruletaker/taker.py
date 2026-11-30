@@ -206,6 +206,17 @@ def key_tail(key: str) -> str:
     return str(key)[-4:]
 
 
+def key_quota(budget: tuple[int, int] | None, ours: int) -> tuple[str, bool]:
+    """A key's budget as one answer of Predict's stated it — "，额度每分钟 5000，这一分钟已用 38" ("" when it stated none) — and
+    whether another program is on it (more of it used this minute than ``ours`` by more than a tenth of it, 30 at least)."""
+    if budget is None:
+        return "", False
+    limit, left = budget
+    used = max(0, limit - left)
+    busy = used - ours > max(limit // 10, 30)
+    return f"，额度每分钟 {limit}，这一分钟已用 {used}" + ("（别的程序在用）" if busy else ""), busy
+
+
 def key_budget_line(limits: str, ours: int) -> tuple[bool, str] | None:
     """The key's use as Predict counts it (its rate-limit headers) against our own requests of the same minute: another program
     on the same key shows as the difference (Railway's huice lending it out: RULE_KEY_LEND). (a warning?, the line); None
@@ -2428,6 +2439,7 @@ class RuleTaker:
                         ok(f"下单接口在这个区域可用（空订单被拒为无效：HTTP {status}，这是预期的；要连签名一起验证用 /test）")
                     else:
                         warn(f"下单接口没回答清楚：{clean_error(error) or type(error).__name__}")
+        main_limit = None  # (the main key's budget a minute, as Predict's answer to the read below states it)
         if self.config.api_key:
             mid = next((str(w["market"]["id"]) for w in sorted(self.track.values(), key=lambda w: w["start"]) if w["market"] is not None), "")
             began = time.perf_counter()
@@ -2441,6 +2453,7 @@ class RuleTaker:
                 (ok if took < 150 else warn)(f"Predict 读取：一次往返 {took:.0f} ms" + (f"｜入口 {net['edge']}" if net.get("edge") else "")
                                               + ("" if took < 150 else "（偏慢：rt.sh probe 量一下别的区域）"))
                 # (that read's answer brought the key's figures: is anyone else on it?)
+                main_limit = (nethttp.budget_of(net.get("limits") or "") or (None, None))[0]
                 line = key_budget_line(net.get("limits") or "", self.api.pacer.last_minute())
                 if line:
                     (warn if line[0] else ok)(line[1])
@@ -2448,20 +2461,26 @@ class RuleTaker:
                 no(f"Predict 读取失败：{clean_error(error) or type(error).__name__}")
         elif s.mode != "off":
             no("没有 API Key（RULE_API_KEY / PREDICT_API_KEY）")
-        # the spare keys: each asked once now (a read through it alone), so one Predict refuses is found here, not in a race
+        # the spare keys: each asked once now (a read through it alone), so one Predict refuses is found here, not in a race — and
+        # with it the key's own budget this minute (that answer's figures): which key is best put first
         keys = list(getattr(self.api, "keys", ()))
+        path = f"/categories/btc-updown-15m-{(now - now % 900_000) // 1000}"
+        better: list[str] = []
         if len(keys) > 1:
-            path = f"/categories/btc-updown-15m-{(now - now % 900_000) // 1000}"
             fine, refused = [], []
             for k in range(1, len(keys)):
                 name = f"第 {k + 1} 把（…{key_tail(keys[k])}）"
-                try:
-                    fine.append(f"{name}可用 {await self.api.try_key(k, path):.0f} ms")
-                except Exception as error:
-                    if http_status(error) == 404:
-                        fine.append(f"{name}可用")  # (that quarter not listed yet: the key passed)
-                    else:
-                        refused.append(f"{name}：{clean_error(error) or type(error).__name__}")
+                got, budget = await self.api.try_with(keys[k], path)
+                quota, busy = key_quota(budget, self.api.pacer.last_minute() if self.api.active == k else 0)
+                if not isinstance(got, BaseException):
+                    fine.append(f"{name}可用 {got:.0f} ms{quota}")
+                elif http_status(got) == 404:
+                    fine.append(f"{name}可用{quota}")  # (that quarter not listed yet: the key passed)
+                else:
+                    refused.append(f"{name}：{clean_error(got) or type(got).__name__}")
+                    continue
+                if budget is not None and main_limit is not None and budget[0] > main_limit and not busy:
+                    better.append(f"{name}（每分钟 {budget[0]}）")
             switched = sum(1 for at, _, _ in list(self.api.switches) if time.monotonic() - at < 86_400)
             cooling = [f"第 {k + 1} 把还要冷却 {int(self.api.key_cooling(k)) + 1} 秒" for k in range(len(keys)) if self.api.key_cooling(k) > 0]
             text = (f"API Key：主用 + 备用 {len(keys) - 1} 把，现在用第 {self.api.active + 1} 把" + (f"｜{'、'.join(fine)}" if fine else "")
@@ -2471,6 +2490,24 @@ class RuleTaker:
                 no(f"备用 API Key 被 Predict 拒绝：{'；'.join(refused)}（rt.sh edit 改正或删掉这一行）")
             else:
                 ok(text)
+        # the settings' PREDICT_API_KEY that RULE_API_KEY stands in for: not used here — read once, to show its budget and whether
+        # another program (huice) is on it
+        if other := getattr(self.config, "other_api_key", ""):
+            name = f"原来那把 Key（PREDICT_API_KEY，…{key_tail(other)}）"
+            got, budget = await self.api.try_with(other, path)
+            quota, busy = key_quota(budget, 0)
+            used = "——别的程序在用（多半是 huice），留给它" if busy else ""
+            if not isinstance(got, BaseException):
+                ok(f"{name}：这边没在用（RULE_API_KEY 优先）｜可用 {got:.0f} ms{quota}{used}")
+            elif http_status(got) == 404:
+                ok(f"{name}：这边没在用（RULE_API_KEY 优先）｜可用{quota}{used}")
+            else:
+                warn(f"{name}：Predict 拒绝了（{clean_error(got) or type(got).__name__}）——这边没在用，不影响")
+            if budget is not None and main_limit is not None and budget[0] > main_limit and not busy:
+                better.append(f"{name}（每分钟 {budget[0]}）")
+        if better and main_limit is not None:
+            warn(f"{'、'.join(better)}的额度比主用那把（每分钟 {main_limit}）大，又没有别的程序在用：换成主用更好——"
+                 "bash deploy/gcp/rt.sh set RULE_API_KEY 填那一把（原来的主用可以改填成备用）")
         limited = sum(1 for at in list(getattr(self.api, "limited", ())) if time.monotonic() - at < 86_400)
         if limited:
             warn(f"最近一天被 Predict 限流（429）{limited} 次：每次这里所有请求停 {PredictApi.BACKOFF_SECONDS} 秒以上，期间不下新单")

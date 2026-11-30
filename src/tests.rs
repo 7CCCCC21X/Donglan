@@ -87,6 +87,8 @@ pub struct FakePredict {
     pub on_429: RefCell<Option<PathHook>>,
     /// API keys Predict does not know (401)
     pub unknown_keys: RefCell<HashSet<String>>,
+    /// per API key: the rate-limit headers Predict's answers to it carry ("ratelimit-limit: 5000; ratelimit-remaining: …")
+    pub key_limits: RefCell<HashMap<String, String>>,
     /// a chain node's slip: this as the result of every eth_call and eth_getBalance ("0x", null, bad hex …)
     pub chain_slip: RefCell<Option<Value>>,
     /// the sign-in refused with this (Predict's auth down a moment)
@@ -262,6 +264,14 @@ impl Transport for FakePredict {
                 return self.rpc(req.payload.as_deref().map(Vec::as_slice).unwrap_or(b"{}"));
             }
             let key = req.headers.iter().find(|(h, _)| h == "x-api-key").map(|(_, v)| v.clone()).unwrap_or_default();
+            let limits = self.key_limits.borrow().get(&key).cloned();
+            if let Some(limits) = limits {
+                // (as the network layer keeps an answer's rate-limit headers: for the host, and for the request's own trace)
+                crate::http::http().net.borrow_mut().entry("api.predict.fun".into()).or_default().limits = limits.clone();
+                if let Some(t) = &req.trace {
+                    *t.limits.borrow_mut() = limits;
+                }
+            }
             if self.limited_keys.borrow().contains(&key) {
                 let meanwhile = self.on_429.borrow().clone();
                 if let Some(meanwhile) = meanwhile {
@@ -2878,6 +2888,45 @@ fn the_self_check_tries_each_spare_key() {
         assert!(text.contains("❌ 备用 API Key 被 Predict 拒绝：第 3 把（…GKEY）"), "{text}");
         assert!(!text.contains("WRONGKEY"), "never the whole key: {text}");
     });
+}
+
+#[test]
+fn the_self_check_shows_each_key_s_budget_and_the_one_to_put_first() {
+    run(async {
+        let pairs = [("RULE_API_KEY", "k"), ("PREDICT_API_KEY", "OLDKEY"), ("RULE_API_KEY_2", "BIGKEY")];
+        let r = rig(start() - 3_600_000, &pairs);
+        r.found().await;
+        r.api.key_limits.borrow_mut().extend([
+            ("k".to_string(), "ratelimit-limit: 240; ratelimit-remaining: 230".to_string()),
+            ("BIGKEY".to_string(), "ratelimit-limit: 5000; ratelimit-remaining: 4998".to_string()),
+            ("OLDKEY".to_string(), "ratelimit-limit: 5000; ratelimit-remaining: 800".to_string()),
+        ]);
+        let text = control::self_check(&r.me).await;
+        // the spare: usable, its own budget (nobody else on it)
+        assert!(text.contains("第 2 把（…GKEY）可用，额度每分钟 5000，这一分钟已用 2"), "{text}");
+        // the settings' PREDICT_API_KEY RULE_API_KEY stands in for: read once — huice on it
+        assert!(
+            text.contains("原来那把 Key（PREDICT_API_KEY，…DKEY）：这边没在用（RULE_API_KEY 优先）｜可用，额度每分钟 5000，这一分钟已用 4200（别的程序在用）——别的程序在用（多半是 huice），留给它"),
+            "{text}"
+        );
+        // the spare's budget is bigger than the main one's: put it first (never the one huice is on)
+        assert!(text.contains("第 2 把（…GKEY）（每分钟 5000）的额度比主用那把（每分钟 240）大"), "{text}");
+        assert!(!text.contains("原来那把 Key（PREDICT_API_KEY，…DKEY）（每分钟"), "{text}");
+        assert!(!text.contains("OLDKEY") && !text.contains("BIGKEY"), "never a whole key: {text}");
+        // the main key the biggest: no such word
+        r.api.key_limits.borrow_mut().insert("k".into(), "ratelimit-limit: 5000; ratelimit-remaining: 4990".into());
+        assert!(!control::self_check(&r.me).await.contains("换成主用更好"));
+    });
+    // only RULE_API_KEY, or only PREDICT_API_KEY, or the same key in both: nothing "原来" to read
+    for pairs in [vec![("RULE_API_KEY", "k")], vec![("PREDICT_API_KEY", "k")], vec![("RULE_API_KEY", "k"), ("PREDICT_API_KEY", "k")]] {
+        assert_eq!(Config::from_env(&env_of(&pairs)).unwrap().other_api_key, "");
+    }
+    let c = Config::from_env(&env_of(&[("RULE_API_KEY", "k"), ("PREDICT_API_KEY", "OLDKEY")])).unwrap();
+    assert_eq!(c.other_api_key, "OLDKEY");
+    assert!(!format!("{c:?}").contains("OLDKEY"));
+    // (a spare already: read with the spares, not again)
+    let c = Config::from_env(&env_of(&[("RULE_API_KEY", "k"), ("PREDICT_API_KEY", "OLDKEY"), ("RULE_API_KEY_2", "OLDKEY")])).unwrap();
+    assert_eq!(c.other_api_key, "");
 }
 
 #[test]

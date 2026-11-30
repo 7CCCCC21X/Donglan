@@ -327,6 +327,15 @@ pub fn key_budget_line(limits: &str, ours: usize) -> Option<(bool, String)> {
     Some((false, text))
 }
 
+/// A key's budget as one answer of Predict's stated it — "，额度每分钟 5000，这一分钟已用 38" ("" when it stated none) — and
+/// whether another program is on it (more of it used this minute than ``ours`` by more than a tenth of it, 30 at least).
+pub fn key_quota(budget: Option<(i64, i64)>, ours: i64) -> (String, bool) {
+    let Some((limit, left)) = budget else { return (String::new(), false) };
+    let used = (limit - left).max(0);
+    let busy = used - ours > (limit / 10).max(30);
+    (format!("，额度每分钟 {limit}，这一分钟已用 {used}{}", if busy { "（别的程序在用）" } else { "" }), busy)
+}
+
 /// The last four characters of a key: enough to tell which one is meant, too few to use.
 pub fn key_tail(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
@@ -534,6 +543,7 @@ pub async fn self_check(me: &Me) -> String {
             }
         }
     }
+    let mut main_limit: Option<i64> = None; // (the main key's budget a minute, as Predict's answer to the read below states it)
     if !api_key.is_empty() {
         let mid = {
             let t = me.borrow();
@@ -552,6 +562,7 @@ pub async fn self_check(me: &Me) -> String {
             Ok(()) => {
                 let took = (mono() - began) * 1000.0;
                 let net = crate::http::http().net_of(&api.host);
+                main_limit = crate::http::budget_of(&net.limits).map(|(limit, _)| limit);
                 let text = format!(
                     "Predict 读取：一次往返 {took:.0} ms{}{}",
                     if net.edge.is_empty() { String::new() } else { format!("｜入口 {}", net.edge) },
@@ -573,17 +584,30 @@ pub async fn self_check(me: &Me) -> String {
     } else if s.mode != "off" {
         r.no("没有 API Key（RULE_API_KEY / PREDICT_API_KEY）");
     }
-    // the spare keys: each asked once now (a read through it alone), so one Predict refuses is found here, not in a race
+    // the spare keys: each asked once now (a read through it alone), so one Predict refuses is found here, not in a race — and
+    // with it the key's own budget this minute (that answer's figures): which key is best put first
+    let path = format!("/categories/btc-updown-15m-{}", (now - now % 900_000) / 1000);
+    let mut better: Vec<String> = vec![];
     if api.keys.len() > 1 {
-        let path = format!("/categories/btc-updown-15m-{}", (now - now % 900_000) / 1000);
         let mut fine = vec![];
         let mut refused = vec![];
         for k in 1..api.keys.len() {
             let name = format!("第 {} 把（…{}）", k + 1, key_tail(&api.keys[k]));
-            match api.try_key(k, &path).await {
-                Ok(ms) => fine.push(format!("{name}可用 {ms:.0} ms")),
-                Err(e) if e.status() == 404 => fine.push(format!("{name}可用")), // (that quarter not listed yet: the key passed)
-                Err(e) => refused.push(format!("{name}：{}", clean(&e))),
+            let ours = if api.active.get() == k { api.pacer.borrow().last_minute() as i64 } else { 0 };
+            let (got, budget) = api.try_with(&api.keys[k], &path).await;
+            let (quota, busy) = key_quota(budget, ours);
+            match got {
+                Ok(ms) => fine.push(format!("{name}可用 {ms:.0} ms{quota}")),
+                Err(e) if e.status() == 404 => fine.push(format!("{name}可用{quota}")), // (that quarter not listed yet: the key passed)
+                Err(e) => {
+                    refused.push(format!("{name}：{}", clean(&e)));
+                    continue;
+                }
+            }
+            if let (Some((limit, _)), Some(main)) = (budget, main_limit) {
+                if limit > main && !busy {
+                    better.push(format!("{name}（每分钟 {limit}）"));
+                }
             }
         }
         let switched = api.switches.borrow().iter().filter(|(at, _, _)| mono() - at < 86_400.0).count();
@@ -605,6 +629,31 @@ pub async fn self_check(me: &Me) -> String {
             r.warn(text);
             r.no(format!("备用 API Key 被 Predict 拒绝：{}（rt.sh edit 改正或删掉这一行）", refused.join("；")));
         }
+    }
+    // the settings' PREDICT_API_KEY that RULE_API_KEY stands in for: not used here — read once, to show its budget and whether
+    // another program (huice) is on it
+    let other = me.borrow().config.other_api_key.clone();
+    if !other.is_empty() {
+        let name = format!("原来那把 Key（PREDICT_API_KEY，…{}）", key_tail(&other));
+        let (got, budget) = api.try_with(&other, &path).await;
+        let (quota, busy) = key_quota(budget, 0);
+        let used = if busy { "——别的程序在用（多半是 huice），留给它" } else { "" };
+        match got {
+            Ok(ms) => r.ok(format!("{name}：这边没在用（RULE_API_KEY 优先）｜可用 {ms:.0} ms{quota}{used}")),
+            Err(e) if e.status() == 404 => r.ok(format!("{name}：这边没在用（RULE_API_KEY 优先）｜可用{quota}{used}")),
+            Err(e) => r.warn(format!("{name}：Predict 拒绝了（{}）——这边没在用，不影响", clean(&e))),
+        }
+        if let (Some((limit, _)), Some(main)) = (budget, main_limit) {
+            if limit > main && !busy {
+                better.push(format!("{name}（每分钟 {limit}）"));
+            }
+        }
+    }
+    if let (false, Some(main)) = (better.is_empty(), main_limit) {
+        r.warn(format!(
+            "{}的额度比主用那把（每分钟 {main}）大，又没有别的程序在用：换成主用更好——bash deploy/gcp/rt.sh set RULE_API_KEY 填那一把（原来的主用可以改填成备用）",
+            better.join("、")
+        ));
     }
     let limited = api.limited.borrow().iter().filter(|at| mono() - **at < 86_400.0).count();
     if limited > 0 {

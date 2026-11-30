@@ -260,6 +260,8 @@ pub struct Trace {
     pub queued_ms: Cell<f64>,
     pub connect_ms: Cell<Option<f64>>,
     pub wrote_wall: Cell<i64>,
+    /// this request's own answer's rate-limit headers, as Net::limits keeps them ("" when it had none)
+    pub limits: RefCell<String>,
 }
 
 pub struct Http {
@@ -719,6 +721,9 @@ impl Http {
                 .collect();
             if !limits.is_empty() {
                 self.net.borrow_mut().entry(url.host.clone()).or_default().limits = limits.join("; ");
+                if let Some(t) = trace {
+                    *t.limits.borrow_mut() = limits.join("; ");
+                }
             }
             let status = head.status;
             let encoding = head.header("content-encoding").unwrap_or("").to_string();
