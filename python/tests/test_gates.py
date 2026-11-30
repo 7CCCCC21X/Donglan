@@ -25,7 +25,8 @@ from test_taker import MID, SLUG, START, found
 def locked_store() -> tuple[Store, sqlite3.Connection]:
     """A store on a file, and another connection holding the database (BEGIN EXCLUSIVE: no write gets in until it lets go)."""
     store = Store(os.path.join(tempfile.mkdtemp(prefix="ruletaker-gates-"), "g.sqlite3"))
-    lock = sqlite3.connect(store.path, timeout=0)
+    # (its writer thread sets up its own connection meanwhile, holding the database for a moment: waited out, not failed on)
+    lock = sqlite3.connect(store.path, timeout=5)
     lock.execute("BEGIN EXCLUSIVE")
     return store, lock
 

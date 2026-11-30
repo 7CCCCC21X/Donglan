@@ -397,6 +397,35 @@ class VmKeyTest(unittest.TestCase):
         with open(self.log) as f:
             self.assertNotIn("restart", f.read())
 
+    def test_a_key_set_again_or_an_empty_one_leaves_the_rest_of_the_settings_file(self) -> None:
+        # (11-30 00:50: a key set when nothing in the settings file was to change — the same one again, an empty one never kept
+        # — had its "copy" made a second name of the file in use; overwriting that copy emptied the file, and the service came
+        # back on nothing: RULE_TAKER=off, no Telegram commands, no PREDICT_ACCOUNT)
+        rest = ["RULE_TAKER=paper", "PREDICT_ACCOUNT=0x" + "ab" * 20, "TELEGRAM_CHAT_ID=1", "RULE_WS_CONNECTIONS=3",
+                "RULE_GOLD_SHARES=300"]
+        self.settings("\n".join(rest) + "\nPREDICT_API_KEY=api-key-0123456789\n")
+        self.assertEqual(self.key_sh("move")[0], 0)
+        code, out = self.key_sh("put", "RULE_API_KEY", stdin="own-key-abcdef123\n")
+        self.assertEqual(code, 0, out)
+        settled = self.read()
+        self.assertEqual([x for x in settled.split("\n") if x and not x.startswith("#")], rest)
+        for name, value in (("RULE_API_KEY", "own-key-abcdef123"), ("RULE_API_KEY", "own-key-zzzzzz999"), ("RULE_API_KEY_3", "")):
+            code, out = self.key_sh("put", name, stdin=value + "\n")
+            self.assertEqual(code, 0, out)
+            self.assertIn("服务按新设置运行", out)
+            self.assertEqual(self.read(), settled, (name, value))
+            self.assertEqual(sorted(os.listdir(os.path.dirname(self.env_file))), ["ruletaker.env"])
+        self.assertEqual(self.secrets(), "PREDICT_API_KEY=api-key-0123456789\nRULE_API_KEY=own-key-zzzzzz999\n")
+        # a value refused while nothing in the file changes: both put back as they were, the file whole
+        self.settings(settled + "STATUS_HOST=0.0.0.0\n")
+        self.assertEqual(self.key_sh("put", "STATUS_KEY", stdin="status-key-abcdef\n")[0], 0)
+        before, kept = self.read(), self.secrets()
+        code, out = self.key_sh("put", "STATUS_KEY", stdin="short\n")
+        self.assertNotEqual(code, 0)
+        self.assertIn("都已恢复原样", out)
+        self.assertEqual((self.read(), self.secrets()), (before, kept))
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.env_file))), ["ruletaker.env"])
+
     def test_an_old_unit_or_a_failed_proof_leaves_the_secrets_where_they_are(self) -> None:
         before = "RULE_TAKER=paper\nPREDICT_API_KEY=api-key-0123456789\n"
         self.settings(before)

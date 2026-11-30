@@ -193,9 +193,26 @@ seal_secrets() {  # seal_secrets FILE: FILE's lines kept encrypted in SSTORE —
   return 1
 }
 
+drop_copy() {  # drop_copy FILE...: copies of the settings file no longer wanted, their bytes overwritten — but a name that is
+  # the settings file itself (a hard link to it) only taken away: overwriting it would empty the file in use (11-30 00:50: a
+  # key set again left the file as it was, its "copy" was a second name of it, and its overwrite left the service on nothing)
+  local f
+  for f in "$@"; do
+    [ -e "$f" ] || continue
+    if [ "$f" -ef "$F" ]; then rm -f "$f"; else shred -u "$f" 2>/dev/null || rm -f "$f"; fi
+  done
+}
+
+put_back() {  # the settings file as it was before (F.prev), the rewritten one's bytes overwritten
+  if [ "$F.prev" -ef "$F" ]; then rm -f "$F.prev"; return 0; fi   # (the file itself: never rewritten, nothing to put back)
+  ln -f "$F" "$F.bad" && mv -f "$F.prev" "$F"
+  drop_copy "$F.bad"
+}
+
 strip_secrets() {  # strip_secrets [NEW [keep]]: the settings file without the secrets — every line naming one of SECRETS
   # (commented-out ones too) and every line holding one of NEW's values — a note naming what is kept in the first one's
-  # place; the old file overwritten, or with "keep" kept as F.prev (a hard link) to put back or overwrite after
+  # place; the old file overwritten, or with "keep" kept as F.prev (the old file under that name, or a copy of it when
+  # nothing in it changed — never a second name of the file in use) to put back or overwrite after
   local add="${1:-/dev/null}" keep="${2:-}" names mark tmp
   names="$(kept_names)"
   mark=""
@@ -221,14 +238,20 @@ strip_secrets() {  # strip_secrets [NEW [keep]]: the settings file without the s
       }
       print
     }' "$F" > "$tmp" || { rm -f "$tmp"; return 1; }
-  if cmp -s "$F" "$tmp"; then rm -f "$tmp"; [ -z "$keep" ] || ln -f "$F" "$F.prev"; return 0; fi
+  if cmp -s "$F" "$tmp"; then
+    rm -f "$tmp"
+    # (nothing to take out — a key set again, an empty one that was not kept: the file stays; what is put back or overwritten
+    # after is a copy of it)
+    [ -z "$keep" ] || cp -p "$F" "$F.prev" || { rm -f "$F.prev"; return 1; }
+    return 0
+  fi
   chmod --reference="$F" "$tmp" && chown --reference="$F" "$tmp" || { rm -f "$tmp"; return 1; }
   if [ -n "$keep" ]; then
     ln -f "$F" "$F.prev" && mv -f "$tmp" "$F" || { rm -f "$tmp" "$F.prev"; return 1; }
     return 0
   fi
   ln -f "$F" "$F.old" && mv -f "$tmp" "$F" || { rm -f "$tmp" "$F.old"; return 1; }
-  shred -u "$F.old" 2>/dev/null || rm -f "$F.old"
+  drop_copy "$F.old"
 }
 
 has_secret_lines() {  # the settings file names one of SECRETS anywhere (a line of its own, commented out or not)
@@ -334,7 +357,7 @@ strip_plain() {  # strip_plain [KEY]: the settings file without its plain key �
   if cmp -s "$F" "$tmp"; then rm -f "$tmp"; return 0; fi   # (nothing to take out: the file left as it is)
   chmod --reference="$F" "$tmp" && chown --reference="$F" "$tmp" || { rm -f "$tmp"; return 1; }
   ln -f "$F" "$F.old" && mv -f "$tmp" "$F" || { rm -f "$tmp" "$F.old"; return 1; }
-  shred -u "$F.old" 2>/dev/null || rm -f "$F.old"
+  drop_copy "$F.old"
 }
 
 put_setting() {  # put_setting NAME: every line setting NAME (as the service reads names) gone, NAME=<the value in SCRATCH/value>
@@ -491,13 +514,12 @@ case "${1:-}" in
         echo "❌ 设置文件没写成：什么都没改"; exit 1
       fi
       if run_cli plan --env "$F" > /dev/null; then
-        shred -u "$F.prev" "$SSTORE.prev" 2>/dev/null || rm -f "$F.prev" "$SSTORE.prev"
+        drop_copy "$F.prev" "$SSTORE.prev"
         if [ -s "$SCRATCH/value" ]; then echo "✅ $name 已加密保存在这台机器上（$SKIND），设置文件里没有明文"; else echo "✅ $name 已删掉"; fi
         restart && echo "服务按新设置运行"
       else
         if [ -f "$SSTORE.prev" ]; then mv -f "$SSTORE.prev" "$SSTORE"; else rm -f "$SSTORE"; fi
-        ln -f "$F" "$F.bad" && mv -f "$F.prev" "$F"
-        shred -u "$F.bad" 2>/dev/null || rm -f "$F.bad"
+        put_back
         echo "!! 这个值服务不认（原因见上面）：加密保存的设置和设置文件都已恢复原样，服务没有重启、照旧运行"
         exit 1
       fi
@@ -505,12 +527,11 @@ case "${1:-}" in
     fi
     put_setting "$name" || { echo "❌ 设置文件没写成：什么都没改"; exit 1; }
     if run_cli plan --env "$F" > /dev/null; then
-      shred -u "$F.prev" 2>/dev/null || rm -f "$F.prev"
+      drop_copy "$F.prev"
       echo "✅ $name 已写进设置文件"
       restart && echo "服务按新设置运行"
     else
-      ln -f "$F" "$F.bad" && mv -f "$F.prev" "$F"
-      shred -u "$F.bad" 2>/dev/null || rm -f "$F.bad"
+      put_back
       echo "!! 这个值服务不认（原因见上面）：设置文件已恢复原样，服务没有重启、照旧运行"
       exit 1
     fi
