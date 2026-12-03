@@ -391,6 +391,9 @@ impl Taker {
             };
             if let Some(mid) = mid {
                 self.by_market.remove(&mid);
+                if let Some(recorder) = &self.recorder {
+                    recorder.forget(&mid);
+                }
             }
             if start - now <= STOP_MS && !kept {
                 self.keep_watch(&slug, &w);
@@ -607,6 +610,9 @@ pub async fn run(me: Me) {
             .await;
     let waiter = me.borrow().store.flush_waiter(10.0);
     let _ = crate::store::flush_async(waiter).await;
+    if let Some(recorder) = me.borrow().recorder.clone() {
+        recorder.flush(2.0);
+    }
     stream.stop();
     if let Some(index) = index {
         index.stop();

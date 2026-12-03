@@ -223,3 +223,49 @@ fn review_matches_python() {
         assert_eq!(a, b, "csv line {i}");
     }
 }
+
+#[test]
+fn replay_matches_python() {
+    use crate::replay::{Found, Opts, at_of, listing, pick, raw, timeline};
+    let v = vectors("replay.json");
+    for case in v["cases"].as_array().unwrap() {
+        let lines: Vec<Value> = v["sets"][case["lines"].as_str().unwrap()].as_array().unwrap().clone();
+        let opts = Opts { all: case["all"].as_bool().unwrap(), raw: false, at: case["at"].as_i64() };
+        assert_eq!(timeline(&lines, &opts), case["text"].as_str().unwrap(), "{}", case["name"]);
+    }
+    let texts: Vec<(String, Value)> =
+        v["raw"]["texts"].as_array().unwrap().iter().map(|p| (p[0].as_str().unwrap().to_string(), p[1].clone())).collect();
+    for case in v["raw"]["cases"].as_array().unwrap() {
+        let opts = Opts { all: case["all"].as_bool().unwrap(), raw: true, at: case["at"].as_i64() };
+        assert_eq!(raw(&texts, &opts), case["text"].as_str().unwrap(), "{case}");
+    }
+    let found: Vec<Found> = v["found"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| Found {
+            path: std::path::PathBuf::new(),
+            stem: f["stem"].as_str().unwrap().to_string(),
+            head: f["head"].clone(),
+            bytes: f["bytes"].as_u64().unwrap(),
+        })
+        .collect();
+    assert_eq!(listing(&found), v["listing"].as_str().unwrap());
+    assert_eq!(listing(&[]), v["listing_none"].as_str().unwrap());
+    for case in v["picks"].as_array().unwrap() {
+        let words: Vec<String> = case["words"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
+        match pick(&found, &words) {
+            Ok(got) => {
+                let stems: Vec<&str> = got.iter().map(|f| f.stem.as_str()).collect();
+                let want: Vec<&str> = case["stems"].as_array().unwrap_or_else(|| panic!("{case}: {stems:?}")).iter().map(|s| s.as_str().unwrap()).collect();
+                assert_eq!(stems, want, "{case}");
+            }
+            Err(e) => assert_eq!(Some(e.as_str()), case["error"].as_str(), "{case}"),
+        }
+    }
+    for case in v["ats"].as_array().unwrap() {
+        let c: Vec<u32> = case["clock"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+        let (first, last) = (case["first"].as_i64().unwrap(), case["last"].as_i64().unwrap());
+        assert_eq!(at_of(&case["head"], (c[0], c[1], c[2]), first, last), case["at"].as_i64().unwrap(), "{case}");
+    }
+}

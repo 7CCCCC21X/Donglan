@@ -327,6 +327,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 t.track.shift_remove(slug);
                 if let Some(mid) = w.borrow().mid() {
                     t.by_market.remove(&mid);
+                    if let Some(recorder) = &t.recorder {
+                        recorder.forget(&mid);
+                    }
                 }
             } else {
                 w.borrow_mut().word = "开场前后这几秒不下单（等这一场的起点价）".into();
@@ -879,7 +882,15 @@ pub async fn send_order(
         t.api.clone()
     };
     let gate = api.order_gate(&hash);
-    let result = api.create_order(body, gate).await;
+    // the request started — its bytes handed to the network in this very turn — and only then, for the recording, written
+    // down that it left; then its answer waited for
+    let mut request = std::pin::pin!(api.create_order(body, gate));
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx))).await;
+    me.borrow().record_order(&key, &hash, "order");
+    let result = match first {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => request.await,
+    };
     let (withdraw, state) = {
         let mut t = me.borrow_mut();
         let now = t.now();
@@ -932,7 +943,9 @@ pub async fn send_order(
         }
         o.insert("answered_wall".into(), json!(now_ms()));
         let state = o.state().to_string();
-        (state == "open" && o.t("id") && halted, state)
+        let out = (state == "open" && o.t("id") && halted, state);
+        t.record_order(&key, &hash, "answer");
+        out
     };
     if withdraw {
         // real trading stopped while the request was out: its rest withdrawn now, by the id this answer brought

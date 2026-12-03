@@ -4,7 +4,8 @@
   latency   read-only: how far Predict is from this machine (compare regions before moving; no order is sent)
   check     read-only: the settings, the sign-in, the Predict account, the balance, the allowances, and whether Predict's
             order endpoint answers this region (an empty order body: refused as invalid, never placed)
-  plan      no network: the rules' windows of the next two days in Beijing and New York time"""
+  plan      no network: the rules' windows of the next two days in Beijing and New York time
+  replay    no network: the books recorded (RULE_RECORD) — the recordings listed, or a window's timeline (replay.py)"""
 from __future__ import annotations
 
 import argparse
@@ -513,8 +514,41 @@ async def key_command(env: dict, from_stdin: bool) -> int:
     return 1
 
 
+def replay_command(argv: list[str]) -> int:
+    """``replay``: the recorded books looked at afterwards (replay.py) — no network, no key: the recordings beside the state
+    database this settings file names. Its own words (a window, --at, --all, --raw) are its to read."""
+    from .record import folder_of
+    from .replay import run
+    words, env_file, i = [], None, 0
+    while i < len(argv):
+        if argv[i] == "--env":
+            i += 1
+            env_file = argv[i] if i < len(argv) else None
+        elif argv[i].startswith("--env="):
+            env_file = argv[i][len("--env="):]
+        else:
+            words.append(argv[i])
+        i += 1
+    db = str(load_env(env_file).get("STATE_DB", "")).strip() or "data/ruletaker.sqlite3"
+    code, text = run(folder_of(db), words)
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # (its reader gone — `… | head` —: nothing more to say, and nothing to complain of at the interpreter's own flush)
+        with contextlib.suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m ruletaker", description="规则吃单 · 独立服务")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # (replay: the first word that is not --env and its file)
+    plain = [a for i, a in enumerate(argv) if not a.startswith("--env") and (i == 0 or argv[i - 1] != "--env")]
+    if plain and plain[0] == "replay":
+        argv.remove("replay")
+        return replay_command(argv)
+    parser = argparse.ArgumentParser(prog="python -m ruletaker", description="规则吃单 · 独立服务（另有 replay：录下的盘口，见 README）")
     parser.add_argument("command", nargs="?", default="run", choices=["run", "latency", "check", "plan", "key"],
                         help="key：只读，私钥的签名地址（从不显示私钥本身）——--stdin 从标准输入读一把，否则用这台机器加密保存的那把；"
                              "给了 --env 且设了 PREDICT_ACCOUNT，再在链上核对它是不是这个 Predict 账户的控制钥匙")

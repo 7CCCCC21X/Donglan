@@ -183,6 +183,16 @@ class RuleSettings:
                    tuple(live.items()), lead)
 
 
+def record_on(e: Mapping) -> bool:
+    """RULE_RECORD: on (the default) or off."""
+    value = str(e.get("RULE_RECORD", "on")).strip().lower()
+    if value in ("", "on", "1", "true", "yes"):
+        return True
+    if value in ("off", "0", "false", "no"):
+        return False
+    raise ValueError(f"RULE_RECORD 是 on（录制盘口）或 off，现在是“{value}”")
+
+
 def snipe_ms(e: Mapping) -> float:
     """RULE_SNIPE_MS: 0 (none) or 15 to 1000 ms."""
     value = float(bounded(e, "RULE_SNIPE_MS", 0, 0, 1000, float))
@@ -233,6 +243,8 @@ class Config:
     rate_per_min: float = 220.0
     verify_ms: float = 340.0  # how often the REST read beside the pushes may run at the makers' moment (RULE_VERIFY_MS)
     snipe_ms: float = 0.0     # RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (0 = none)
+    record: bool = True       # RULE_RECORD: the followed markets' books written down as they arrive, beside the state database
+    record_days: int = 14     # RULE_RECORD_DAYS: a recording older than this many days is dropped
     max_daily_loss_usd: float = 0.0
     state_db: str = "data/ruletaker.sqlite3"
     telegram_token: str = dataclasses.field(default="", repr=False)
@@ -323,6 +335,8 @@ class Config:
             rate_per_min=float(bounded(e, "PREDICT_RATE_PER_MIN", 220, 0, 6000, float)),
             verify_ms=float(bounded(e, "RULE_VERIFY_MS", 340, 50, 2000, float)),
             snipe_ms=snipe_ms(e),
+            record=record_on(e),
+            record_days=int(bounded(e, "RULE_RECORD_DAYS", 14, 1, 365)),
             max_daily_loss_usd=float(bounded(e, "RULE_MAX_DAILY_LOSS_USD", 0, 0, 1_000_000, float)),
             state_db=str(e.get("STATE_DB", "")).strip() or "data/ruletaker.sqlite3",
             telegram_token=str(e.get("TELEGRAM_BOT_TOKEN", "")).strip(),

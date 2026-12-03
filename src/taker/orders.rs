@@ -162,6 +162,7 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
     };
     let Some(id) = to_remove else { return Ok(()) };
     // still open: the rest withdrawn (a taker never waits on the book)
+    me.borrow().record_order(key, hash, "cancel");
     let (removed, noop) = api.remove_orders(std::slice::from_ref(&id)).await?;
     let mut t = me.borrow_mut();
     if let Some(o) = t.order_mut(key, hash) {
@@ -186,7 +187,9 @@ pub async fn withdraw_one(me: &Me, key: &str, hash: &str) {
         let Some(o) = t.order_mut(key, hash) else { return };
         let asked = o.i("removes") + 1;
         o.insert("removes".into(), json!(asked));
-        (api, o.s("id"), now)
+        let out = (api, o.s("id"), now);
+        t.record_order(key, hash, "cancel");
+        out
     };
     let result = api.remove_orders(std::slice::from_ref(&id)).await;
     let mut t = me.borrow_mut();
@@ -268,6 +271,7 @@ pub async fn withdraw_all(me: &Me, why: &str) -> String {
                     let asked = o.i("removes") + 1;
                     o.insert("removes".into(), json!(asked));
                 }
+                t.record_order(key, hash, "cancel");
             }
         }
         let ids: Vec<String> = resting.iter().map(|(_, _, id)| id.clone()).collect();
@@ -341,6 +345,11 @@ pub fn take_fills(t: &mut Taker, key: &str, hash: &str, row: &Obj) {
         (rec.s("rule"), rec.s("name"), rec.s("side"))
     };
     let now = t.now();
+    if let (Some(recorder), Some(rec), Some(o)) = (&t.recorder, t.recs.get(key), t.order_of(key, hash)) {
+        // (for the recording: the order as Predict states it now — written when it changed)
+        let (stated, status) = order_fill(row, o.f("shares"));
+        recorder.status(&rec.s("market_id"), crate::util::now_ms(), hash, &status, stated, order_price(row));
+    }
     let Some(o) = t.order_mut(key, hash) else { return };
     let (shares, _) = order_fill(row, o.f("shares"));
     if let Some(price) = order_price(row) {

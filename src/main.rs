@@ -15,6 +15,8 @@ pub mod http;
 pub mod index;
 mod parity;
 pub mod predict;
+pub mod record;
+pub mod replay;
 pub mod review;
 pub mod rules;
 pub mod server;
@@ -758,13 +760,15 @@ pub fn rest_verdict(poll_s: f64, rest_ages: &[f64], lags: &[f64], n_rest: usize,
 }
 
 fn usage() -> &'static str {
-    "用法：ruletaker [run | latency | check | plan | key] [--env 文件] [--no-order-probe] [--stdin]\n\
+    "用法：ruletaker [run | latency | check | plan | key | replay] [--env 文件] [--no-order-probe] [--stdin]\n\
      \x20 run      运行服务（默认）\n\
      \x20 latency  只读：量这台机器到 Predict 的网络延迟\n\
      \x20 check    只读：设置、登录、账户、余额、授权、下单接口是否对这个区域开放\n\
      \x20 plan     不联网：接下来两天的规则场次\n\
      \x20 key      只读：私钥的签名地址（从不显示私钥本身）——--stdin 从标准输入读一把，否则用这台机器加密保存的那把；\n\
      \x20          给了 --env 且设了 PREDICT_ACCOUNT，再在链上核对它是不是这个 Predict 账户的控制钥匙\n\
+     \x20 replay   不联网：录下的盘口——不写场次列出所有录制；写场次（例：replay 12-04 06:45 黄金）打印那一场对手挂单时刻\n\
+     \x20          前后的时间线；--at 时:分[:秒] 改看那个时刻前后，--all 整场，--raw 原始记录\n\
      \x20 --env    环境变量文件（默认 /etc/ruletaker/ruletaker.env 或 ./.env；key 只在给了时才读）"
 }
 
@@ -840,32 +844,75 @@ async fn key_command(env: Env, from_stdin: bool) -> i32 {
     }
 }
 
-fn main() {
-    let mut command = "run".to_string();
-    let mut env_file: Option<String> = None;
-    let mut probe = true;
-    let mut from_stdin = false;
-    let mut args = std::env::args().skip(1);
+/// The command line as read: the command ("run" when none is named), the settings file, the switches, and — after ``replay``
+/// — its own words (a window, --at, --all, --raw: replay.rs reads them).
+#[derive(Debug, PartialEq)]
+pub struct Cli {
+    pub command: String,
+    pub env_file: Option<String>,
+    pub probe: bool,
+    pub from_stdin: bool,
+    pub words: Vec<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Asked {
+    Go(Cli),
+    Help,
+    Version,
+    Unknown(String),
+}
+
+pub fn read_args(args: impl IntoIterator<Item = String>) -> Asked {
+    let mut cli = Cli { command: "run".into(), env_file: None, probe: true, from_stdin: false, words: vec![] };
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "run" | "latency" | "check" | "plan" | "key" => command = arg,
-            "--env" => env_file = args.next(),
-            "--no-order-probe" => probe = false,
-            "--stdin" => from_stdin = true,
-            "-h" | "--help" => {
-                println!("{}", usage());
-                return;
-            }
-            "-V" | "--version" => {
-                println!("ruletaker {VERSION}");
-                return;
-            }
-            other if other.starts_with("--env=") => env_file = Some(other["--env=".len()..].to_string()),
-            other => {
-                eprintln!("不认识的参数：{other}\n{}", usage());
-                std::process::exit(2);
-            }
+            "--env" => cli.env_file = args.next(),
+            other if other.starts_with("--env=") => cli.env_file = Some(other["--env=".len()..].to_string()),
+            _ if cli.command == "replay" => cli.words.push(arg),
+            "run" | "latency" | "check" | "plan" | "key" | "replay" => cli.command = arg,
+            "--no-order-probe" => cli.probe = false,
+            "--stdin" => cli.from_stdin = true,
+            "-h" | "--help" => return Asked::Help,
+            "-V" | "--version" => return Asked::Version,
+            _ => return Asked::Unknown(arg),
         }
+    }
+    Asked::Go(cli)
+}
+
+/// ``replay``: the recorded books looked at afterwards (replay.rs) — no network, no key: the recordings beside the state
+/// database these settings name (STATE_DB, as the service reads it). (exit code, what to print)
+pub fn replay_command(env: &Env, words: &[String]) -> (i32, String) {
+    let db = env.get("STATE_DB").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let db = db.unwrap_or_else(|| "data/ruletaker.sqlite3".to_string());
+    replay::run(record::folder_of(&db).as_deref(), words)
+}
+
+fn main() {
+    let Cli { command, env_file, probe, from_stdin, words } = match read_args(std::env::args().skip(1)) {
+        Asked::Go(cli) => cli,
+        Asked::Help => {
+            println!("{}", usage());
+            return;
+        }
+        Asked::Version => {
+            println!("ruletaker {VERSION}");
+            return;
+        }
+        Asked::Unknown(other) => {
+            eprintln!("不认识的参数：{other}\n{}", usage());
+            std::process::exit(2);
+        }
+    };
+    if command == "replay" {
+        let (code, text) = replay_command(&load_env(env_file.as_deref()), &words);
+        // (its reader gone — `… | head` —: nothing more to say, and nothing to complain of)
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
+        std::process::exit(code);
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     let local = tokio::task::LocalSet::new();

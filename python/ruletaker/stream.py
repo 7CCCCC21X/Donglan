@@ -65,6 +65,19 @@ class BookStream:
         self.lags: collections.deque = collections.deque(maxlen=300)
         self.conns: list[_Conn] = [_Conn(self, i) for i in range(self.count)]
         self.stopping = asyncio.Event()
+        self.recorder: Any = None  # the books written down as they arrive, for looking at a race afterwards (RULE_RECORD)
+
+    def record(self, mid: str, src: str, seen: int, stamp: int, version: int | None, asked: int | None, changed: bool) -> None:
+        """The book of ``mid`` as ``src`` just brought it, written down (after the taker was told: never on an order's way) —
+        the whole book when it ``changed``, else that this source had it too."""
+        if self.recorder is None:
+            return
+        if changed:
+            held = self.books.get(mid)
+            if held is not None:
+                self.recorder.book(mid, src, seen, stamp, version, asked, held[0], held[1])
+        else:
+            self.recorder.seen(mid, src, seen, stamp, version, asked)
 
     # -- what the taker asks --
     def want(self, ids: set[str]) -> None:
@@ -118,17 +131,23 @@ class BookStream:
         """A REST read of a window's book beside the pushes: dropped when a push came after the read was asked for; else the
         book in hand, with Predict's own ``stamp`` on it (0: none stated). True when it differed from a book held — a change no
         push brought."""
+        # (when this read came back, on both clocks — read once: the recording says when it was asked for and when it came)
+        now, seen, stamp = time.monotonic(), int(time.time() * 1000), int(stamp or 0)
+        asked_wall = seen - round((now - asked) * 1000)
         old = self.books.get(mid)
         if old is not None and old[2] > asked:
+            self.record(mid, "rest", seen, stamp, None, asked_wall, False)
             return False
-        self.books[mid] = (bids, asks, time.monotonic())
+        self.books[mid] = (bids, asks, now)
         if old is None or (bids, asks) != (old[0], old[1]):
-            self.stamps[mid] = (int(stamp or 0), int(time.time() * 1000))
+            self.stamps[mid] = (stamp, seen)
             self.rest_books.add(mid)
             self.changed.add(mid)
             self.arrivals += 1
             self.told(mid)
+            self.record(mid, "rest", seen, stamp, None, asked_wall, True)
             return old is not None
+        self.record(mid, "rest", seen, stamp, None, asked_wall, False)
         return False
 
     def take(self, mid: str, data: Any, n: int = 0) -> None:
@@ -136,14 +155,19 @@ class BookStream:
         taker told when it changed."""
         if mid not in self.wanted or not isinstance(data, dict):
             return
-        version = data.get("version")
-        if isinstance(version, (int, float)) and not isinstance(version, bool):
-            stamp, wall = data.get("updateTimestampMs"), int(time.time() * 1000)
-            stamp = int(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= wall + 60_000 else 0
+        # when this frame came, and what it says of itself — Predict's own time of the book (0: none stated, or one no clock
+        # could have given), its version: read once, for the book's keeping and for the recording
+        wall, stamp, version = int(time.time() * 1000), data.get("updateTimestampMs"), data.get("version")
+        stamp = int(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= wall + 60_000 else 0
+        numbered = isinstance(version, (int, float)) and not isinstance(version, bool)
+        src, said = f"ws{n}", (int(version) if numbered else None)
+        if numbered:
             held = self.versions.get(mid)
             # older than the book in hand: dropped — unless the server's own clock says it is the newer (its counter started
             # over: a restarted book), which a version alone cannot tell
             if held is not None and version < held[0] and not (stamp and held[1] and stamp > held[1]):
+                if self.recorder is not None:
+                    self.recorder.seen(mid, src, wall, stamp, said, None, True)
                 return
             self.versions[mid] = (int(version), stamp)
             if len(self.conns) > 1:
@@ -153,8 +177,6 @@ class BookStream:
         asks = predict_levels(data.get("asks"), False) if isinstance(data.get("asks"), list) else (old[1] if old else ())
         self.books[mid] = (bids, asks, time.monotonic())
         if old is None or (bids, asks) != (old[0], old[1]):
-            stamp, wall = data.get("updateTimestampMs"), int(time.time() * 1000)
-            stamp = int(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= wall + 60_000 else 0
             self.stamps[mid] = (stamp, wall)
             self.rest_books.discard(mid)
             if stamp and old is not None:
@@ -162,6 +184,9 @@ class BookStream:
             self.changed.add(mid)
             self.arrivals += 1
             self.told(mid)
+            self.record(mid, src, wall, stamp, said, None, True)
+        else:
+            self.record(mid, src, wall, stamp, said, None, False)
 
     def clock_arrival(self, n: int, mid: str, version: int) -> None:
         """Which connection brought this version first; a later copy of it from another one, how much later."""

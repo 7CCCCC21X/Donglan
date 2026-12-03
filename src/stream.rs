@@ -11,6 +11,7 @@
 //! first (the version decides between them).
 use crate::http::{Stream, Url, connect, http};
 use crate::predict::{predict_levels, push_cap};
+use crate::record::Sight;
 use crate::rules::Level;
 use crate::sync::Event;
 use crate::util::{clean_error, mono, now_ms};
@@ -116,7 +117,12 @@ pub struct BookStream {
     pub stopping: Event,
     /// the tests' stand-in for a live connection
     pub fake_alive: Cell<Option<bool>>,
+    /// the books written down as they arrive, for looking at a race afterwards (RULE_RECORD); None: not recorded
+    pub recorder: RefCell<Option<Rc<crate::record::Recorder>>>,
 }
+
+/// The push connections as the recordings name them (RULE_WS_CONNECTIONS: three at the most).
+const WS: [&str; 4] = ["ws0", "ws1", "ws2", "ws3"];
 
 impl BookStream {
     pub const FRESH_S: f64 = 20.0;
@@ -150,6 +156,21 @@ impl BookStream {
                 .collect(),
             stopping: Event::new(),
             fake_alive: Cell::new(None),
+            recorder: RefCell::new(None),
+        }
+    }
+
+    /// The book of ``mid`` as a source just brought it, written down (after the taker was told: never on an order's way) —
+    /// the whole book when it ``changed``, else that this source had it too.
+    fn record(&self, mid: &str, sight: &Sight, changed: bool) {
+        let Some(recorder) = self.recorder.borrow().clone() else { return };
+        if changed {
+            let held = self.books.borrow().get(mid).map(|b| (b.bids.clone(), b.asks.clone()));
+            if let Some((bids, asks)) = held {
+                recorder.book(mid, sight, &bids, &asks);
+            }
+        } else {
+            recorder.seen(mid, sight, false);
         }
     }
 
@@ -231,27 +252,35 @@ impl BookStream {
     /// in hand, with Predict's own ``stamp`` on it (0: none stated). True when it differed from a book held — a change no push
     /// brought.
     pub fn merge(&self, mid: &str, bids: Vec<Level>, asks: Vec<Level>, asked: f64, stamp: i64) -> bool {
+        // (when this read came back, on both clocks — read once: the recording says when it was asked for and when it came)
+        let (now, seen) = (mono(), now_ms());
+        let sight = Sight { src: "rest", seen, stamp, version: None, asked: Some(seen - ((now - asked) * 1000.0).round() as i64) };
         let differed = {
             let mut books = self.books.borrow_mut();
             let old = books.get(mid);
             if let Some(o) = old {
                 if o.at > asked {
+                    drop(books);
+                    self.record(mid, &sight, false);
                     return false;
                 }
             }
             let same = old.map(|o| *o.bids == bids && *o.asks == asks).unwrap_or(false);
             let had = old.is_some();
-            books.insert(mid.to_string(), Book { bids: Rc::new(bids), asks: Rc::new(asks), at: mono() });
+            books.insert(mid.to_string(), Book { bids: Rc::new(bids), asks: Rc::new(asks), at: now });
             if same {
+                drop(books);
+                self.record(mid, &sight, false);
                 return false;
             }
-            self.stamps.borrow_mut().insert(mid.to_string(), (stamp, now_ms()));
+            self.stamps.borrow_mut().insert(mid.to_string(), (stamp, seen));
             self.rest_books.borrow_mut().insert(mid.to_string());
             self.changed.borrow_mut().insert(mid.to_string());
             self.arrivals.set(self.arrivals.get() + 1);
             had
         };
         self.told(mid);
+        self.record(mid, &sight, true);
         differed
     }
 
@@ -265,16 +294,23 @@ impl BookStream {
         if !self.wanted.borrow().contains(mid) || !data.is_object() {
             return;
         }
-        if let Some(version) = data.get("version").filter(|v| v.is_number()) {
-            let v = version.as_f64().unwrap_or(0.0);
-            let wall = now_ms();
-            let stamp = data.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
-            let stamp = if stamp > 0.0 && stamp <= (wall + 60_000) as f64 { stamp as i64 } else { 0 };
+        // when this frame came, and what it says of itself — Predict's own time of the book (0: none stated, or one no
+        // clock could have given), its version: read once, for the book's keeping and for the recording
+        let wall = now_ms();
+        let stamp = data.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let stamp = if stamp > 0.0 && stamp <= (wall + 60_000) as f64 { stamp as i64 } else { 0 };
+        let version = data.get("version").filter(|v| v.is_number()).map(|v| v.as_f64().unwrap_or(0.0));
+        let sight = Sight { src: WS[n.min(WS.len() - 1)], seen: wall, stamp, version: version.map(|v| v as i64), asked: None };
+        if let Some(v) = version {
             let mut versions = self.versions.borrow_mut();
             if let Some(&(held, held_stamp)) = versions.get(mid) {
                 // older than the book in hand: dropped — unless the server's own clock says it is the newer (its counter
                 // started over: a restarted book), which a version alone cannot tell
                 if v < held as f64 && !(stamp > 0 && held_stamp > 0 && stamp > held_stamp) {
+                    drop(versions);
+                    if let Some(recorder) = self.recorder.borrow().clone() {
+                        recorder.seen(mid, &sight, true);
+                    }
                     return;
                 }
             }
@@ -300,9 +336,6 @@ impl BookStream {
             if same {
                 false
             } else {
-                let wall = now_ms();
-                let stamp = data.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
-                let stamp = if stamp > 0.0 && stamp <= (wall + 60_000) as f64 { stamp as i64 } else { 0 };
                 self.stamps.borrow_mut().insert(mid.to_string(), (stamp, wall));
                 self.rest_books.borrow_mut().remove(mid);
                 if stamp != 0 && had {
@@ -316,6 +349,7 @@ impl BookStream {
         if changed {
             self.told(mid);
         }
+        self.record(mid, &sight, changed);
     }
 
     /// Which connection brought this version first; a later copy of it from another one, how much later.

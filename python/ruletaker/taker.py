@@ -49,6 +49,7 @@ from .predict import (API_BASES, PREDICT_REST, RPC_URLS, Chain, NotSent, OrderRe
                       category_market, http_status, market_start_price, order_fill, order_final, order_price,
                       outcome_for_side, parse_market, predict_resolution, won_index_set, delay_fields, DUPLICATE_WORDS, DOWN_WORDS,
                       UP_WORDS)  # noqa: F401
+from .record import Recorder, folder_of
 from .rules import (FINAL_STATES, MARKET_NAMES, MODES, NEVER_PLACED, PREFIX, RACES_SHOWN, RULE_OF, RULES, WATCH, Rule, avg_price,
                     claims, cost, course_part, course_speed, course_stats, filled, held, in_flight, lead_note, live_price_of,
                     live_rule, net, offered, open_cost, open_orders, race_summary, race_text, races, rid, speed_stats, spent_on,
@@ -344,6 +345,15 @@ class RuleTaker:
         self.chain = chain if chain is not None else (Chain(config.rpc_url or RPC_URLS.get(config.chain_id, RPC_URLS[56]), self.wallet)
                                                      if self.wallet is not None else None)
         self.stream = stream if stream is not None else BookStream(config.api_key, config.ws_connections)
+        # the books written down as they arrive, beside the state database (none for a state kept in memory)
+        self.recorder: Any = None
+        folder = folder_of(str(getattr(store, "path", "") or "")) if config.record else None
+        if folder is not None:
+            try:
+                self.recorder = Recorder(folder, config.record_days)
+            except OSError as error:
+                LOG.warning("规则吃单：盘口录制的文件夹打不开（%s），这次运行不录制", type(error).__name__)
+        self.stream.recorder = self.recorder
         self.index = index
         self.telegram = telegram
         self.paused = str(store.get("control:paused") or "")
@@ -516,10 +526,49 @@ class RuleTaker:
         self.settings = settings
         self.planned_ms = 0
         self.signed.clear()
+        for slug, w in self.track.items():  # (the recordings' window lines say the prices in force)
+            self.record_window(slug, w)
 
     def index_market(self, slug: str, w: dict) -> None:
         if w.get("market") is not None:
             self.by_market[str(w["market"]["id"])] = slug
+        self.record_window(slug, w)
+
+    def record_window(self, slug: str, w: dict) -> None:
+        """The window as it is followed now, for its recording (its books are recorded from this on; written again only when
+        something of it changed — a price saved on the console)."""
+        if self.recorder is None or w.get("market") is None:
+            return
+        rule = RULE_OF[w["rule"]]
+        self.recorder.window(str(w["market"]["id"]), slug, {
+            "name": rule.spec.name_of(w["start"]), "rule": rule.key, "rule_name": rule.name, "side": rule.side, "start": w["start"],
+            "moment": self.moment(w), "limit": self.settings.price(rule.key), "live": self.live_cents(rule),
+            "shares": self.settings.shares_of(rule.market)})
+
+    def record_order(self, rec: dict | None, order: dict, event: str) -> None:
+        """Something of an order of ours, for its window's recording: ``event`` "order" (its bytes handed to the network),
+        "answer" (Predict's answer to it), "cancel" (its rest asked to be withdrawn) — what the order's record says then."""
+        if self.recorder is None:
+            return
+        if rec is None:
+            rec = next((r for r in self.recs.values() if any(o is order for o in r.get("orders", ()))), None)
+        if rec is None:
+            return
+        at, fields = int(time.time() * 1000), {}
+
+        def copy(names: tuple) -> None:
+            fields.update({name: order[name] for name in names if order.get(name)})
+        if event == "order":
+            at = int(order.get("sent_wall") or at)
+            copy(("shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live"))
+        elif event == "answer":
+            at = int(order.get("answered_wall") or at)
+            fields["state"] = order.get("state", "")
+            copy(("id", "error", "sent_wall", "wrote_wall"))
+        else:
+            fields["state"] = order.get("state", "")
+            copy(("id", "removes", "error"))
+        self.recorder.order(str(rec.get("market_id", "")), event, at, str(order.get("hash", "")), fields)
 
     # -- the gates --
     def loss_floor(self) -> float | None:
@@ -754,6 +803,9 @@ class RuleTaker:
                 await asyncio.wait_for(self.withdraw_all("服务停止"), LAST_WITHDRAW_S)
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self.store.flush, 10.0)
+            if self.recorder is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self.recorder.flush, 2.0)
         finally:
             self.running = False
             if self.gc_off:
@@ -1302,6 +1354,8 @@ class RuleTaker:
                 w = self.track.pop(slug)
                 if w.get("market") is not None:
                     self.by_market.pop(str(w["market"]["id"]), None)
+                    if self.recorder is not None:
+                        self.recorder.forget(str(w["market"]["id"]))
                 if w["start"] - now <= STOP_MS and not w.get("kept"):
                     self.keep_watch(slug, w)
         for slug, (key, start) in want.items():
@@ -1470,6 +1524,8 @@ class RuleTaker:
                 self.track.pop(slug, None)
                 if w.get("market") is not None:
                     self.by_market.pop(str(w["market"]["id"]), None)
+                    if self.recorder is not None:
+                        self.recorder.forget(str(w["market"]["id"]))
             else:
                 w["word"] = "开场前后这几秒不下单（等这一场的起点价）"
             return
@@ -1881,6 +1937,8 @@ class RuleTaker:
             return
         self.sending[order["hash"]] = slug
         order["sent_wall"] = int(time.time() * 1000)
+        # (for the recording — written once the request is on its way: the look that sent it has had its turn by then)
+        asyncio.get_running_loop().call_soon(self.record_order, rec, order, "order")
         try:
             result = await self.api.create_order(body, order["hash"])
             order.update(id=str(result.get("order_id") or ""), state="open", next_ms=self.now() + FILL_READ_MS)
@@ -1906,6 +1964,7 @@ class RuleTaker:
         finally:
             self.decided.pop(order["hash"], None)
             order["answered_wall"] = int(time.time() * 1000)
+            self.record_order(rec, order, "answer")
         if order["state"] == "open" and order.get("id") and self.halted():
             # real trading stopped while the request was out (a pause, the mode, the loss stop, the service stopping): its
             # rest withdrawn now, by the id this answer brought — not at its first read (a stop would leave it resting)
@@ -2076,6 +2135,7 @@ class RuleTaker:
         # still open: the rest withdrawn (a taker never waits on the book); counted as it is asked — an answer lost on the way
         # may have been carried out all the same
         order["removes"] = int(order.get("removes") or 0) + 1
+        self.record_order(rec, order, "cancel")
         result = await self.api.remove_orders([order["id"]])
         if order["id"] in (result.get("removed") or []) or order["id"] in (result.get("noop") or []):
             order.update(removed=now, left_ms=now, state="cancelling")
@@ -2086,6 +2146,7 @@ class RuleTaker:
     async def withdraw_one(self, order: dict) -> None:
         now = self.now()
         order["removes"] = int(order.get("removes") or 0) + 1
+        self.record_order(None, order, "cancel")
         try:
             result = await self.api.remove_orders([order["id"]])
         except asyncio.CancelledError:
@@ -2120,8 +2181,9 @@ class RuleTaker:
         done: set[str] = set()
         error = ""
         if resting:
-            for _, o in resting:
+            for rec, o in resting:
                 o["removes"] = int(o.get("removes") or 0) + 1
+                self.record_order(rec, o, "cancel")
             try:
                 result = await self.api.remove_orders([str(o["id"]) for _, o in resting])
                 done = {str(i) for i in (result.get("removed") or [])} | {str(i) for i in (result.get("noop") or [])}
@@ -2160,8 +2222,10 @@ class RuleTaker:
         return "规则吃单：" + "；".join(parts) + "。"
 
     def take_fills(self, rec: dict, order: dict, row: dict) -> None:
-        shares, _ = order_fill(row, float(order["shares"]))
+        shares, status = order_fill(row, float(order["shares"]))
         price = order_price(row)
+        if self.recorder is not None:  # (for the recording: the order as Predict states it now — written when it changed)
+            self.recorder.status(str(rec.get("market_id", "")), int(time.time() * 1000), str(order.get("hash", "")), status, shares, price)
         if price is not None:
             order.update(avg=price, avg_stated=True)
         before = float(order.get("filled") or 0)
@@ -2548,6 +2612,21 @@ class RuleTaker:
             no(f"记录：{error}（数据库写不进去时不开新单）")
         else:
             ok("记录：数据库正常" + ("，订单日志已打开" if self.journal_fd is not None else "（订单日志没打开：发单前改为等数据库写完，慢一点）"))
+        # the books' recording (RULE_RECORD): on and how much it took this run — and what did not get to the disk: lines that
+        # could not be written, lines dropped with the writer behind —, off, or its folder not to be had (no line for a state
+        # kept in memory: nothing is recorded beside it)
+        if self.recorder is not None:
+            failed = self.recorder.failed
+            took, lost = self.recorder.lines - failed, self.recorder.lost + failed
+            if lost:
+                warn(f"盘口录制：开，这次运行已录 {took} 行，另有 {lost} 行没录上（磁盘满了、卡住，或录制文件夹写不进去；不影响下单）")
+            else:
+                said = f"这次运行已录 {took} 行" if took else "还没有盘口进来（找到市场、连上推送后开始录）"
+                ok(f"盘口录制：开，{said}；留 {self.config.record_days} 天（看：bash deploy/gcp/rt.sh replay）")
+        elif not self.config.record:
+            warn("盘口录制：关（RULE_RECORD=off）")
+        elif folder_of(str(getattr(self.store, "path", "") or "")) is not None:
+            warn("盘口录制：文件夹打不开，这次运行没在录（看日志；多半是磁盘或权限）")
         listed = [w for w in self.track.values() if w["market"] is not None]
         soonest = min(self.track.values(), key=lambda w: w["start"], default=None)
         if s.mode == "off":

@@ -1681,6 +1681,36 @@ fn bench_hot_path_parts() {
             xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("{name}：中位 {:.1} µs（最快 {:.1}）", xs[xs.len() / 2], xs[0]);
         }
+        // a deep book taken with the books' recording off, then on (a state on disk): what writing it down adds — after the
+        // look, so never on an order's way
+        let asks: Vec<(String, String)> = (0..30).map(|i| (format!("0.{}", 60 + i), format!("{}", 100 + i))).collect();
+        let bids: Vec<(String, String)> = (0..30).map(|i| (format!("0.{}", 40 - i), format!("{}", 100 + i))).collect();
+        let mut took = [vec![], vec![]];
+        for (recorded, times) in took.iter_mut().enumerate() {
+            let r = if recorded == 1 { recording_rig("bench-record", &[]).0 } else { rig(start() - 3_600_000, &[]) };
+            r.found().await;
+            assert_eq!(r.me.borrow().recorder.is_some(), recorded == 1);
+            let _hook = r.stream.on_change.borrow_mut().take();
+            let base = crate::util::now_ms();
+            for round in 0..2_200i64 {
+                let size = (100 + round).to_string();
+                let mut offers: Vec<(&str, &str)> = asks.iter().map(|(p, q)| (p.as_str(), q.as_str())).collect();
+                offers[0].1 = &size;
+                let wanted: Vec<(&str, &str)> = bids.iter().map(|(p, q)| (p.as_str(), q.as_str())).collect();
+                let mut data = book(&offers, &wanted);
+                data["version"] = json!(base + round);
+                let began = std::time::Instant::now();
+                r.stream.take(MID, &data);
+                if round >= 200 {
+                    times.push(began.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            if let Some(recorder) = r.me.borrow().recorder.as_ref() {
+                assert!(recorder.flush(10.0) && recorder.lost.get() == 0 && recorder.lines.get() >= 2_200);
+            }
+        }
+        println!("收一份 30 档的盘口：中位 {:.1} µs；开着录制：中位 {:.1} µs（多出来的在订单发出之后）", took[0][took[0].len() / 2], took[1][took[1].len() / 2]);
     });
 }
 
@@ -3401,4 +3431,418 @@ fn the_check_tells_a_speed_bump_on_a_market_followed() {
         let text = control::self_check(&r.me).await;
         assert!(text.contains("⚠️ Predict 对这些市场的吃单有延迟设置") && text.contains("speedBump.delayMs=500"), "{text}");
     });
+}
+
+// --- the books recorded (record.rs) and looked at afterwards (replay.rs) ---------------------------------------------------
+fn recording_rig(name: &str, pairs: &[(&str, &str)]) -> (Rig, std::path::PathBuf) {
+    let (dir, path) = store_at(name);
+    let mut all = vec![("RULE_LEAD_MINUTES", "300")];
+    all.extend_from_slice(pairs);
+    let r = rig_with(start() - 300 * 60_000 + 2_000, Store::open(&path).unwrap(), FakePredict::new(), &all);
+    (r, dir)
+}
+
+#[test]
+fn the_books_and_our_orders_are_recorded_as_they_happen_never_on_an_order_s_way() {
+    run(async {
+        let (r, dir) = recording_rig("record", &[]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        let rec = r.me.borrow().recorder.clone().expect("a state on disk: its books recorded beside it");
+        assert_eq!(rec.dir, dir.join("books"));
+        // the order goes out before the book that brought it is written down
+        let api = r.me.borrow().api.clone();
+        let at_send = Rc::new(Cell::new(u64::MAX));
+        let (rec2, seen) = (rec.clone(), at_send.clone());
+        *api.pre_send.borrow_mut() = Some(Rc::new(move || seen.set(rec2.lines.get())));
+        let before = rec.lines.get();
+        let mut offer = book(&[("0.55", "30")], &[("0.40", "5")]);
+        offer["version"] = json!(7);
+        r.stream.take_from(0, MID, &offer);
+        assert_eq!(at_send.get(), before, "nothing written down on the order's way");
+        r.sends().await;
+        crate::sync::sleep(0.01).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        // the same book from another connection, and a REST read that finds it too; an older frame; then a read with a change
+        r.stream.take_from(1, MID, &offer);
+        let (bids, asks) = (vec![(dec("0.40"), dec("5"))], vec![(dec("0.55"), dec("30"))]);
+        r.stream.merge(MID, bids.clone(), asks, crate::util::mono(), 123);
+        let mut old = offer.clone();
+        old["version"] = json!(6);
+        r.stream.take_from(2, MID, &old);
+        r.stream.merge(MID, bids, vec![], crate::util::mono(), 456);
+        // a market this taker does not follow: not recorded
+        r.stream.want(&[MID.to_string(), "999".to_string()].into_iter().collect());
+        r.stream.take_from(0, "999", &offer);
+        assert!(rec.flush(5.0));
+        assert_eq!(rec.pending(), 0, "every line handed over is counted off as the writer takes it");
+        let file = dir.join("books").join(format!("{}.jsonl", slug_of(start())));
+        let lines = crate::replay::read(&file);
+        let mut kinds: Vec<String> =
+            lines.iter().map(|l| format!("{}:{}", l["e"].as_str().unwrap(), l.get("src").and_then(Value::as_str).unwrap_or(""))).collect();
+        assert_eq!(kinds[0], "window:", "{kinds:?}");
+        kinds.sort();
+        kinds.dedup();
+        // (the look's own first read of the book is recorded as well: a REST book before any push)
+        assert_eq!(kinds, ["answer:", "book:rest", "book:ws0", "order:", "seen:rest", "seen:ws1", "seen:ws2", "window:"]);
+        let count = |e: &str, src: &str| lines.iter().filter(|l| l["e"] == e && l.get("src").and_then(Value::as_str).unwrap_or("") == src).count();
+        assert_eq!((count("book", "ws0"), count("seen", "ws1"), count("seen", "ws2"), count("order", ""), count("answer", "")), (1, 1, 1, 1, 1));
+        assert_eq!(std::fs::read_dir(dir.join("books")).unwrap().count(), 1, "the market not followed has no file");
+        let of = |e: &str, src: &str| {
+            lines.iter().find(|l| l["e"] == e && l.get("src").and_then(Value::as_str).unwrap_or("") == src).cloned().unwrap()
+        };
+        let head = of("window", "");
+        assert_eq!(head["slug"], json!(slug_of(start())));
+        assert_eq!((head["market"].as_str(), head["side"].as_str(), head["limit"].as_i64()), (Some(MID), Some("up"), Some(58)));
+        assert_eq!((head["start"].as_i64(), head["moment"].as_i64()), (Some(start()), Some(start() - 300 * 60_000)));
+        let pushed = of("book", "ws0");
+        assert_eq!(pushed["asks"], json!([["0.55", "30"]]));
+        assert_eq!(pushed["bids"], json!([["0.4", "5"]]));
+        assert_eq!(pushed["ver"], json!(7));
+        assert_eq!(pushed["ts"], offer["updateTimestampMs"]);
+        assert_eq!(of("seen", "ws1")["ver"], json!(7));
+        assert_eq!(of("seen", "ws2")["old"], json!(true));
+        let stamped = |e: &str, ts: i64| lines.iter().find(|l| l["e"] == e && l["src"] == "rest" && l["ts"] == json!(ts)).cloned().unwrap();
+        let read = stamped("seen", 123);
+        assert!(read["asked"].as_i64().unwrap() <= read["t"].as_i64().unwrap(), "{read}");
+        let changed = stamped("book", 456);
+        assert!(changed["asks"] == json!([]) && changed["bids"] == json!([["0.4", "5"]]), "{changed}");
+        let order = of("order", "");
+        assert_eq!(order["hash"], json!(r.order(0).s("hash")));
+        // (at the makers' moment an offer of 20 and more is swept: the order asks for the whole 50 of the window)
+        assert!(order["shares"] == json!(50.0) && order["limit"] == json!(0.58) && order["seen_wall"].is_i64(), "{order}");
+        let answer = of("answer", "");
+        assert!(answer["state"] == json!("open") && answer["id"].is_string() && answer["sent_wall"].is_i64(), "{answer}");
+        // its fill as Predict states it, written once; a price saved on the console: the window's line again
+        let o = r.order(0);
+        let (key, hash) = (slug_of(start()), o.s("hash"));
+        let row: Obj = serde_json::from_value(json!({"id": o.s("id"), "status": "OPEN", "amount": (50 * WEI).to_string(),
+            "amountFilled": (30 * WEI).to_string(), "averagePrice": "0.55"}))
+        .unwrap();
+        crate::taker::orders::take_fills(&mut r.me.borrow_mut(), &key, &hash, &row);
+        crate::taker::orders::take_fills(&mut r.me.borrow_mut(), &key, &hash, &row);
+        {
+            let mut t = r.me.borrow_mut();
+            let mut settings = t.settings.clone();
+            for (key, cents) in settings.cents.iter_mut() {
+                if key == "gold_shut" {
+                    *cents = 61;
+                }
+            }
+            t.configure(settings.clone());
+            t.configure(settings); // (saved again with nothing changed: no line more)
+        }
+        assert!(rec.flush(5.0));
+        let lines = crate::replay::read(&file);
+        let statuses: Vec<&Value> = lines.iter().filter(|l| l["e"] == "status").collect();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert!(statuses[0]["status"] == json!("OPEN") && statuses[0]["filled"] == json!(30.0) && statuses[0]["avg"] == json!(0.55));
+        let heads: Vec<i64> = lines.iter().filter(|l| l["e"] == "window").map(|l| l["limit"].as_i64().unwrap()).collect();
+        assert_eq!(heads, [58, 61]);
+        // the self-check says it is on, and how much it took this run — and what did not get to the disk: a line that could
+        // not be written (its file's name is a folder's), lines dropped with the writer behind
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains(&format!("✅ 盘口录制：开，这次运行已录 {} 行；留 14 天", rec.lines.get())), "{text}");
+        std::fs::create_dir(rec.dir.join("blocked.jsonl")).unwrap();
+        rec.window("no-market", "blocked", serde_json::Map::new());
+        assert!(rec.flush(5.0));
+        rec.lost.set(5);
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains(&format!("⚠️ 盘口录制：开，这次运行已录 {} 行，另有 6 行没录上", rec.lines.get() - 1)), "{text}");
+    });
+}
+
+#[test]
+fn a_fill_and_a_withdrawal_are_recorded_and_a_window_over_is_recorded_no_more() {
+    run(async {
+        let (r, dir) = recording_rig("record-follow", &[]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        // an order filled in part as it lands: read FILL_READ_MS on, its rest withdrawn
+        r.api.fill_on_create.set(30.0);
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        r.advance(taker::FILL_READ_MS);
+        orders::follow(&r.me).await;
+        assert_eq!((r.order(0).f("filled"), r.order(0).state()), (30.0, "cancelling"));
+        let rec = r.me.borrow().recorder.clone().unwrap();
+        assert!(rec.flush(5.0));
+        let file = dir.join("books").join(format!("{}.jsonl", slug_of(start())));
+        let lines = crate::replay::read(&file);
+        let of = |e: &str| lines.iter().filter(|l| l["e"] == e).cloned().collect::<Vec<Value>>();
+        let (statuses, cancels) = (of("status"), of("cancel"));
+        assert_eq!((statuses.len(), cancels.len()), (1, 1), "{lines:?}");
+        let hash = json!(r.order(0).s("hash"));
+        assert!(statuses[0]["hash"] == hash && statuses[0]["filled"] == json!(30.0), "{}", statuses[0]);
+        assert!(cancels[0]["hash"] == hash && cancels[0]["id"] == json!("id1"), "{}", cancels[0]);
+        assert!(statuses[0]["t"].as_i64() <= cancels[0]["t"].as_i64(), "the fill read, then the withdrawal");
+        let text = crate::replay::timeline(&lines, &crate::replay::Opts { all: true, ..Default::default() });
+        assert!(text.contains("我们  订单状态：") && text.contains("成交 30 份") && text.contains("我们  撤单：第 1 次请求"), "{text}");
+        // 15 seconds to its start the window is followed no more: what still comes of its market is not written down
+        r.clock.set(start() - taker::STOP_MS + 1);
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+        }
+        assert!(r.me.borrow().track.get(&slug_of(start())).is_none());
+        let before = rec.lines.get();
+        r.stream.take_from(0, MID, &book(&[("0.50", "9")], &[]));
+        assert_eq!(rec.lines.get(), before, "a window over: its market's books recorded no more");
+    });
+    // the other two ways an order's rest is withdrawn: everything at a pause; an order answered as the service stops
+    let cancels = |name: &str, stop: bool| {
+        run(async move {
+            let (r, dir) = recording_rig(name, &[]);
+            r.found().await;
+            {
+                let t = r.me.borrow();
+                t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+            }
+            if stop {
+                r.api.create_delay.set(0.02);
+            }
+            r.push(MID, book(&[("0.55", "100")], &[]));
+            if stop {
+                r.me.borrow().stop.set();
+            }
+            r.sends().await;
+            if !stop {
+                control::control(&r.me, "pause", "test").await;
+            }
+            assert_eq!(*r.api.removed.borrow(), vec!["id1".to_string()]);
+            assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
+            let lines = crate::replay::read(&dir.join("books").join(format!("{}.jsonl", slug_of(start()))));
+            let cancels: Vec<Value> = lines.into_iter().filter(|l| l["e"] == "cancel").collect();
+            assert_eq!(cancels.len(), 1, "{name}: {cancels:?}");
+            assert!(cancels[0]["id"] == json!("id1") && cancels[0]["removes"] == json!(1), "{name}: {}", cancels[0]);
+        });
+    };
+    cancels("record-pause", false);
+    cancels("record-stop", true);
+}
+
+#[test]
+fn a_writer_that_cannot_keep_up_loses_lines_and_holds_nothing_up() {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let (dir, _) = store_at("record-stuck");
+    let books = dir.join("books");
+    std::fs::create_dir_all(&books).unwrap();
+    let pipe = books.join("stuck.jsonl");
+    // (opened for writing it waits for a reader: a disk that hangs)
+    let name = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let rec = crate::record::Recorder::open_with(&books, 14, crate::record::CAP_BYTES, 3).unwrap();
+    let mut head = serde_json::Map::new();
+    head.insert("name".into(), json!("x"));
+    rec.window("900", "stuck", head);
+    let until = Instant::now() + Duration::from_secs(5);
+    while rec.pending() > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5)); // (the first line in the writer's hands: it waits on the disk from here on)
+    }
+    let began = Instant::now();
+    for i in 0..10 {
+        rec.seen("900", &crate::record::Sight { src: "ws0", seen: 1_000 + i, stamp: 0, version: Some(i), asked: None }, false);
+    }
+    // three wait for the writer: the rest are dropped, and counted
+    assert_eq!((rec.lines.get(), rec.lost.get(), rec.pending()), (4, 7, 3));
+    assert!(!rec.flush(0.2));
+    assert!(began.elapsed().as_secs_f64() < 2.0, "nothing waited for the writer");
+    // the disk answers again: what waited is written, and the recording goes on
+    let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&pipe).unwrap();
+    let (mut got, mut buf) = (Vec::new(), [0u8; 65536]);
+    let lines_in = |got: &[u8]| got.iter().filter(|b| **b == b'\n').count();
+    let until = Instant::now() + Duration::from_secs(5);
+    while lines_in(&got) < 4 && Instant::now() < until {
+        if let Ok(n) = reader.read(&mut buf) {
+            got.extend_from_slice(&buf[..n]);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(lines_in(&got), 4);
+    let first: Value = serde_json::from_slice(got.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    assert_eq!(first["e"], json!("window"));
+    assert!(rec.flush(5.0));
+    assert_eq!((rec.pending(), rec.failed()), (0, 0));
+}
+
+#[test]
+fn lines_that_cannot_be_written_are_counted_and_the_recording_goes_on() {
+    use std::os::unix::fs::FileTypeExt;
+    let (dir, _) = store_at("record-failed");
+    let books = dir.join("books");
+    std::fs::create_dir_all(books.join("folder.jsonl")).unwrap(); // (a file that cannot be opened: its name is a folder's)
+    let full = std::fs::metadata("/dev/full").is_ok_and(|m| m.file_type().is_char_device());
+    if full {
+        std::os::unix::fs::symlink("/dev/full", books.join("full.jsonl")).unwrap(); // (opens, and takes nothing: a full disk)
+    }
+    let rec = crate::record::Recorder::open(&books, 14, crate::record::CAP_BYTES).unwrap();
+    let head = |name: &str| {
+        let mut head = serde_json::Map::new();
+        head.insert("name".into(), json!(name));
+        head
+    };
+    let sight = crate::record::Sight { src: "ws0", seen: 1_000, stamp: 0, version: Some(7), asked: None };
+    rec.window("1", "folder", head("a"));
+    if full {
+        rec.window("2", "full", head("b"));
+        rec.seen("2", &sight, false);
+    }
+    rec.window("3", "fine", head("c"));
+    rec.seen("3", &sight, false);
+    assert!(rec.flush(5.0));
+    assert_eq!((rec.lines.get(), rec.failed(), rec.lost.get()), if full { (5, 3, 0) } else { (3, 1, 0) });
+    let events = || {
+        let lines = crate::replay::read(&books.join("fine.jsonl"));
+        lines.iter().map(|l| l["e"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(events(), ["window", "seen"]);
+    // a restart: a recording is written on, never over
+    drop(rec);
+    let again = crate::record::Recorder::open(&books, 14, crate::record::CAP_BYTES).unwrap();
+    again.window("3", "fine", head("c"));
+    assert!(again.flush(5.0));
+    assert_eq!(events(), ["window", "seen", "window"]);
+}
+
+#[test]
+fn recording_is_off_when_asked_or_with_a_state_in_memory_and_old_recordings_go() {
+    run(async {
+        assert!(rig(start(), &[]).me.borrow().recorder.is_none(), "a state in memory: nothing to record beside");
+        let (dir, path) = store_at("record-off");
+        let r = rig_with(start(), Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        assert!(r.me.borrow().recorder.is_none() && r.stream.recorder.borrow().is_none());
+        assert!(!dir.join("books").exists());
+        // the self-check: off said, nothing of it for a state in memory, and "on" before the first book
+        assert!(control::self_check(&r.me).await.contains("⚠️ 盘口录制：关（RULE_RECORD=off）"));
+        assert!(!control::self_check(&rig(start(), &[]).me).await.contains("盘口录制"));
+        let (on, _) = recording_rig("record-idle", &[]);
+        let text = control::self_check(&on.me).await;
+        assert!(text.contains("✅ 盘口录制：开，还没有盘口进来"), "{text}");
+        // a folder that cannot be had (a file in its place): said, and the service runs without it
+        let (dir, path) = store_at("record-blocked");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("books"), b"x").unwrap();
+        let blocked = rig_with(start(), Store::open(&path).unwrap(), FakePredict::new(), &[]);
+        assert!(blocked.me.borrow().recorder.is_none());
+        let text = control::self_check(&blocked.me).await;
+        assert!(text.contains("⚠️ 盘口录制：文件夹打不开"), "{text}");
+        assert!(Config::from_env(&env_of(&[("RULE_RECORD", "maybe")])).is_err());
+        assert!(Config::from_env(&env_of(&[("RULE_RECORD_DAYS", "0")])).is_err());
+        assert_eq!(Config::from_env(&env_of(&[])).map(|c| (c.record, c.record_days)), Ok((true, 14)));
+    });
+    // the days kept, then the size: the oldest first, never one being written
+    let (dir, _) = store_at("record-tidy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let day = std::time::Duration::from_secs(86_400);
+    let make = |name: &str, age_days: u32, bytes: usize| {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - day * age_days - std::time::Duration::from_secs(60)).unwrap();
+    };
+    make("old.jsonl", 15, 10);
+    make("old-busy.jsonl", 15, 10);
+    make("a.jsonl", 3, 400);
+    make("b.jsonl", 2, 400);
+    make("c.jsonl", 1, 400);
+    make("notes.txt", 30, 10);
+    let names = |dir: &std::path::Path| {
+        let mut n: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        n.sort();
+        n
+    };
+    crate::record::tidy(&dir, 14, 10_000, &["old-busy".to_string()]);
+    assert_eq!(names(&dir), ["a.jsonl", "b.jsonl", "c.jsonl", "notes.txt", "old-busy.jsonl"]);
+    crate::record::tidy(&dir, 14, 900, &["old-busy".to_string()]);
+    assert_eq!(names(&dir), ["b.jsonl", "c.jsonl", "notes.txt", "old-busy.jsonl"], "over the size: the oldest goes");
+}
+
+#[test]
+fn replay_lists_the_recordings_and_prints_a_window_from_its_file() {
+    // a recording as the service wrote it (a push with an offer, the order on it), then the command over its folder
+    let dir = run(async {
+        let (r, dir) = recording_rig("replay", &[]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        r.push(MID, book(&[("0.55", "30")], &[]));
+        r.sends().await;
+        crate::sync::sleep(0.01).await;
+        assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
+        dir
+    });
+    let books = dir.join("books");
+    let words = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    let (code, list) = crate::replay::run(Some(&books), &[]);
+    assert!(code == 0 && list.contains(&slug_of(start())) && list.contains("黄金休市 4 档"), "{list}");
+    // by its slug: the window's line, the offer as the push brought it, our order and its answer
+    let (code, text) = crate::replay::run(Some(&books), &words(&[&slug_of(start()), "--all"]));
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("黄金休市 4 档 买涨 ≤58¢") && text.contains("推送1 盘口 ") && text.contains("卖 55¢×30｜共 30 份"), "{text}");
+    assert!(text.contains("我们  发单：50 份 ≤58¢") && text.contains("我们  应答：已接受"), "{text}");
+    // its raw lines: as the file has them
+    let (code, lines) = crate::replay::run(Some(&books), &words(&[&slug_of(start()), "--all", "--raw"]));
+    let file = std::fs::read_to_string(books.join(format!("{}.jsonl", slug_of(start())))).unwrap();
+    assert!(code == 0 && lines == file && lines.lines().count() >= 4, "{lines}");
+    // what it does not know, said; no folder (a state in memory), said
+    assert_eq!(crate::replay::run(Some(&books), &words(&["03:33"])).0, 1);
+    assert_eq!(crate::replay::run(Some(&books), &words(&[&slug_of(start()), "--at", "soon"])).0, 2);
+    assert_eq!(crate::replay::run(None, &[]).0, 1);
+    assert!(crate::replay::run(Some(&dir.join("none")), &[]).1.contains("还没有录制"));
+    // a line cut short in the middle of a character (a disk that was full), the next written onto its end: those two are
+    // left out, the lines around them read all the same
+    let torn = books.join("torn.jsonl");
+    let cut = "{\"e\":\"book\",\"t\":2,\"name\":\"黄".as_bytes();
+    let mut bytes = "{\"e\":\"window\",\"t\":1,\"name\":\"黄金\"}\n".as_bytes().to_vec();
+    bytes.extend_from_slice(&cut[..cut.len() - 1]);
+    bytes.extend_from_slice(b"{\"e\":\"seen\",\"t\":3}\n{\"e\":\"seen\",\"t\":4}\n");
+    std::fs::write(&torn, bytes).unwrap();
+    assert_eq!(crate::replay::read(&torn).iter().map(|l| l["t"].as_i64().unwrap_or(0)).collect::<Vec<_>>(), [1, 4]);
+    // (the listing reads a recording's first line whatever follows it — and with a byte in it that is no character)
+    std::fs::write(books.join("bad.jsonl"), b"{\"e\":\"window\",\"t\":1,\"name\":\"\xff\xe9\x87\x91\"}\n").unwrap();
+    let listed = crate::replay::recordings(&books);
+    let name_of = |stem: &str| listed.iter().find(|f| f.stem == stem).map(|f| f.head["name"].clone());
+    assert_eq!((name_of("torn"), name_of("bad")), (Some(json!("黄金")), Some(json!("\u{fffd}金"))));
+    // the command line, as rt.sh calls it: the settings file's own word wherever it stands, everything after ``replay`` is
+    // replay's to read — a time, a switch of its own, even another command's name — and before it nothing is
+    use crate::{Asked, Cli, read_args, replay_command};
+    let args = |w: &[&str]| read_args(words(w));
+    let cli = |command: &str, env_file: Option<&str>, w: &[&str]| {
+        Asked::Go(Cli { command: command.into(), env_file: env_file.map(str::to_string), probe: true, from_stdin: false, words: words(w) })
+    };
+    assert_eq!(args(&["replay", "--env", "/etc/rt.env", "12-04", "06:45", "黄金", "--at", "01:45:08", "--raw"]),
+        cli("replay", Some("/etc/rt.env"), &["12-04", "06:45", "黄金", "--at", "01:45:08", "--raw"]));
+    assert_eq!(args(&["--env=x.env", "replay", "06:45", "--all", "run", "--stdin", "-h"]),
+        cli("replay", Some("x.env"), &["06:45", "--all", "run", "--stdin", "-h"]));
+    assert_eq!(args(&["replay"]), cli("replay", None, &[]));
+    assert_eq!(args(&[]), cli("run", None, &[]));
+    assert_eq!(args(&["check", "--env", "a", "--no-order-probe"]),
+        Asked::Go(Cli { command: "check".into(), env_file: Some("a".into()), probe: false, from_stdin: false, words: vec![] }));
+    assert_eq!(args(&["key", "--stdin"]),
+        Asked::Go(Cli { command: "key".into(), env_file: None, probe: true, from_stdin: true, words: vec![] }));
+    assert_eq!(args(&["06:45", "replay"]), Asked::Unknown("06:45".into()));
+    assert_eq!(args(&["--all"]), Asked::Unknown("--all".into()));
+    assert_eq!((args(&["run", "-h"]), args(&["--version"])), (Asked::Help, Asked::Version));
+    // the recordings it reads: beside the state database the settings name
+    let state = dir.join("t.sqlite3").to_string_lossy().to_string();
+    let (code, text) = replay_command(&env_of(&[("STATE_DB", &state)]), &words(&[&slug_of(start()), "--all"]));
+    assert!(code == 0 && text.contains("我们  发单：50 份 ≤58¢"), "{text}");
+    assert_eq!(replay_command(&env_of(&[("STATE_DB", ":memory:")]), &[]).0, 1);
+    // the listing: the newest window first
+    let mut head = crate::replay::read(&books.join(format!("{}.jsonl", slug_of(start()))))[0].clone();
+    head["start"] = json!(start() - 86_400_000);
+    std::fs::write(books.join("a-day-before.jsonl"), format!("{head}\n")).unwrap();
+    let (_, list) = crate::replay::run(Some(&books), &[]);
+    assert!(list.find(&slug_of(start())).unwrap() < list.find("a-day-before").unwrap(), "{list}");
 }

@@ -310,6 +310,8 @@ pub struct Taker {
     pub looked: u64,
     pub track: IndexMap<String, W>,
     pub by_market: HashMap<String, String>,
+    /// the followed markets' books and this taker's orders written down as they happen (RULE_RECORD); None: not recorded
+    pub recorder: Option<Rc<crate::record::Recorder>>,
     pub planned_ms: i64,
     /// hash -> slug while its request is out
     pub sending: HashMap<String, String>,
@@ -422,6 +424,18 @@ impl Taker {
             }),
         };
         let stream = stream.unwrap_or_else(|| Rc::new(BookStream::new(&config.api_key, config.ws_connections)));
+        // the books written down as they arrive, beside the state database (none for a state kept in memory)
+        let recorder = match crate::record::folder_of(&store.path).filter(|_| config.record) {
+            Some(dir) => match crate::record::Recorder::open(&dir, config.record_days, crate::record::CAP_BYTES) {
+                Ok(r) => Some(Rc::new(r)),
+                Err(e) => {
+                    crate::warn!("规则吃单：盘口录制的文件夹打不开（{}），这次运行不录制", e.kind());
+                    None
+                }
+            },
+            None => None,
+        };
+        *stream.recorder.borrow_mut() = recorder.clone();
         let paused = store.get_str("control:paused");
         let loss_floor_at = store.get("control:loss_floor").and_then(|v| v.as_object().cloned()).unwrap_or_default();
         let loss_stop = store.get("control:loss_stop").and_then(|v| v.as_object().cloned()).unwrap_or_default();
@@ -493,6 +507,7 @@ impl Taker {
             looked: 0,
             track: IndexMap::new(),
             by_market: HashMap::new(),
+            recorder,
             planned_ms: 0,
             sending: HashMap::new(),
             decided: HashMap::new(),
@@ -663,12 +678,72 @@ impl Taker {
         self.settings = settings;
         self.planned_ms = 0;
         self.signed.clear();
+        // (the recordings' window lines say the prices in force)
+        for (slug, w) in &self.track {
+            self.record_window(slug, &w.borrow());
+        }
     }
 
     pub fn index_market(&mut self, slug: &str, w: &Win) {
         if let Some(mid) = w.mid() {
             self.by_market.insert(mid, slug.to_string());
         }
+        self.record_window(slug, w);
+    }
+
+    /// The window as it is followed now, for its recording (its books are recorded from this on; written again only when
+    /// something of it changed — a price saved on the console).
+    pub fn record_window(&self, slug: &str, w: &Win) {
+        let (Some(recorder), Some(mid)) = (&self.recorder, w.mid()) else { return };
+        let rule = w.rule();
+        let mut head = serde_json::Map::new();
+        head.insert("name".into(), json!(rule.spec().name_of(w.start)));
+        head.insert("rule".into(), json!(rule.key));
+        head.insert("rule_name".into(), json!(rule.name));
+        head.insert("side".into(), json!(rule.side));
+        head.insert("start".into(), json!(w.start));
+        head.insert("moment".into(), json!(self.moment(w)));
+        head.insert("limit".into(), json!(self.settings.price(rule.key)));
+        head.insert("live".into(), json!(self.live_cents(rule)));
+        head.insert("shares".into(), json!(self.settings.shares_of(rule.market)));
+        recorder.window(&mid, slug, head);
+    }
+
+    /// Something of an order of ours, for its window's recording: ``event`` "order" (its bytes handed to the network),
+    /// "answer" (Predict's answer to it), "cancel" (its rest asked to be withdrawn) — what the order's record says then.
+    pub fn record_order(&self, key: &str, hash: &str, event: &str) {
+        let Some(recorder) = &self.recorder else { return };
+        let Some(rec) = self.recs.get(key) else { return };
+        let Some(o) = self.order_of(key, hash) else { return };
+        let mut fields = serde_json::Map::new();
+        let mut at = crate::util::now_ms();
+        let copy = |fields: &mut serde_json::Map<String, Value>, names: &[&str]| {
+            for name in names {
+                if let Some(v) = o.get(*name).filter(|v| crate::util::truthy(v)) {
+                    fields.insert((*name).to_string(), v.clone());
+                }
+            }
+        };
+        match event {
+            "order" => {
+                if o.t("sent_wall") {
+                    at = o.i("sent_wall");
+                }
+                copy(&mut fields, &["shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live"]);
+            }
+            "answer" => {
+                if o.t("answered_wall") {
+                    at = o.i("answered_wall");
+                }
+                fields.insert("state".into(), json!(o.state()));
+                copy(&mut fields, &["id", "error", "sent_wall", "wrote_wall"]);
+            }
+            _ => {
+                fields.insert("state".into(), json!(o.state()));
+                copy(&mut fields, &["id", "removes", "error"]);
+            }
+        }
+        recorder.order(&rec.s("market_id"), event, at, hash, Value::Object(fields));
     }
 
     pub fn new_win(&mut self, rule: &'static str, start: i64) -> W {

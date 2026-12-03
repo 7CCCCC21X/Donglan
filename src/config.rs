@@ -339,6 +339,10 @@ pub struct Config {
     /// RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (ms; 0 = no such burst),
     /// the burst never above SNIPE_SHARE of a minute's budget, through the main key alone
     pub snipe_ms: f64,
+    /// RULE_RECORD: the followed markets' books written down as they arrive, beside the state database (record.rs)
+    pub record: bool,
+    /// RULE_RECORD_DAYS: a recording older than this many days is dropped
+    pub record_days: i64,
     pub max_daily_loss_usd: f64,
     pub state_db: String,
     pub telegram_token: String,
@@ -377,6 +381,8 @@ impl Default for Config {
             rate_per_min: 220.0,
             verify_ms: 340.0,
             snipe_ms: 0.0,
+            record: true,
+            record_days: 14,
             max_daily_loss_usd: 0.0,
             state_db: "data/ruletaker.sqlite3".into(),
             telegram_token: String::new(),
@@ -533,6 +539,12 @@ impl Config {
                 }
                 v
             },
+            record: match get(e, "RULE_RECORD", "on").trim().to_lowercase().as_str() {
+                "" | "on" | "1" | "true" | "yes" => true,
+                "off" | "0" | "false" | "no" => false,
+                other => return Err(format!("RULE_RECORD 是 on（录制盘口）或 off，现在是“{other}”")),
+            },
+            record_days: bounded(e, "RULE_RECORD_DAYS", 14.0, 1.0, 365.0, true)? as i64,
             max_daily_loss_usd: bounded(e, "RULE_MAX_DAILY_LOSS_USD", 0.0, 0.0, 1_000_000.0, false)?,
             state_db: {
                 let v = get(e, "STATE_DB", "").trim();

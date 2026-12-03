@@ -736,6 +736,22 @@ pub async fn self_check(me: &Me) -> String {
             }
         ));
     }
+    // the books' recording (RULE_RECORD): on and how much it took this run, off, or its folder not to be had (no line for a
+    // state kept in memory: nothing is recorded beside it)
+    if let Some(recorder) = &t.recorder {
+        let failed = recorder.failed();
+        let (took, lost) = (recorder.lines.get().saturating_sub(failed), recorder.lost.get() + failed);
+        if lost > 0 {
+            r.warn(format!("盘口录制：开，这次运行已录 {took} 行，另有 {lost} 行没录上（磁盘满了、卡住，或录制文件夹写不进去；不影响下单）"));
+        } else {
+            let said = if took == 0 { "还没有盘口进来（找到市场、连上推送后开始录）".to_string() } else { format!("这次运行已录 {took} 行") };
+            r.ok(format!("盘口录制：开，{said}；留 {} 天（看：bash deploy/gcp/rt.sh replay）", t.config.record_days));
+        }
+    } else if !t.config.record {
+        r.warn("盘口录制：关（RULE_RECORD=off）");
+    } else if crate::record::folder_of(&t.store.path).is_some() {
+        r.warn("盘口录制：文件夹打不开，这次运行没在录（看日志；多半是磁盘或权限）");
+    }
     let listed = t.track.values().filter(|w| w.borrow().market.is_some()).count();
     let soonest = t.track.values().min_by_key(|w| w.borrow().start);
     if s.mode == "off" {

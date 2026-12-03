@@ -23,6 +23,10 @@
 #   bash deploy/gcp/rt.sh test            挂单测试：挂一张约 $1 的低价单、查到、撤掉（和 Telegram /test 一样）
 #   bash deploy/gcp/rt.sh latency [速率]  量这台机器到 Predict 的延迟（只读）；速率＝这次测量用的每分钟请求数（例 4000：REST 每 60 ms
 #                                         读一次，和推送比谁先到），不写就按设置文件的 PREDICT_RATE_PER_MIN；只给这次用，服务不动
+#   bash deploy/gcp/rt.sh replay [场次]   复盘：录下的盘口（RULE_RECORD，默认开）。不写场次列出所有录制；写开场时间（例：rt.sh replay 12-04
+#                                         06:45 黄金）打印那一场对手挂单时刻前 10 秒到后 2 分钟的时间线——卖单每次变化是谁先看到的
+#                                         （推送每条连接、REST）、Predict 自己的时间戳、这边几毫秒后收到，和我们的发单、应答、成交；
+#                                         --at 05:14:40 改看那个时刻前后，--all 整场，--raw 原始记录（rt.sh replay 06:45 --raw > 文件）
 #   bash deploy/gcp/rt.sh pause|resume    暂停 / 恢复开新单
 #   bash deploy/gcp/rt.sh mode off|paper|on   运行中切换模式（不会高于设置文件里的 RULE_TAKER）
 #   bash deploy/gcp/rt.sh restart|stop|start|ssh
@@ -479,6 +483,22 @@ case "$cmd" in
     remote "cd / && if [ -f /opt/ruletaker/deploy/gcp/vm-key.sh ] && grep -q '^  measure)' /opt/ruletaker/deploy/gcp/vm-key.sh; then \
       sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh measure $rate; \
       else sudo -u ruletaker env RULE_TAKER=off ${rate:+PREDICT_RATE_PER_MIN=$rate }\$($RUN_ON_VM) latency --env /etc/ruletaker/ruletaker.env; fi"
+    ;;
+  replay)
+    # The books recorded on the VM (RULE_RECORD), looked at afterwards — read-only, no network, no key: no word lists the
+    # recordings; a window (its start in Beijing time: 12-04 06:45 黄金) prints its timeline around the makers' moment; --at,
+    # --all, --raw as the command takes them. Each word goes to the VM's shell quoted, and only a plain one is passed on
+    # (letters, digits, colons, dots, dashes, underscores; 黄金 / 原油).
+    words=""
+    for w in "$@"; do
+      case "$w" in
+        黄金|原油) ;;
+        ''|*[!A-Za-z0-9:._-]*) die "用法：rt.sh replay [场次] [--at 时:分[:秒]] [--all] [--raw]（例：rt.sh replay 12-04 06:45 黄金；不写场次列出所有录制）" ;;
+      esac
+      words="$words '$w'"
+    done
+    vm_has "\$($RUN_ON_VM) --help 2>&1 | grep -q replay" || die "虚拟机上的版本还没有盘口录制：先运行 bash deploy/gcp/rt.sh update"
+    remote "cd / && sudo -u ruletaker env STATE_DB=/var/lib/ruletaker/ruletaker.sqlite3 \$($RUN_ON_VM) replay --env /etc/ruletaker/ruletaker.env$words"
     ;;
   restart|stop|start) remote "sudo systemctl $cmd ruletaker && sudo systemctl --no-pager --lines=5 status ruletaker || true" ;;
   ssh) ssh_to "$VM" "$ZONE" ;;

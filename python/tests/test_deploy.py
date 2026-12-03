@@ -862,6 +862,121 @@ class UnitSandboxTest(unittest.TestCase):
         self.assertEqual(relaxed, names - {"AmbientCapabilities"})
 
 
+RT = os.path.join(ROOT, "deploy", "gcp", "rt.sh")
+
+# gcloud stood in for: what `compute ssh … --command CMD` is asked to run is written down, then run here — the VM's paths
+# pointed at this test's folder (the service's user, its program, its settings file, its state).
+FAKE_GCLOUD = r"""#!/usr/bin/env bash
+args=("$@"); cmd=""
+for ((i=0; i<${#args[@]}; i++)); do [ "${args[$i]}" = "--command" ] && cmd="${args[$((i+1))]}"; done
+case "$*" in
+  "config get-value project") echo proj ;;
+  "auth list"*) echo someone@example.com ;;
+  *"firewall-rules describe"*) exit 1 ;;
+  *"compute ssh"*)
+    printf '%s\n' "$cmd" >> "$RT_TEST/log"
+    cmd="${cmd//sudo -u ruletaker /}"
+    cmd="${cmd//\/opt\/ruletaker\/bin\/ruletaker/$RT_TEST/ruletaker}"
+    cmd="${cmd//\/opt\/ruletaker\/IMPL/$RT_TEST/IMPL}"
+    cmd="${cmd//\/etc\/ruletaker\/ruletaker.env/$RT_TEST/rt.env}"
+    cmd="${cmd//STATE_DB=\/var\/lib\/ruletaker\/ruletaker.sqlite3/STATE_DB=$RT_TEST/s.sqlite3}"
+    bash -c "$cmd" ;;
+esac
+"""
+
+# the service's program on the VM: this version's (the Python one here), or — RT_TEST_OLD — one from before the recordings
+FAKE_PROGRAM = """#!/usr/bin/env bash
+if [ -n "${RT_TEST_OLD:-}" ]; then echo "usage: ruletaker [run | latency | check | plan | key]"; exit 0; fi
+PYTHONPATH=@ROOT@ exec @PY@ -m ruletaker "$@"
+"""
+
+
+@unittest.skipUnless(TOOLS and os.path.isfile(RT), "no bash, or no deploy folder")
+class RtReplayTest(unittest.TestCase):
+    """bash deploy/gcp/rt.sh replay with gcloud stood in for: the recordings on the VM listed and a window printed just as the
+    service's own command prints them — each word of the operator's reaching it whole, through both shells —; a word that is
+    not plain refused before any connection is made; a VM on the version before told to update."""
+
+    START = 1_796_337_900_000   # 2026-12-04 06:45 in Beijing; its makers' moment five hours before
+    SLUG = "xau-updown-15m-1796337900"
+
+    def setUp(self) -> None:
+        from ruletaker import record
+        self.dir = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.dir, "bin"))
+        for path, text in ((os.path.join(self.dir, "bin", "gcloud"), FAKE_GCLOUD),
+                           (os.path.join(self.dir, "ruletaker"),
+                            FAKE_PROGRAM.replace("@ROOT@", os.path.join(ROOT, "python")).replace("@PY@", sys.executable))):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        with open(os.path.join(self.dir, "rt.env"), "w") as f:
+            f.write("RULE_TAKER=off\n")
+        self.books = os.path.join(self.dir, "books")
+        moment = self.START - 300 * 60_000
+        rec = record.Recorder(self.books)
+        rec.window("900", self.SLUG, {"name": "黄金 15分涨跌 06:45–07:00", "rule": "gold_shut", "rule_name": "黄金休市 4 档", "side": "up",
+                                      "start": self.START, "moment": moment, "limit": 65, "live": 0, "shares": 300})
+        rec.book("900", "ws0", moment + 8_581, moment + 8_539, 11, None, [("0.49", "20")], [("0.6", "68.9"), ("0.99", "100")])
+        rec.order("900", "order", moment + 8_582, "0xabc", {"shares": 111.0, "limit": 0.65, "seen_wall": moment + 8_581})
+        rec.seen("900", "rest", moment + 8_596, moment + 8_539, None, moment + 8_584)
+        self.assertTrue(rec.flush(5.0))
+
+    def rt(self, *words: str, old: bool = False) -> tuple[int, str, str]:
+        env = {**os.environ, "PATH": os.path.join(self.dir, "bin") + os.pathsep + os.environ.get("PATH", ""), "RT_TEST": self.dir,
+               "RT_IAP": "0"}
+        for name in ("PROJECT", "ZONE", "VM", "RT_IMPL", "RT_TEST_OLD"):
+            env.pop(name, None)
+        if old:
+            env["RT_TEST_OLD"] = "1"
+        out = subprocess.run(["bash", RT, "replay", *words], capture_output=True, text=True, env=env, timeout=120, check=False)
+        return out.returncode, out.stdout, out.stderr
+
+    def asked(self) -> list[str]:
+        """What the VM was asked to run, a command a line."""
+        path = os.path.join(self.dir, "log")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def test_the_recordings_listed_and_a_window_printed_as_the_service_s_command_prints_them(self) -> None:
+        from ruletaker import replay
+        code, out, err = self.rt()
+        self.assertEqual((code, out), (0, replay.run(self.books, [])[1]), err)
+        self.assertIn(f"12-04 06:45  黄金 15分涨跌 06:45–07:00  黄金休市 4 档  1 KB  {self.SLUG}", out)
+        for words in (["12-04", "06:45", "黄金"], ["06:45"], [self.SLUG, "--all"], ["06:45", "--at", "01:45:08", "--raw"]):
+            code, out, err = self.rt(*words)
+            self.assertEqual((code, out), (0, replay.run(self.books, words)[1]), (words, err))
+        self.assertIn("≤65¢ 的卖单首次出现在 01:45:08.539", self.rt("06:45", "黄金")[1])
+        self.assertIn('"e":"order"', out)  # (--raw: the lines as they were written)
+        # read-only, as the service's user, the state the service's own; each word quoted for the VM's shell
+        last = self.asked()[-1]
+        self.assertEqual(last, "cd / && sudo -u ruletaker env STATE_DB=/var/lib/ruletaker/ruletaker.sqlite3 "
+                               "$(if [ \"$(cat /opt/ruletaker/IMPL 2>/dev/null || echo rust)\" = python ]; then echo \"env "
+                               "PYTHONPATH=/opt/ruletaker/python /opt/ruletaker/python/venv/bin/python -m ruletaker\"; else echo "
+                               "/opt/ruletaker/bin/ruletaker; fi) replay --env /etc/ruletaker/ruletaker.env '06:45' '黄金'")
+        # a window there is no recording of: said, and the command fails
+        code, out, _err = self.rt("12-05", "06:45")
+        self.assertEqual(code, 1)
+        self.assertIn("没有这一场的录制", out)
+
+    def test_a_word_that_is_not_plain_is_refused_before_any_connection(self) -> None:
+        for bad in ("06:45; id", "$(id)", "`id`", "a b", "it's", "", "06:45|cat", "../x", "a\\b", "x>y", "*", "~", "06:45\nid", "黄金金"):
+            code, out, err = self.rt("06:45", bad)
+            self.assertEqual((code, out), (1, ""), bad)
+            self.assertIn("用法：rt.sh replay", err, bad)
+        self.assertEqual(self.asked(), [], "nothing was asked of the VM")
+
+    def test_a_vm_on_the_version_before_is_told_to_update(self) -> None:
+        code, out, err = self.rt("06:45", old=True)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("先运行 bash deploy/gcp/rt.sh update", err)
+        asked = self.asked()
+        self.assertEqual(len(asked), 1, asked)  # (the look at its version, and no more)
+        self.assertTrue(asked[0].startswith("if ") and "--help" in asked[0], asked)
+
+
 class ConsolePageTest(unittest.TestCase):
     def test_the_two_copies_of_the_page_are_one_page(self) -> None:
         here = os.path.join(ROOT, "python", "ruletaker", "web", "console.html")
