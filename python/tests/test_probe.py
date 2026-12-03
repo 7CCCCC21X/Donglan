@@ -69,13 +69,16 @@ class ProbeTest(unittest.TestCase):
                     topics.append(topic)
                     if len(topics) == 2:
                         break
-            for k in range(6):  # six changes: each pushed to both 40 ms after Predict has it
+            # eight changes, one every 60 ms, each pushed to both 40 ms after Predict has it. (Not one every 100 ms, the
+            # rhythm of the REST reads: in step with them every read meets the same point of a change's course — all of them
+            # just before a change or all just after it, as a few milliseconds fall. Out of step they meet its every part.)
+            for k in range(8):
                 stamp = int(time.time() * 1000)
                 STATE.update(k=k, stamp=stamp)
                 await asyncio.sleep(0.04)
                 for topic in topics:
                     await ws.send(json.dumps({"type": "M", "topic": topic, "data": book(k, stamp)}))
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.02)
             async for raw in ws:
                 msg = json.loads(raw)
                 if msg.get("method") == "heartbeat":
@@ -102,7 +105,7 @@ class ProbeTest(unittest.TestCase):
         found = asyncio.run(go())
         self.assertEqual(len(found["reads"]), 2)
         lags = found["lags"]
-        self.assertEqual(len(lags), 12, lags)  # two markets × six changes; the books as they stood (5 s old) not counted
+        self.assertEqual(len(lags), 16, lags)  # two markets × eight changes; the books as they stood (5 s old) not counted
         self.assertTrue(all(35 <= lag < 400 for lag in lags), lags)
         # REST beside the pushes: the changes it caught in their 40 ms are ahead by at most that; the others behind
         self.assertGreaterEqual(len(found["rest_ahead"]) + len(found["push_ahead"]), 3, found)

@@ -3151,8 +3151,11 @@ fn the_probe_times_each_pushed_change_and_answers_the_heartbeat() {
                 ws.send(send(json!({"type": "M", "topic": "heartbeat", "data": 7}))).await.unwrap();
                 topics.push(topic);
             }
-            // six changes: each pushed to both 40 ms after Predict has it (a REST read in between shows it first)
-            for k in 0..6 {
+            // eight changes, one every 60 ms, each pushed to both 40 ms after Predict has it (a REST read in between shows
+            // it first). Not one every 100 ms, the rhythm of the REST reads: in step with them every read meets the same
+            // point of a change's course — all of them just before a change or all just after it, as a few milliseconds
+            // fall. Out of step they meet its every part.
+            for k in 0..8 {
                 let stamp = crate::util::now_ms();
                 PROBE_STAMP.store(stamp, SeqCst);
                 PROBE_STATE.store(k, SeqCst);
@@ -3160,7 +3163,7 @@ fn the_probe_times_each_pushed_change_and_answers_the_heartbeat() {
                 for topic in &topics {
                     ws.send(send(json!({"type": "M", "topic": topic, "data": probe_book(k, stamp)}))).await.unwrap();
                 }
-                crate::sync::sleep(0.06).await;
+                crate::sync::sleep(0.02).await;
             }
             while let Ok(Some(Ok(frame))) = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await {
                 if let Message::Text(text) = frame {
@@ -3199,7 +3202,7 @@ fn the_probe_times_each_pushed_change_and_answers_the_heartbeat() {
         let say = crate::Say::keeping();
         let p = crate::probe(config, 2, &base, &format!("ws://127.0.0.1:{ws_port}/ws"), 1.0, &say).await;
         assert_eq!(p.reads.len(), 2);
-        assert_eq!(p.lags.len(), 12, "{:?}", p.lags); // two markets × six changes; the books as they stood (5 s old) not counted
+        assert_eq!(p.lags.len(), 16, "{:?}", p.lags); // two markets × eight changes; the books as they stood (5 s old) not counted
         assert!(p.lags.iter().all(|l| (35.0..400.0).contains(l)), "{:?}", p.lags);
         assert_eq!(*echoed.borrow(), vec![json!(7), json!(7)]);
         assert!(p.index.len() >= 5, "{:?}", p.index); // (the index watched over the same seconds)
