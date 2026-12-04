@@ -116,6 +116,25 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
             break 'read None;
         }
         let closed = order_final(&row, shares);
+        if o.t("presend") {
+            // a pre-sent order (presend.rs), a MARKET one: what Predict did not match when its wait was over it cancelled —
+            // nothing of it rests, nothing is to be withdrawn. Open: its match still being settled, read again. Closed with
+            // nothing filled and no match told (its events): nothing bought — dropped, once PRESEND_READ_MS has passed since it
+            // went out (a match is settled and shown well within it: never dropped on a read that could still be behind one).
+            let (at, bare) = (o.i("at"), o.f("filled") <= DUST && !o.t("matched"));
+            if !closed {
+                o.insert("next_ms".into(), json!(now + FOLLOW_EVERY_MS));
+                break 'read None;
+            }
+            if bare && now - at < PRESEND_READ_MS {
+                o.insert("next_ms".into(), json!(at + PRESEND_READ_MS));
+                break 'read None;
+            }
+            if bare {
+                t.drop_presend(key, hash);
+                break 'read None;
+            }
+        }
         if closed && o.i("removes") == 0 && !o.t("removed") && !o.t("closed_as") {
             // closed on Predict's side, never asked of it by us (a rest is withdrawn at a follow, a pause or a stop, each
             // ask counted): its word kept — an order meeting the account's own resting one is cancelled as the taker

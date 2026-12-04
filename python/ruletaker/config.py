@@ -201,6 +201,19 @@ def snipe_ms(e: Mapping) -> float:
     return value
 
 
+def presend(e: Mapping) -> tuple[float, float, float, int]:
+    """RULE_PRESEND_MS (0, none, or 20 to 1000 ms), RULE_PRESEND_FROM_S, RULE_PRESEND_UNTIL_S (after the first) and
+    RULE_PRESEND_PART."""
+    every = float(bounded(e, "RULE_PRESEND_MS", 0, 0, 1000, float))
+    if 0 < every < 20:
+        raise ValueError(f"RULE_PRESEND_MS 是 0（不开）或 20～1000 毫秒，现在是 {every:g}")
+    since = float(bounded(e, "RULE_PRESEND_FROM_S", 1.5, 0, 60, float))
+    until = float(bounded(e, "RULE_PRESEND_UNTIL_S", 10.5, 0, 60, float))
+    if until <= since:
+        raise ValueError(f"RULE_PRESEND_UNTIL_S（{until:g}）要大于 RULE_PRESEND_FROM_S（{since:g}）：预发单在对手挂单时刻后这两个秒数之间发")
+    return every, since, until, int(bounded(e, "RULE_PRESEND_PART", 5, 1, 20))
+
+
 def bounded(e: Mapping, name: str, default: float, low: float, high: float, kind: type = int) -> float:
     raw = str(e.get(name, "")).strip()
     try:
@@ -243,6 +256,14 @@ class Config:
     rate_per_min: float = 220.0
     verify_ms: float = 340.0  # how often the REST read beside the pushes may run at the makers' moment (RULE_VERIFY_MS)
     snipe_ms: float = 0.0     # RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (0 = none)
+    # RULE_PRESEND_MS: the pre-sent orders' interval in a window's seconds around its makers' moment (ms; 0 = none): MARKET buys
+    # at the rule's price, sent before an offer shows, so one clears Predict's speed bump as the makers' ladder appears — in
+    # those seconds after the makers' moment (RULE_PRESEND_FROM_S / RULE_PRESEND_UNTIL_S), each for this part of the rule's
+    # shares (1/RULE_PRESEND_PART), so those that may all fill at once never come to more than the rule's shares
+    presend_ms: float = 0.0
+    presend_from_s: float = 1.5
+    presend_until_s: float = 10.5
+    presend_part: int = 5
     record: bool = True       # RULE_RECORD: the followed markets' books written down as they arrive, beside the state database
     record_days: int = 14     # RULE_RECORD_DAYS: a recording older than this many days is dropped
     max_daily_loss_usd: float = 0.0
@@ -335,6 +356,7 @@ class Config:
             rate_per_min=float(bounded(e, "PREDICT_RATE_PER_MIN", 220, 0, 6000, float)),
             verify_ms=float(bounded(e, "RULE_VERIFY_MS", 340, 50, 2000, float)),
             snipe_ms=snipe_ms(e),
+            **dict(zip(("presend_ms", "presend_from_s", "presend_until_s", "presend_part"), presend(e))),
             record=record_on(e),
             record_days=int(bounded(e, "RULE_RECORD_DAYS", 14, 1, 365)),
             max_daily_loss_usd=float(bounded(e, "RULE_MAX_DAILY_LOSS_USD", 0, 0, 1_000_000, float)),

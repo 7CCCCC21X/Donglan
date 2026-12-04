@@ -560,7 +560,7 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
         let empty = Obj::new();
         let seen = r.obj("seen").unwrap_or(&empty);
         let ords: Vec<&Obj> = orders(r).filter(|o| !o.t("live")).collect();
-        if !seen.t("offer_ms") && ords.is_empty() {
+        if !seen.t("offer_ms") && ords.is_empty() && r.i("presend_sent") == 0 {
             continue;
         }
         let shown = seen.i("offer_ts");
@@ -600,12 +600,16 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
             jf(round_to(ords.iter().filter(|o| !never_placed(o.state())).map(|o| o.f("shares")).sum(), 4)),
         );
         row.insert("bought".into(), jf(round_to(ords.iter().map(|o| o.f("filled")).sum(), 4)));
+        // (RULE_PRESEND_MS: the orders sent before the offer showed, and those of them that bought nothing — dropped)
+        row.insert("presend_sent".into(), json!(r.i("presend_sent")));
+        row.insert("presend_gone".into(), json!(r.i("presend_gone")));
         let mut out_orders = vec![];
         for o in &ords {
             let mut x = Obj::new();
             x.insert("shares".into(), jf(o.f("shares")));
             x.insert("filled".into(), jf(o.f("filled")));
             x.insert("paper".into(), json!(o.t("paper")));
+            x.insert("presend".into(), json!(o.t("presend")));
             x.insert("seen".into(), o.get("seen").cloned().unwrap_or(Value::Null));
             x.insert("fresh".into(), o.get("fresh").cloned().unwrap_or(Value::Null));
             x.insert("state".into(), o.get("state").cloned().unwrap_or(Value::Null));
@@ -689,7 +693,8 @@ pub fn ago(ms: i64) -> String {
 /// taker.
 pub fn closed_by_predict(o: &Obj) -> Value {
     let done = matches!(o.state(), "final" | "closing");
-    if o.t("paper") || !done || o.t("removed") || !o.t("id") || o.t("error") || o.f("filled") >= o.f("shares") - DUST {
+    // (a pre-sent order is a MARKET one: its rest cancelled by Predict when its wait is over is its way, not a self-trade)
+    if o.t("paper") || o.t("presend") || !done || o.t("removed") || !o.t("id") || o.t("error") || o.f("filled") >= o.f("shares") - DUST {
         return Value::Null;
     }
     json!(if o.t("closed_as") { o.s("closed_as") } else { "?".to_string() })
@@ -725,8 +730,14 @@ pub fn race_text(row: &Obj) -> String {
         text += "卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）";
     }
     let ords: Vec<&Obj> = row.arr("orders").iter().filter_map(Value::as_object).collect();
+    let (sent, gone) = (row.i("presend_sent"), row.i("presend_gone"));
+    let presend = if sent > 0 {
+        format!("；预发 {sent} 张{}", if gone > 0 { format!("，{gone} 张没碰到卖单（Predict 撤了，没花钱）") } else { String::new() })
+    } else {
+        String::new()
+    };
     if ords.is_empty() {
-        return text + "；没下单" + if open { "（这一场还在看）" } else { "" };
+        return text + if sent > 0 { &presend } else { "；没下单" } + if open { "（这一场还在看）" } else { "" };
     }
     let (bought, asked) = (row.f("bought"), row.f("asked"));
     text += "；";
@@ -740,6 +751,7 @@ pub fn race_text(row: &Obj) -> String {
     } else {
         "单没下成".to_string()
     };
+    text += &presend;
     for (i, o) in ords.iter().enumerate() {
         let i = i + 1;
         if o.t("paper") {
@@ -754,7 +766,9 @@ pub fn race_text(row: &Obj) -> String {
         }
         let num = |k: &str| o.get(k).and_then(Value::as_i64);
         let mut parts: Vec<String> = vec![];
-        if let Some(a) = num("after") {
+        if let (Some(a), true) = (num("after"), o.t("presend")) {
+            parts.push(if a < 0 { format!("卖单出现前 {} ms 就发出了", -a) } else { format!("卖单出现后 {a} ms 发出") });
+        } else if let Some(a) = num("after") {
             parts.push(if o.t("first") {
                 format!("出现后 {a} ms 发出")
             } else {
@@ -808,7 +822,7 @@ pub fn race_text(row: &Obj) -> String {
                 if status == "?" { String::new() } else { format!("（它记的状态 {status}）") }
             ));
         }
-        text += &format!("｜第 {i} 张 要 {} 成交 {}", g(o.f("shares")), g(o.f("filled")));
+        text += &format!("｜第 {i} 张{} 要 {} 成交 {}", if o.t("presend") { "（预发）" } else { "" }, g(o.f("shares")), g(o.f("filled")));
         if o.t("seen") {
             text += &format!("（当时盘口上 {} 份）", g(o.f("seen")));
         }

@@ -338,7 +338,7 @@ def races(recs: dict[str, dict], mode: str, since_ms: int) -> list[dict]:
             continue
         seen = r["seen"] if isinstance(r.get("seen"), dict) else {}
         orders = [o for o in r.get("orders") or [] if not o.get("live")]
-        if not seen.get("offer_ms") and not orders:
+        if not seen.get("offer_ms") and not orders and not int(r.get("presend_sent") or 0):
             continue
         shown = int(seen.get("offer_ts") or 0)
 
@@ -357,8 +357,10 @@ def races(recs: dict[str, dict], mode: str, since_ms: int) -> list[dict]:
             "peak": float(seen.get("offer_max") or 0), "cut_ms": gap("cut"), "gone_ms": gap("gone"), "open": bool(seen.get("open")),
             "asked": round(sum(float(o.get("shares") or 0) for o in orders if o.get("state") not in NEVER_PLACED), 4),
             "bought": round(sum(float(o.get("filled") or 0) for o in orders), 4),
+            # (RULE_PRESEND_MS: the orders sent before the offer showed, and those of them that bought nothing — dropped)
+            "presend_sent": int(r.get("presend_sent") or 0), "presend_gone": int(r.get("presend_gone") or 0),
             "orders": [{"shares": float(o.get("shares") or 0), "filled": float(o.get("filled") or 0), "paper": bool(o.get("paper")),
-                        "seen": o.get("seen"), "fresh": o.get("fresh"), "state": o.get("state"),
+                        "presend": bool(o.get("presend")), "seen": o.get("seen"), "fresh": o.get("fresh"), "state": o.get("state"),
                         "error": str(o.get("error") or "") if o.get("state") in NEVER_PLACED else "",
                         "after": int(o["sent_wall"]) - shown if o.get("sent_wall") and shown else None,
                         "first": bool(shown) and 0 <= int(o.get("book_ts") or 0) - shown <= FIRST_BOOK_MS,
@@ -382,9 +384,9 @@ def closed_by_predict(o: dict) -> str | None:
     """Predict closed this order itself, short of its shares, and never withdrawn by us (an unfilled rest is withdrawn only at a
     follow, from FILL_READ_MS after the answer): the status it gave then — "?" for a record from before it was kept; None
     otherwise. The usual cause: the other side was this account's own resting order, and self-trade prevention cancels the
-    taker."""
-    if (o.get("paper") or o.get("state") not in {"final", "closing"} or o.get("removed") or not o.get("id") or o.get("error")
-            or float(o.get("filled") or 0) >= float(o.get("shares") or 0) - DUST):
+    taker. (A pre-sent order is a MARKET one: its rest cancelled by Predict when its wait is over is its way, not a self-trade.)"""
+    if (o.get("paper") or o.get("presend") or o.get("state") not in {"final", "closing"} or o.get("removed") or not o.get("id")
+            or o.get("error") or float(o.get("filled") or 0) >= float(o.get("shares") or 0) - DUST):
         return None
     return str(o.get("closed_as") or "?")
 
@@ -410,17 +412,25 @@ def race_text(row: dict) -> str:
     else:
         text += "卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）"
     orders = row["orders"]
+    sent, gone = int(row.get("presend_sent") or 0), int(row.get("presend_gone") or 0)
+    presend = f"；预发 {sent} 张" + (f"，{gone} 张没碰到卖单（Predict 撤了，没花钱）" if gone > 0 else "") if sent > 0 else ""
     if not orders:
-        return text + "；没下单" + ("（这一场还在看）" if row["open"] else "")
+        return text + (presend if sent > 0 else "；没下单") + ("（这一场还在看）" if row["open"] else "")
     text += "；" + ("只记录 " if all(o["paper"] for o in orders) else "") + (
         f"买到 {row['bought']:g}/{row['asked']:g} 份" if row["bought"] > DUST else f"下了 {row['asked']:g} 份，没买到" if row["asked"] > DUST else "单没下成")
+    text += presend
     for i, o in enumerate(orders, 1):
         if o["paper"]:
             continue
         if o.get("state") in NEVER_PLACED:
             text += f"｜第 {i} 张 要 {o['shares']:g}：没下成" + (f"（{o['error']}）" if o.get("error") else "")
             continue
-        parts = [] if o["after"] is None else [f"出现后 {o['after']} ms 发出" if o.get("first") else f"首次出现 {ago(o['after'])}后才发出（跟的是后来的盘口）"]
+        if o["after"] is None:
+            parts = []
+        elif o.get("presend"):
+            parts = [f"卖单出现前 {-o['after']} ms 就发出了" if o["after"] < 0 else f"卖单出现后 {o['after']} ms 发出"]
+        else:
+            parts = [f"出现后 {o['after']} ms 发出" if o.get("first") else f"首次出现 {ago(o['after'])}后才发出（跟的是后来的盘口）"]
         parts += [f"REST 读到 {o['lag']} ms" if o.get("rest") else f"推送 {o['lag']} ms"] if o["lag"] is not None else []
         if o["own"] is not None:
             split = [f"{name} {o[key]} ms" for name, key in (("到达→开始处理", "wake"), ("处理→签好", "prep"), ("签好→发出", "out")) if o.get(key) is not None]
@@ -439,7 +449,8 @@ def race_text(row: dict) -> str:
             said = "" if o["closed"] == "?" else f"（它记的状态 {o['closed']}）"
             parts.append(f"Predict 当场就撤了这张单{said}，不是我们撤的——多半是对面正是这个账户自己的挂单（比如 huice 的预挂），"
                          "自成交保护撤掉吃单的一方")
-        text += (f"｜第 {i} 张 要 {o['shares']:g} 成交 {o['filled']:g}" + (f"（当时盘口上 {o['seen']:g} 份）" if o["seen"] else "")
+        text += (f"｜第 {i} 张{'（预发）' if o.get('presend') else ''} 要 {o['shares']:g} 成交 {o['filled']:g}"
+                 + (f"（当时盘口上 {o['seen']:g} 份）" if o["seen"] else "")
                  + ("：" + "、".join(parts) if parts else ""))
     return text
 

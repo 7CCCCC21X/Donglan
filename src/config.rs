@@ -339,6 +339,15 @@ pub struct Config {
     /// RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (ms; 0 = no such burst),
     /// the burst never above SNIPE_SHARE of a minute's budget, through the main key alone
     pub snipe_ms: f64,
+    /// RULE_PRESEND_MS: the pre-sent orders' interval in a window's seconds around its makers' moment (ms; 0 = none): MARKET buys
+    /// at the rule's price, sent before an offer shows, so one clears Predict's speed bump as the makers' ladder appears
+    pub presend_ms: f64,
+    /// RULE_PRESEND_FROM_S / RULE_PRESEND_UNTIL_S: those seconds, after the makers' moment
+    pub presend_from_s: f64,
+    pub presend_until_s: f64,
+    /// RULE_PRESEND_PART: each pre-sent order buys this part of the rule's shares (1/PART), so those that may all fill at once
+    /// never come to more than the rule's shares
+    pub presend_part: i64,
     /// RULE_RECORD: the followed markets' books written down as they arrive, beside the state database (record.rs)
     pub record: bool,
     /// RULE_RECORD_DAYS: a recording older than this many days is dropped
@@ -381,6 +390,10 @@ impl Default for Config {
             rate_per_min: 220.0,
             verify_ms: 340.0,
             snipe_ms: 0.0,
+            presend_ms: 0.0,
+            presend_from_s: 1.5,
+            presend_until_s: 10.5,
+            presend_part: 5,
             record: true,
             record_days: 14,
             max_daily_loss_usd: 0.0,
@@ -539,6 +552,27 @@ impl Config {
                 }
                 v
             },
+            presend_ms: {
+                let v = bounded(e, "RULE_PRESEND_MS", 0.0, 0.0, 1000.0, false)?;
+                if v > 0.0 && v < 20.0 {
+                    return Err(format!("RULE_PRESEND_MS 是 0（不开）或 20～1000 毫秒，现在是 {}", g(v)));
+                }
+                v
+            },
+            presend_from_s: bounded(e, "RULE_PRESEND_FROM_S", 1.5, 0.0, 60.0, false)?,
+            presend_until_s: {
+                let from = bounded(e, "RULE_PRESEND_FROM_S", 1.5, 0.0, 60.0, false)?;
+                let until = bounded(e, "RULE_PRESEND_UNTIL_S", 10.5, 0.0, 60.0, false)?;
+                if until <= from {
+                    return Err(format!(
+                        "RULE_PRESEND_UNTIL_S（{}）要大于 RULE_PRESEND_FROM_S（{}）：预发单在对手挂单时刻后这两个秒数之间发",
+                        g(until),
+                        g(from)
+                    ));
+                }
+                until
+            },
+            presend_part: bounded(e, "RULE_PRESEND_PART", 5.0, 1.0, 20.0, true)? as i64,
             record: match get(e, "RULE_RECORD", "on").trim().to_lowercase().as_str() {
                 "" | "on" | "1" | "true" | "yes" => true,
                 "off" | "0" | "false" | "no" => false,

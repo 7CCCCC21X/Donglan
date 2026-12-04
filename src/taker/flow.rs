@@ -195,6 +195,9 @@ impl Taker {
         if held(rec) >= size - crate::util::DUST {
             return if !in_flight(rec) {
                 format!("这一场已买满 {} 份", g(size))
+            } else if rec_orders(rec).filter(|o| !is_final(o.state())).all(|o| o.t("presend")) {
+                // (RULE_PRESEND_MS: the shares held are pre-sent orders' on their way — most come back with nothing bought)
+                format!("这一场的 {} 份都在预发单上，等它们的结果（没碰到卖单的被 Predict 撤掉，份数空出来再发）", g(size))
             } else {
                 format!(
                     "这一场的 {} 份已全部下单，等结果（撤回的部分 {} 秒后确认没有晚到的成交才算空出来）",
@@ -1128,6 +1131,7 @@ pub async fn verify_loop(me: Weak<RefCell<Taker>>) {
 }
 
 pub fn verify_tick(me: &Me) {
+    super::presend::presend_tick(me); // (the orders first: the reads after them)
     let snipe_on = snipe_tick(me) || me.borrow().snipe_every().is_some();
     let pick = {
         let t = me.borrow();

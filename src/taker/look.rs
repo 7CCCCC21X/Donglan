@@ -20,6 +20,12 @@ fn same(t: &Taker, slug: &str, w: &W) -> bool {
     t.track.get(slug).is_some_and(|x| Rc::ptr_eq(x, w))
 }
 
+/// The window's own orders on a record (the pre-sent ones apart: they come and go — presend.rs): the count each new one's
+/// salt is made of, so no two of them are ever the same order.
+pub fn own_count(rec: &Obj) -> usize {
+    rec_orders(rec).filter(|o| !o.t("presend")).count()
+}
+
 /// ``f"{d:g}"`` of a Decimal: its digits as they stand.
 pub fn dg(d: Decimal) -> String {
     d.to_string()
@@ -266,11 +272,11 @@ pub fn presign(t: &mut Taker, now: i64) {
             continue;
         }
         let rec = t.record(&slug, Some("on"));
-        if rec.map(|r| open_orders(r).len()).unwrap_or(0) >= MAX_OPEN_ORDERS {
+        if rec.map(|r| open_orders(r).iter().filter(|o| !o.t("presend")).count()).unwrap_or(0) >= MAX_OPEN_ORDERS {
             continue;
         }
         let room = Decimal::from(t.settings.shares_of(rule.market)) - f64_dec(rec.map(held).unwrap_or(0.0));
-        let count = rec.filter(|r| r.s("mode") == "on").map(|r| rec_orders(r).count()).unwrap_or(0);
+        let count = rec.filter(|r| r.s("mode") == "on").map(own_count).unwrap_or(0);
         let take = t.clamp(room, limit, now);
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
             continue;
@@ -503,6 +509,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.offer = !levels.is_empty();
         if levels.is_empty() {
             b.rushed = false;
+        } else if !course {
+            b.presend_over = true; // (an offer at the rule's price shows: the window's own order takes it from here — presend.rs)
         }
         let best: Vec<Level> = offered(&bids, &asks, rule.side, Decimal::new(99, 2)).into_iter().take(1).collect();
         if !course && Taker::note_offers(&mut b, &levels, &best, now) {
@@ -575,7 +583,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let mut take = there.min(room);
         let cents_shown = (limit * Decimal::from(100)).trunc();
         if t.settings.mode == "on" {
-            let out = rec.map(open_orders).unwrap_or_default();
+            // (the pre-sent orders on their way are counted whole in ``room`` — held — and in ``fresh`` — claims —, never here)
+            let out: Vec<&Obj> = rec.map(open_orders).unwrap_or_default().into_iter().filter(|o| !o.t("presend")).collect();
             if out.len() >= MAX_OPEN_ORDERS {
                 b.word = format!("这一场已有 {} 张单在途，等它们的结果", out.len());
                 return Ok(());
@@ -704,7 +713,7 @@ pub async fn place(
             return Ok(());
         }
         let key = rid(slug, "on");
-        let (bought, count) = t.recs.get(&key).map(|r| (held(r), rec_orders(r).count())).unwrap_or((0.0, 0));
+        let (bought, count) = t.recs.get(&key).map(|r| (held(r), own_count(r))).unwrap_or((0.0, 0));
         let room = Decimal::from(t.settings.shares_of(rule.market)) - f64_dec(bought);
         let take = t.clamp(take.min(room), limit, now);
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
@@ -818,7 +827,7 @@ pub fn sent_or_not(error: &crate::util::RemoteError) -> Placed {
     Placed::Maybe
 }
 
-struct Sending(Me, String);
+pub(super) struct Sending(pub(super) Me, pub(super) String);
 
 impl Drop for Sending {
     fn drop(&mut self) {

@@ -9,8 +9,9 @@ import tempfile
 import unittest
 
 from fakes import make_taker, run
-from ruletaker import console
+from ruletaker import console, rules
 from ruletaker import taker as T
+from ruletaker.config import RuleSettings
 from ruletaker.review import daily, records_csv, review, totals
 from ruletaker.status import StatusServer
 from ruletaker.store import Store
@@ -129,6 +130,20 @@ class RoutesTest(unittest.TestCase):
 
 
 class ReviewTest(unittest.TestCase):
+    def test_the_vector_the_rust_version_is_held_to_is_what_this_version_gives(self) -> None:
+        # (tests/vectors/review.json: what src/parity.rs holds the Rust version to — made by this version, to the last field)
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tests", "vectors", "review.json")
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+        settings = RuleSettings.parse({"RULE_TAKER": "on", "RULE_GOLD_SHUT_LIVE_CENTS": "80", "RULE_MAX_DAY_USD": "300"})
+        now, recs = v["now"], v["recs"]
+        self.assertEqual(review(recs, settings, now, 30), v["review30"])
+        self.assertEqual(review(recs, settings, now, 0), v["review0"])
+        rows = rules.races(recs, "on", now - 30 * 86_400_000)
+        self.assertEqual([rules.race_text(r) for r in rows], v["race_texts"])
+        self.assertEqual(rules.race_summary(rows), v["summary"])
+        self.assertEqual(records_csv(recs), v["csv"])
+
     def test_sums_daily_and_csv(self) -> None:
         day = 86_400_000
         recs = {"a": rec("s1", "on", START - 3 * day, 50, 0.56, 21.2), "b": rec("s2", "on", START - 2 * day, 40, 0.57, -22.8),

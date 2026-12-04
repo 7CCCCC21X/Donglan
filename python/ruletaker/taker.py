@@ -45,7 +45,8 @@ from . import http as nethttp
 from .clock import CALENDAR, day_spans_text
 from . import console
 from .config import Config, RuleSettings
-from .predict import (API_BASES, MATCH_HASHES, PREDICT_REST, RPC_URLS, Chain, NotSent, OrderRejected, PredictApi, book_up_first,
+from .predict import (API_BASES, MATCH_HASHES, PREDICT_REST, RPC_URLS, Chain, NotSent, OrderRejected, PredictApi, PredictPacer,
+                      book_up_first, wei_units,
                       category_market, http_status, market_start_price, order_execution, order_fill, order_final,
                       outcome_for_side, parse_market, predict_resolution, won_index_set, delay_fields, DUPLICATE_WORDS, DOWN_WORDS,
                       UP_WORDS)  # noqa: F401
@@ -54,9 +55,9 @@ from .rules import (FINAL_STATES, MARKET_NAMES, MODES, NEVER_PLACED, PREFIX, RAC
                     book_execution, claims, cost, course_part, course_speed, course_stats, filled, held, in_flight, lead_note,
                     live_price_of, live_rule, net, offered, open_cost, open_orders, order_avg, pay_of, price_wanted, race_summary,
                     race_text, races, rid, speed_stats, spent_on, untold, walk, watch_stats, windows, without, day_pnl)
-from .trial import TRIAL_FEED_WAIT_S, TRIAL_NAME, trial
+from .trial import TRIAL_FEED_WAIT_S, TRIAL_NAME, plain, trial
 from .util import DAY_MS, DUST, LOG, NotOnDisk, bj, clean_error, day_of, dumps_bytes, fmt, money
-from .wallet import MAX_SALT, Wallet, build_order, exchange_key, from_wei, limit_amounts, native_signing, to_wei
+from .wallet import MAX_SALT, Wallet, build_order, exchange_key, from_wei, limit_amounts, market_body, native_signing, to_wei
 
 TICK_S = 1.0                  # the loop's pace
 # the push when no market is watched: no connection then, by design (the stream connects for the markets of the windows
@@ -129,6 +130,15 @@ HOT_BEFORE_MS, HOT_AFTER_MS = 10_000, 120_000  # ...and around the moment itself
 # and its budget left this minute (Predict's ratelimit-remaining) stays above SNIPE_RESERVE — an order never refused for reads
 # spent
 SNIPE_FROM_MS, SNIPE_UNTIL_MS, SNIPE_PARALLEL, SNIPE_SHARE, SNIPE_RESERVE = 500, 15_000, 3, 0.5, 300
+# RULE_PRESEND_MS's orders (the pre-sent ones): the wallet's events (each one's fate) subscribed PRESEND_FEED_LEAD_MS ahead of a
+# window's pre-send seconds and kept PRESEND_FEED_TAIL_MS past them, a subscription that failed tried again PRESEND_FEED_RETRY_MS
+# on; one taken with no event of its fate PRESEND_READ_MS on read by its hash — the time a match takes to be settled and shown
+# (2.5 s on 12-04) well past, so a read that finds it cancelled with nothing filled has the whole of it. The key's tokens are
+# never taken below PRESEND_FLOOR by one (half the burst the orders may borrow ahead of the reads kept for the window's own
+# order and the cancels), its budget left this minute never below PRESEND_RESERVE.
+PRESEND_FEED_LEAD_MS, PRESEND_FEED_TAIL_MS, PRESEND_FEED_RETRY_MS, PRESEND_READ_MS = 30_000, 10_000, 5_000, 10_000
+PRESEND_FLOOR = 1.0 - PredictPacer.BURST / 2
+PRESEND_RESERVE = 300
 VERIFY_POLL_S = 0.01  # the REST reads' own clock while the taker checks every second (a quiet book wakes no turn)
 ALLOWANCE_MS = 60_000
 ALLOWANCE_UNLIMITED, ALLOWANCE_LONG_MS = 10 ** 40, 3_600_000
@@ -316,6 +326,17 @@ def review_text(data: dict, days: int) -> str:
     return "\n".join(lines)
 
 
+def own_count(rec: dict) -> int:
+    """The window's own orders on a record (the pre-sent ones apart: they come and go — presend_one): the count each new one's
+    salt is made of, so no two of them are ever the same order."""
+    return sum(1 for o in rec.get("orders") or [] if not o.get("presend"))
+
+
+def whole_ms(value: float) -> int:
+    """A number of ms rounded to the nearest whole one, a half away from zero (as Rust's f64::round has it)."""
+    return int(D(value).to_integral_value(rounding="ROUND_HALF_UP"))
+
+
 def expiry_for(line_ms: int, stop_ms: int, now_ms: int) -> int:
     """An order's signed expiry (s) for a window's line — its start before it, its end in its course: EXPIRY_BEFORE_S before
     the line; once that is too soon for Predict (under PREDICT_EXPIRY_MIN_S + EXPIRY_SLACK_S from now: the last two minutes),
@@ -395,6 +416,15 @@ class RuleTaker:
         self.sniping: list[asyncio.Task] = []  # RULE_SNIPE_MS's reads on their way (at most SNIPE_PARALLEL)
         self.snipe_at = 0.0                     # monotonic: the last of them asked
         self.snipes = 0
+        # RULE_PRESEND_MS: the wallet's events (each pre-sent order's fate), how many of them taken, when they were last opened;
+        # the pre-sent orders whose fate the events have yet to tell (their hash -> their record's key); the pre-sent orders
+        # sent, matched, skipped for the key's tokens; why they are held ("" while they may go)
+        self.presend_feed: Any = None
+        self.presend_seen = 0
+        self.presend_feed_ms = 0
+        self.presend_live: dict[str, str] = {}
+        self.presends = self.presend_matched = self.presend_waits = 0
+        self.presend_held = ""
         self.prewarming: asyncio.Task | None = None  # a connection being opened to be kept ready (keep_warm)
         self.verify_at = 0.0
         self.verifies = self.verify_diffs = self.fast_looks = self.status_reads = 0
@@ -580,7 +610,7 @@ class RuleTaker:
             fields.update({name: order[name] for name in names if order.get(name)})
         if event == "order":
             at = int(order.get("sent_wall") or at)
-            copy(("shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live"))
+            copy(("shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live", "presend"))
         elif event == "answer":
             at = int(order.get("answered_wall") or at)
             fields["state"] = order.get("state", "")
@@ -1163,7 +1193,12 @@ class RuleTaker:
             return ""
         size = self.settings.shares_of(rule.market)
         if held(rec) >= size - DUST:
-            return f"这一场已买满 {size:g} 份" if not in_flight(rec) else f"这一场的 {size:g} 份已全部下单，等结果（撤回的部分 {LATE_FILL_MS // 1000} 秒后确认没有晚到的成交才算空出来）"
+            if not in_flight(rec):
+                return f"这一场已买满 {size:g} 份"
+            if all(o.get("presend") for o in rec["orders"] if o.get("state") not in FINAL_STATES):
+                # (RULE_PRESEND_MS: the shares held are pre-sent orders' on their way — most come back with nothing bought)
+                return f"这一场的 {size:g} 份都在预发单上，等它们的结果（没碰到卖单的被 Predict 撤掉，份数空出来再发）"
+            return f"这一场的 {size:g} 份已全部下单，等结果（撤回的部分 {LATE_FILL_MS // 1000} 秒后确认没有晚到的成交才算空出来）"
         if self.settings.mode == "paper" and any(o.get("paper") and bool(o.get("live")) == course for o in rec["orders"]):
             return "只记录：这一场" + ("盘中" if course else "") + "已记过（只记一次：没真买，盘口上的单还在，再记就重复了）"
         if sum(1 for o in rec["orders"] if o.get("state") == "rejected" or (o.get("state") == "not_found" and o.get("conflict"))) >= MAX_REJECTS:
@@ -1226,6 +1261,365 @@ class RuleTaker:
         self.sniping.append(asyncio.create_task(self.verify(str(w["market"]["id"]), burst=True), name="rules-snipe"))
         return True
 
+    # -- RULE_PRESEND_MS: orders sent before an offer shows --
+    # In a window's seconds after its makers' moment (RULE_PRESEND_FROM_S to RULE_PRESEND_UNTIL_S), until an offer at the rule's
+    # price shows, a MARKET buy at the rule's price goes out every RULE_PRESEND_MS: Predict holds each for its speed bump (150 ms
+    # on 12-04), then matches it against the book as it stands by then, or cancels it — it never rests on the book: with nothing
+    # on offer it buys nothing and costs nothing (the trial, 12-04). The one whose wait ends just after the makers' ladder shows
+    # buys there, ahead of every order sent on seeing it (each of those waits out the same bump, after the push's delay).
+    #
+    # Never more than the rule's shares: each buys RULE_PRESEND_PART's part of them, and one goes out only while the window's
+    # orders not known done — the pre-sent ones on their way among them, counted whole — and its fills leave room for it: those
+    # on their way may all fill at once. Each is written down (the journal, the record) before it leaves, as a rule order is; its
+    # fate comes from the wallet's events (none subscribed: none goes out). Not taken (nothing on offer): it is dropped from the
+    # record, counted there, and a journal line says so (a restart does not look for it). Matched: the window's pre-sending
+    # ends, and the order is followed as any other (its fills, their price). No event of it PRESEND_READ_MS on: read by its
+    # hash. Once an offer at the rule's price shows, the window's own order (look) takes the rest, counting the pre-sent orders
+    # still on their way as bought.
+    def presend_every(self) -> float | None:
+        """The pre-sent orders' interval (s); None when they are off (RULE_PRESEND_MS 0)."""
+        return self.config.presend_ms / 1000 if self.config.presend_ms > 0 else None
+
+    def presend_span(self) -> tuple[int, int]:
+        """RULE_PRESEND_FROM_S and RULE_PRESEND_UNTIL_S, in ms after the makers' moment."""
+        return whole_ms(self.config.presend_from_s * 1000), whole_ms(self.config.presend_until_s * 1000)
+
+    def in_presend(self, w: dict, now: int) -> bool:
+        """Whether window ``w`` is in its pre-send seconds: RULE_PRESEND_FROM_S to RULE_PRESEND_UNTIL_S after its makers' moment,
+        its market open for matching."""
+        at = self.moment(w)
+        since, until = self.presend_span()
+        return bool(at) and since <= now - at < until and w.get("market") is not None and bool(w.get("open_ms"))
+
+    def presend_feed_wanted(self, now: int) -> bool:
+        """Whether the wallet's events are wanted now: pre-sending on (real orders) and a window within PRESEND_FEED_LEAD_MS of
+        its pre-send seconds or PRESEND_FEED_TAIL_MS past them — or a pre-sent order whose fate the events have yet to tell."""
+        if self.presend_every() is None or self.settings.mode != "on":
+            return False
+        if self.presend_live:
+            return True
+        since, until = self.presend_span()
+        return any((at := self.moment(w)) and w.get("market") is not None
+                   and at + since - PRESEND_FEED_LEAD_MS <= now < at + until + PRESEND_FEED_TAIL_MS for w in self.track.values())
+
+    def presend_why(self) -> str:
+        """Why no pre-sent order may go out now ("" when one may): the wallet's events not subscribed (an order's fate unknown
+        would hold the window's shares), the main key cooling, its budget left this minute down to PRESEND_RESERVE."""
+        feed = self.presend_feed
+        if feed is None:
+            return "钱包事件推送还没连上（预发单买没买到靠它告诉）"
+        if not feed.ok():
+            return f"钱包事件推送{feed.state}，{PRESEND_FEED_RETRY_MS // 1000} 秒后重连" if feed.state else "钱包事件推送连接中"
+        if self.api.key_cooling(0) > 0:
+            return "主用 Key 限流冷却中"
+        left = self.key_left()
+        if left is not None and left < PRESEND_RESERVE:
+            return "这把 Key 这一分钟剩的额度太少"
+        return ""
+
+    def presend_slice(self, shares: int, limit: D) -> D:
+        """The shares of one pre-sent order of a rule that buys ``shares`` a window at ``limit``: RULE_PRESEND_PART's part of
+        them, whole — at least what makes Predict's least order (1 USDT)."""
+        part = (D(shares) / D(max(self.config.presend_part, 1))).to_integral_value(rounding="ROUND_FLOOR")
+        least = (D(1) / limit).to_integral_value(rounding="ROUND_CEILING") if limit > 0 else D(0)
+        return max(part, least)
+
+    def presend_salt(self, w: dict, market_id: str, token: str, n: int, now: int) -> int:
+        """The salt of a window's ``n``-th pre-sent order made at ``now``: its own (the window's own order's comes from its count
+        of the others — order_for — and never meets one of these)."""
+        maker = self.wallet.maker.lower() if self.wallet is not None else ""
+        identity = f"presend-v1|{self.config.chain_id}|{maker}|{market_id}|{token}|{w['start']}|{n}|{now}"
+        return int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % MAX_SALT
+
+    def presend_text(self) -> str:
+        """RULE_PRESEND_MS in the status: what it does and what it did ("" when it is off)."""
+        every = self.presend_every()
+        if every is None:
+            return ""
+        since, until = self.presend_span()
+        text = (f"｜预发单（RULE_PRESEND_MS）：对手挂单时刻后 {since / 1000:g}～{until / 1000:g} 秒、卖单出现之前，每 {every * 1000:g} ms "
+                f"发一张市价买单（不高于规则价，每张买规则份数的 1/{self.config.presend_part}）；已发 {self.presends} 张，"
+                f"买到 {self.presend_matched} 张")
+        if self.presend_waits > 0:
+            text += f"，等额度跳过 {self.presend_waits} 次（PREDICT_RATE_PER_MIN）"
+        if self.presend_held:
+            text += f"；暂停：{self.presend_held}"
+        return text
+
+    def presend_stop(self, slug: str, why: str) -> None:
+        """No more pre-sent orders for window ``slug``: an offer at its price seen, one of them matched — or ``why`` (said on the
+        window, told to the operator once)."""
+        w = self.track.get(slug)
+        if w is None:
+            return
+        first = not w.get("presend_over")
+        w["presend_over"] = True
+        if why:
+            w["word"] = why
+        if first and why:
+            name = str((self.recs.get(rid(slug, "on")) or {}).get("name") or "") or slug
+            self.note(f"{name} {why}：这一场不再预发")
+
+    def drop_presend(self, key: str, digest: str) -> None:
+        """A pre-sent order that bought nothing, out of its record (counted there: ``presend_gone``) and out of the journal's
+        recovery (a line saying so): nothing of it is held, owed or looked for again."""
+        self.presend_live.pop(digest, None)
+        rec = self.recs.get(key)
+        if rec is None or not isinstance(rec.get("orders"), list):
+            return
+        before = len(rec["orders"])
+        rec["orders"] = [o for o in rec["orders"] if o.get("hash") != digest]
+        if len(rec["orders"]) == before:
+            return
+        rec["presend_gone"] = int(rec.get("presend_gone") or 0) + 1
+        self.journal_gone(key, digest)
+        self.save(rec)
+
+    def take_events(self, now: int) -> None:
+        """The wallet's events come since the last turn: each pre-sent order's fate as Predict tells it (presend_event). The
+        orders it can no longer tell (gone from their records, or done) let go of."""
+        feed = self.presend_feed
+        if feed is not None:
+            fresh = feed.events[min(self.presend_seen, len(feed.events)):]
+            self.presend_seen = len(feed.events)
+            for _, data in fresh:
+                self.presend_event(data, now)
+        for digest, key in list(self.presend_live.items()):
+            o = self.order_of(key, digest)
+            if o is None or o.get("state") in FINAL_STATES:
+                self.presend_live.pop(digest, None)
+
+    def presend_event(self, data: dict, now: int) -> None:
+        """One of the wallet's events. A pre-sent order matched (its plan names shares filled): the window's pre-sending over,
+        the order read soon for its fills. Not taken: dropped from its record (nothing bought, nothing owed) — and when that was
+        for anything but nothing on offer, the window's pre-sending over too (its next would be refused the same way). Events
+        of other orders (a matched one's among them: it waits for none more), and the other events of these, are left to the
+        reads."""
+        digest = str(data.get("orderHash") or "").lower()
+        key = self.presend_live.get(digest)
+        if key is None:
+            return
+        rec = self.recs.get(key)
+        slug = str((rec or {}).get("slug") or "")
+        kind = data.get("type")
+        if kind == "orderMarketMatchPlan":
+            planned = wei_units(data.get("plannedFill")) or 0.0
+            if planned <= DUST:
+                return
+            self.presend_live.pop(digest, None)
+            self.presend_matched += 1
+            o = self.order_of(key, digest)
+            if o is not None:
+                o["matched"] = planned
+                if o.get("state") == "open":
+                    o["next_ms"] = now + FILL_READ_MS
+            self.presend_stop(slug, "")
+            if rec is not None:
+                self.save(rec)
+        elif kind == "orderNotAccepted":
+            reason = plain(str(data.get("reason") or ""))
+            if reason != "noMarketMatch":
+                self.presend_stop(slug, f"Predict 没接预发单（{reason}）")
+            self.drop_presend(key, digest)
+
+    def keep_feed(self, now: int) -> None:
+        """The wallet's events opened while presend_feed_wanted() — with the sign-in's token (none yet: not opened; the busy
+        stretch's warm-up signs in) — and closed when not; one that failed opened again PRESEND_FEED_RETRY_MS after the last try."""
+        if not self.presend_feed_wanted(now):
+            if self.presend_feed is not None:
+                feed, self.presend_feed = self.presend_feed, None
+                feed.close()
+                self.presend_seen = 0
+            return
+        feed = self.presend_feed
+        failed = feed is not None and not feed.ok() and bool(feed.state)
+        if (feed is None or failed) and now - self.presend_feed_ms >= PRESEND_FEED_RETRY_MS:
+            jwt = str(getattr(self.api, "jwt", "") or "")
+            if not jwt:
+                return
+            if feed is not None:
+                feed.close()
+            self.presend_feed = self.stream.wallet_feed(jwt)
+            self.presend_seen = 0
+            self.presend_feed_ms = now
+
+    def presend_due(self, now: int) -> list[tuple[str, str, str, bytes]]:
+        """The windows due a pre-sent order now (in their pre-send seconds, before their start, their pre-sending not over — an
+        offer at their price seen ends it, look —, the last one RULE_PRESEND_MS ago), one made for each while the key's tokens stay above
+        PRESEND_FLOOR: (its record's key, its hash, the window, the request's bytes)."""
+        every = self.presend_every()
+        if every is None:
+            return []
+        gap = whole_ms(every * 1000)
+        windows = [(slug, w) for slug, w in self.track.items()
+                   if self.in_presend(w, now) and self.phase(w, now) == "before" and not w.get("presend_over")]
+        if not windows or self.settings.mode != "on":
+            self.presend_held = ""
+            return []
+        why = self.block(0.0) or self.presend_why()
+        self.presend_held = why
+        if why:
+            for _, w in windows:
+                w["word"] = f"预发暂停：{why}"
+            return []
+        out = []
+        pacer = getattr(self.api, "pacer", None)
+        for slug, w in windows:
+            if now - int(w.get("presend_last") or 0) < gap:
+                continue
+            if pacer is not None and pacer.left() < PRESEND_FLOOR:
+                self.presend_waits += 1
+                break
+            if (made := self.presend_one(slug, w, now)) is not None:
+                out.append(made)
+        return out
+
+    def presend_one(self, slug: str, w: dict, now: int) -> tuple[str, str, str, bytes] | None:
+        """Window ``slug``'s next pre-sent order, made now: RULE_PRESEND_PART's part of the rule's shares, a MARKET buy at the
+        rule's price, signed (a salt of its own), on the window's record with its shares held, on its way (sending). None — and
+        the window's word says why — while there is no room for it (the window's orders not known done and its fills leave
+        less), the balance or the day's cap does not allow it, or the market's tokens cannot be told apart."""
+        rule = RULE_OF[w["rule"]]
+        cents = self.settings.price(rule.key)
+        if cents <= 0:
+            return None
+        if done := self.finished(slug, rule, False):
+            w["word"] = done
+            return None
+        limit = D(cents) / 100
+        key = rid(slug, "on")
+        shares = self.settings.shares_of(rule.market)
+        piece = self.presend_slice(shares, limit)
+        rec = self.recs.get(key)
+        room = D(str(shares)) - D(str(held(rec) if rec is not None else 0.0))
+        if piece > room:
+            why = "再发一张就超过规则份数，等在途的单的结果"
+        elif self.clamp(piece, limit, now) < piece:
+            why = "USDT 余额或每天上限不够一张预发单"
+        else:
+            why = self.block(float(piece * limit))
+        if why:
+            w["word"] = f"预发：{why}"
+            return None
+        wallet = self.wallet
+        if wallet is None:
+            return None
+        info = parse_market(w["market"], self.config.fee_bps)
+        outcome, assumed = outcome_for_side(rule.side, info.outcomes)
+        if outcome is None or assumed:
+            return None
+        n = int((rec or {}).get("presend_sent") or 0)
+        salt = self.presend_salt(w, info.market_id, outcome["token"], n, now)
+        expires = expiry_for(w["start"], STOP_MS, now)
+        try:
+            amounts = limit_amounts(True, to_wei(limit), to_wei(piece))
+            fields = build_order(wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, expires, salt=salt)
+            digest, signature = wallet.sign_order(fields, info.neg_risk, info.yield_bearing)
+        except ValueError:  # (an amount Predict takes no order of: none made)
+            return None
+        take = D(int(amounts["taker"])) / D(10 ** 18)
+        body = market_body(fields, signature, digest, amounts["price_per_share"], True)
+        digest = digest.lower()
+        order = {"hash": digest, "id": "", "state": "placing", "shares": float(take), "limit": float(limit), "filled": 0.0,
+                 "avg": None, "fee_bps": info.fee_bps, "at": now, "expires": expires, "presend": n + 1,
+                 "signed_wall": int(time.time() * 1000)}
+        if rec is None:
+            rec = self.recs[key] = self.new_record(slug, w, rule, int(outcome.get("index_set") or 0), mode="on")
+        rec["index_set"] = int(rec.get("index_set") or 0) or int(outcome.get("index_set") or 0)
+        rec["presend_sent"] = n + 1
+        rec["orders"].append(order)
+        self.sending[digest] = slug  # (on its way from here: follow() leaves it to send_presend())
+        self.decided[digest] = self.settings
+        self.presend_live[digest] = key
+        self.presends += 1
+        w["presend_last"] = now
+        w["presend_n"] = int(w.get("presend_n") or 0) + 1
+        w["word"] = f"预发中：已发 {w['presend_n']} 张（每张 {take:g} 份，≤{cents}¢），等卖单出现"
+        return key, digest, slug, body
+
+    def presend_tick(self) -> None:
+        """RULE_PRESEND_MS, each turn of the REST reads' clock (VERIFY_POLL_S): the wallet's events taken (each pre-sent order's
+        fate), their feed opened or closed as the windows want it, then a pre-sent order for each window due one — its request
+        started within this very call."""
+        if self.presend_every() is None:
+            return  # (RULE_PRESEND_MS is read once, at the start: off, no feed was opened, no order sent)
+        now = self.now()
+        self.take_events(now)
+        self.keep_feed(now)
+        for key, digest, slug, body in self.presend_due(now):
+            task = start_now(self.send_presend(slug, key, digest, body), "rules-presend")
+            # (the record written behind once the request is out — its journal line went before it —, and among the recent ones
+            # from now: the balance and the day's spend count the order on its way, as place() has it)
+            if (rec := self.recs.get(key)) is not None:
+                self.save(rec)
+            if task.done():
+                self.sent_done(task)
+            else:
+                self.sends.add(task)
+                task.add_done_callback(self.sent_done)
+
+    async def send_presend(self, slug: str, key: str, digest: str, body: bytes) -> None:
+        """One pre-sent order out: its line in the journal first (none to be had with a store on disk: not sent — a pre-sent
+        order never waits on the store's writing), then the request; Predict's answer onto its record. Taken: its fate awaited
+        from the wallet's events (read by its hash PRESEND_READ_MS on; FILL_READ_MS once matched). Refused or never sent:
+        dropped (refused: the window's pre-sending over, the operator told). No answer: looked for by its hash, as any order
+        whose answer is lost."""
+        try:
+            await self.send_presend_inner(slug, key, digest, body)
+        finally:
+            self.sending.pop(digest, None)
+            self.decided.pop(digest, None)
+
+    async def send_presend_inner(self, slug: str, key: str, digest: str, body: bytes) -> None:
+        rec, order = self.recs.get(key), self.order_of(key, digest)
+        if rec is None or order is None:
+            return
+        if not self.journal(rec, order) and self.store.writer is not None:
+            self.drop_presend(key, digest)
+            self.presend_stop(slug, "订单日志写不进，预发单不发")
+            return
+        order["sent_wall"] = int(time.time() * 1000)
+        asyncio.get_running_loop().call_soon(self.record_order, rec, order, "order")
+        result, failed = None, None
+        try:
+            result = await self.api.create_order(body, digest)
+        except Exception as error:  # noqa: BLE001 — whatever it failed with is told below: not sent, refused, or not known
+            failed = error
+        now = self.now()
+        self.decided.pop(digest, None)
+        order = self.order_of(key, digest)
+        if order is None:  # (its fate came before its answer: dropped already)
+            return
+        order["answered_wall"] = int(time.time() * 1000)
+        gone: str | None = None
+        if failed is None:
+            order.update(id=str(result.get("order_id") or ""), state="open",
+                         next_ms=now + (FILL_READ_MS if order.get("matched") else PRESEND_READ_MS))
+            order.update({k: result[k] for k in ("queued_ms", "connect_ms", "wrote_wall") if k in result})
+        else:
+            text = clean_error(failed) or type(failed).__name__
+            placed = "not_sent" if isinstance(failed, NotSent) else placed_or_not(failed)
+            if isinstance(failed, RuntimeError) and "shutdown" in str(failed):
+                order.update(state="not_sent", error="进程正在停止，请求没有发出")
+                gone = ""
+            elif placed == "not_sent":
+                order.update(state="not_sent", error=text)
+                gone = ""
+            elif placed == "rejected":
+                order.update(state="rejected", error=text)
+                gone = text
+            else:  # a timeout, a lost answer, a bare 409: it may exist — looked for by its hash (its events may still tell)
+                status = http_status(failed)
+                order.update(state="unknown", error=text, next_ms=now + (FILL_READ_MS if status == 409 else UNKNOWN_EVERY_MS),
+                             **({"conflict": True} if status == 409 else {}))
+        self.record_order(rec, order, "answer")
+        if gone is None:
+            self.save(rec)
+        else:
+            self.drop_presend(key, digest)
+            if gone:
+                self.presend_stop(slug, f"Predict 拒收预发单：{gone}")
+
     async def verify_loop(self) -> None:
         """The REST reads beside the pushes on a clock of their own (VERIFY_POLL_S) while the taker checks every second: a turn
         waits for a push or for a second, so the reads of a quiet book — the one an offer is about to show on — went no faster
@@ -1241,6 +1635,7 @@ class RuleTaker:
         first, three a second at most and a window not again within a second — a change the push did not bring is seen within
         seconds, the push down the looks go on on these reads, and the connection to Predict stays warm. At the makers'
         moment the reads are that window's; a market not yet seen open for matching is asked its status instead."""
+        self.presend_tick()  # (the orders first: the reads after them)
         snipe_on = self.snipe_tick() or self.snipe_every() is not None
         if self.verifying is not None and not self.verifying.done():
             return
@@ -1644,6 +2039,8 @@ class RuleTaker:
         w["offer"] = bool(levels)
         if not levels:
             w.pop("rushed", None)
+        elif not course:
+            w["presend_over"] = True  # (an offer at the rule's price shows: the window's own order takes it from here — presend)
         best = offered(bids, asks, rule.side, D("0.99"))[:1]
         if not course and self.note_offers(w, levels, best, now):
             self.save_watch(slug, w, rule)
@@ -1678,7 +2075,8 @@ class RuleTaker:
             # the window bought at once: the offers in hand are first those of the window's orders already on their way; with
             # enough beyond them the order is for all the window may still buy (it takes what stands at the rule's price when it
             # arrives — a ladder still being posted has more by then than the book in hand showed); within the USDT at hand
-            out = open_orders(rec) if rec else []
+            # (the pre-sent orders on their way are counted whole in ``room`` — held — and in ``fresh`` — claims —, never here)
+            out = [o for o in open_orders(rec) if not o.get("presend")] if rec else []
             if len(out) >= MAX_OPEN_ORDERS:
                 w["word"] = f"这一场已有 {len(out)} 张单在途，等它们的结果"
                 return
@@ -1810,7 +2208,7 @@ class RuleTaker:
             return None
         expires = expiry_for(self.end_of(w), LIVE_STOP_MS, self.now()) if course else expiry_for(w["start"], STOP_MS, self.now())
         amounts = limit_amounts(True, to_wei(limit), to_wei(take))
-        count = len((rec or {}).get("orders") or []) if (rec or {}).get("mode") == "on" else 0
+        count = own_count(rec) if (rec or {}).get("mode") == "on" else 0
         identity = f"rule-v1|{self.config.chain_id}|{self.wallet.maker.lower()}|{info.market_id}|{outcome['token']}|{w['start']}|{count}"
         salt = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % MAX_SALT
         fields = build_order(self.wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, expires, salt=salt)
@@ -1842,7 +2240,7 @@ class RuleTaker:
             if limit <= 0 or self.finished(slug, rule):
                 continue
             rec = self.record(slug, "on")
-            if len(open_orders(rec) if rec else []) >= MAX_OPEN_ORDERS:
+            if len([o for o in open_orders(rec) if not o.get("presend")] if rec else []) >= MAX_OPEN_ORDERS:
                 continue
             room = D(str(self.settings.shares_of(rule.market))) - D(str(held(rec) if rec else 0.0))
             take = self.clamp(room, limit, now)
@@ -2042,33 +2440,52 @@ class RuleTaker:
         journal_sync(self.journal_fd, self)  # (on the disk itself a moment after the request leaves, a power cut or not)
         return True
 
+    def journal_gone(self, key: str, digest: str) -> None:
+        """A line of the journal saying one of its orders is done with for good (a pre-sent one that bought nothing): a restart
+        does not look for it. (Lost — the disk refused it: looked for once more after a restart, and dropped again.)"""
+        if self.journal_fd is None:
+            return
+        line = (b"\n" if self.journal_cut else b"") + dumps_bytes({"key": key, "gone": digest}) + b"\n"
+        with contextlib.suppress(OSError):
+            self.journal_cut = os.write(self.journal_fd, line) != len(line)  # (a part of it: the next line on a line of its own)
+
     def recover(self) -> None:
         """At the start: the journal's orders the records do not hold onto their records as orders whose answer is unknown
-        (looked for by their hash, never sent again); then, the store written, the journal begun anew."""
+        (looked for by their hash, never sent again) — but those a later line says are done with (journal_gone); then, the
+        store written, the journal begun anew."""
         path = self.journal_path()
         if not path:
             return
         import json
         try:
             if os.path.exists(path):
-                with open(path, encoding="utf-8", errors="replace") as lines:
-                    for line in lines:
-                        try:
-                            entry = json.loads(line)
-                            key, order = entry.get("key"), entry.get("order") or {}
-                            kept = self.recs.get(key)
-                            rec = kept or {**(entry.get("rec") or {}), "orders": []}
-                            old = kept is None and int(rec.get("start_ms") or 0) < self.now() - KEEP_DAYS * DAY_MS
-                            if not key or not order.get("hash") or not rec.get("slug") or any(o.get("hash") == order["hash"] for o in rec["orders"]):
-                                continue
-                        except (ValueError, TypeError, AttributeError, KeyError):
+                with open(path, encoding="utf-8", errors="replace") as file:
+                    lines = file.readlines()
+                gone = set()
+                for line in lines:
+                    with contextlib.suppress(ValueError):
+                        entry = json.loads(line)
+                        if isinstance(entry, dict) and isinstance(entry.get("gone"), str):
+                            gone.add(entry["gone"].lower())
+                for line in lines:
+                    try:
+                        entry = json.loads(line)
+                        key, order = entry.get("key"), entry.get("order") or {}
+                        kept = self.recs.get(key)
+                        rec = kept or {**(entry.get("rec") or {}), "orders": []}
+                        old = kept is None and int(rec.get("start_ms") or 0) < self.now() - KEEP_DAYS * DAY_MS
+                        if not key or not order.get("hash") or not rec.get("slug") or any(o.get("hash") == order["hash"] for o in rec["orders"]):
                             continue
-                        if old:
+                        if str(order["hash"]).lower() in gone:
                             continue
-                        rec["orders"].append({**order, "state": "unknown", "error": "重启前发出的单，记录里还没有：按哈希核对", "next_ms": 0})
-                        self.recs[key] = rec
-                        self.store.put(PREFIX + key, rec)
-                        LOG.warning("规则吃单：订单日志里有一张记录里没有的单（%s），按哈希核对", order["hash"][:12])
+                    except (ValueError, TypeError, AttributeError, KeyError):
+                        continue
+                    if old:
+                        continue
+                    rec["orders"].append({**order, "state": "unknown", "error": "重启前发出的单，记录里还没有：按哈希核对", "next_ms": 0})
+                    self.recs[key] = rec
+                    self.store.put(PREFIX + key, rec)
+                    LOG.warning("规则吃单：订单日志里有一张记录里没有的单（%s），按哈希核对", order["hash"][:12])
             written = self.store.flush()
             self.journal_fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | (os.O_TRUNC if written else 0), 0o600)
             # the file and its folder's entry on the disk now (once, at the start), its lines after each order
@@ -2088,7 +2505,7 @@ class RuleTaker:
         for slug, rec in list(self.recs.items()):
             if rec.get("mode") != "on" or not in_flight(rec):
                 continue
-            for order in rec["orders"]:
+            for order in list(rec["orders"]):  # (a pre-sent order that bought nothing leaves the record as it is read)
                 if (order.get("paper") or order.get("state") in FINAL_STATES or now < int(order.get("next_ms") or 0)
                         or self.cooling() > 0 or order.get("hash") in self.sending):
                     continue
@@ -2129,6 +2546,21 @@ class RuleTaker:
             order["state"] = "final"
             return
         closed = order_final(row, float(order["shares"]))
+        if order.get("presend"):
+            # a pre-sent order (presend_one), a MARKET one: what Predict did not match when its wait was over it cancelled —
+            # nothing of it rests, nothing is to be withdrawn. Open: its match still being settled, read again. Closed with
+            # nothing filled and no match told (its events): nothing bought — dropped, once PRESEND_READ_MS has passed since it
+            # went out (a match is settled and shown well within it: never dropped on a read that could still be behind one).
+            at, bare = int(order.get("at") or 0), float(order.get("filled") or 0) <= DUST and not order.get("matched")
+            if not closed:
+                order["next_ms"] = now + FOLLOW_EVERY_MS
+                return
+            if bare and now - at < PRESEND_READ_MS:
+                order["next_ms"] = at + PRESEND_READ_MS
+                return
+            if bare:
+                self.drop_presend(rid(rec["slug"], rec["mode"]), order["hash"])
+                return
         if closed and not order.get("removes") and not order.get("removed") and not order.get("closed_as"):
             # closed on Predict's side, never asked of it by us (a rest is withdrawn at a follow, a pause or a stop, each ask
             # counted): its word kept — an order meeting the account's own resting one is cancelled as the taker (self-trade
@@ -3206,6 +3638,11 @@ class RuleTaker:
                           if self.index is not None and self.index_wanted() else None),
                 "fast": {"hours": day_spans_text(s.fast), "active": self.fast, "next_ms": now + wait if wait else None,
                          "looks": self.fast_looks, "verifies": self.verifies, "diffs": self.verify_diffs},
+                "presend": ({"every_ms": self.config.presend_ms, "from_s": self.config.presend_from_s,
+                             "until_s": self.config.presend_until_s, "part": self.config.presend_part, "sent": self.presends,
+                             "matched": self.presend_matched, "waits": self.presend_waits, "held": self.presend_held,
+                             "feed": (("ok" if self.presend_feed.ok() else self.presend_feed.state) if self.presend_feed is not None
+                                      else None)} if self.presend_every() is not None else None),
                 "lead_minutes": s.lead_minutes, "plan": self.first_plan(now),
                 "today": {"spent": round(spent_on(self.recent(), day_of(now), s.mode), 2), "pnl": round(self.today_pnl(), 4),
                           "max_day_usd": s.max_day_usd, "loss_cap": self.loss_cap, "loss_floor": floor,
@@ -3254,7 +3691,7 @@ class RuleTaker:
             text += f"｜下一次 {bj(now + wait, False)} 开始" + ("，正在准备（登录、授权额度、撮合状态、推送订阅）" if wait <= WARM_MS else "，提前 1 分钟准备")
         else:
             text += "：推送一有变化就看，另外每 30 秒读一次、开场前 15 分钟每 2 秒"
-        return text + moment
+        return text + moment + self.presend_text()
 
     def first_plan(self, now: int) -> str:
         s, moments, spans = self.settings, set(), []

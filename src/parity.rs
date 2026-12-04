@@ -136,6 +136,11 @@ fn settings_match_python() {
             (Ok(c), None) => {
                 assert_eq!(c.own_key, case["ok"]["own_key"].as_bool().unwrap());
                 assert_eq!(c.api_key, case["ok"]["api_key"].as_str().unwrap());
+                if let Some(want) = case["ok"].get("presend") {
+                    // (RULE_PRESEND_MS, RULE_PRESEND_FROM_S, RULE_PRESEND_UNTIL_S, RULE_PRESEND_PART)
+                    let got = serde_json::json!([c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part]);
+                    same(&got, want, "presend").unwrap_or_else(|e| panic!("{}: {e}", case["env"]));
+                }
             }
             (got, want) => panic!("{}: {:?} vs {want:?}", case["env"], got.map(|c| c.api_key)),
         }

@@ -181,6 +181,14 @@ impl Pacer {
         self.refill();
         self.tokens >= (if write { 1.0 - Self::BURST } else { 1.0 }) - 1e-9
     }
+    /// The tokens there this instant (a whole one is a read's; an order may borrow down to 1 − BURST); unpaced: no end to them.
+    pub fn left(&mut self) -> f64 {
+        if self.per_min <= 0.0 {
+            return f64::INFINITY;
+        }
+        self.refill();
+        self.tokens
+    }
     pub fn last_minute(&self) -> usize {
         let cut = mono() - 60.0;
         self.sent.iter().filter(|t| **t >= cut).count()

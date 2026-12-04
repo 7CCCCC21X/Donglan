@@ -199,6 +199,9 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
             "order" => {
                 ours += 1;
                 let mut notes: Vec<String> = vec![];
+                if int(l, "presend") > 0 {
+                    notes.push(format!("预发第 {} 张", int(l, "presend")));
+                }
                 if int(l, "seen_wall") > 0 {
                     notes.push(format!("看到盘口后 {} ms", t - int(l, "seen_wall")));
                 }

@@ -176,6 +176,8 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
         elif event == "order":
             ours += 1
             notes = []
+            if int_of(line, "presend") > 0:
+                notes.append(f"预发第 {int_of(line, 'presend')} 张")
             if int_of(line, "seen_wall") > 0:
                 notes.append(f"看到盘口后 {t - int_of(line, 'seen_wall')} ms")
             if text_of(line, "via") == "rest":

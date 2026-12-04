@@ -18,6 +18,7 @@ pub mod control;
 pub mod flow;
 pub mod look;
 pub mod orders;
+pub mod presend;
 pub mod text;
 pub mod trial;
 
@@ -131,6 +132,18 @@ pub const SNIPE_UNTIL_MS: i64 = 15_000;
 pub const SNIPE_PARALLEL: usize = 3;
 pub const SNIPE_SHARE: f64 = 0.5;
 pub const SNIPE_RESERVE: i64 = 300;
+/// RULE_PRESEND_MS's orders (presend.rs): the wallet's events (each one's fate) subscribed PRESEND_FEED_LEAD_MS ahead of a
+/// window's pre-send seconds and kept PRESEND_FEED_TAIL_MS past them, a subscription that failed tried again
+/// PRESEND_FEED_RETRY_MS on; one taken with no event of its fate PRESEND_READ_MS on read by its hash — the time a match takes to
+/// be settled and shown (2.5 s on 12-04) well past, so a read that finds it cancelled with nothing filled has the whole of it.
+/// The key's tokens are never taken below PRESEND_FLOOR by one (half the burst the orders may borrow ahead of the reads kept
+/// for the window's own order and the cancels), its budget left this minute never below PRESEND_RESERVE.
+pub const PRESEND_FEED_LEAD_MS: i64 = 30_000;
+pub const PRESEND_FEED_TAIL_MS: i64 = 10_000;
+pub const PRESEND_FEED_RETRY_MS: i64 = 5_000;
+pub const PRESEND_READ_MS: i64 = 10_000;
+pub const PRESEND_FLOOR: f64 = 1.0 - crate::predict::Pacer::BURST / 2.0;
+pub const PRESEND_RESERVE: i64 = 300;
 /// The REST reads' own clock: looked at this often while the taker checks every second — a quiet book wakes no turn, and the
 /// reads went no faster than the turns (one a second) before.
 pub const VERIFY_POLL_S: f64 = 0.01;
@@ -232,6 +245,11 @@ pub struct Win {
     pub strike_ms: i64,
     pub strike_task: Option<JoinHandle<()>>,
     pub candle_task: Option<JoinHandle<()>>,
+    /// RULE_PRESEND_MS: the window's last pre-sent order (the clock's ms), how many it sent this run, and none more (an offer
+    /// at its price seen, one of them matched, Predict refused one)
+    pub presend_last: i64,
+    pub presend_n: u64,
+    pub presend_over: bool,
 }
 
 impl Win {
@@ -311,6 +329,17 @@ pub struct Taker {
     /// monotonic: the last of them asked
     pub snipe_at: f64,
     pub snipes: u64,
+    /// RULE_PRESEND_MS: the wallet's events (each pre-sent order's fate), how many of them taken, when they were last opened
+    pub presend_feed: Option<Rc<crate::stream::WalletFeed>>,
+    pub presend_seen: usize,
+    pub presend_feed_ms: i64,
+    /// the pre-sent orders whose fate the events have yet to tell: their hash -> their record's key
+    pub presend_live: HashMap<String, String>,
+    /// the pre-sent orders sent, matched, skipped for the key's tokens; why they are held ("" while they may go)
+    pub presends: u64,
+    pub presend_matched: u64,
+    pub presend_waits: u64,
+    pub presend_held: String,
     /// a connection being opened to be kept ready (flow::keep_warm, out of the busy stretches)
     pub prewarming: Option<JoinHandle<()>>,
     pub verify_at: f64,
@@ -518,6 +547,14 @@ impl Taker {
             sniping: vec![],
             snipe_at: 0.0,
             snipes: 0,
+            presend_feed: None,
+            presend_seen: 0,
+            presend_feed_ms: 0,
+            presend_live: HashMap::new(),
+            presends: 0,
+            presend_matched: 0,
+            presend_waits: 0,
+            presend_held: String::new(),
             prewarming: None,
             verify_at: 0.0,
             verifies: 0,
@@ -775,7 +812,7 @@ impl Taker {
                 if o.t("sent_wall") {
                     at = o.i("sent_wall");
                 }
-                copy(&mut fields, &["shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live"]);
+                copy(&mut fields, &["shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live", "presend"]);
             }
             "answer" => {
                 if o.t("answered_wall") {
@@ -1016,8 +1053,22 @@ impl Taker {
         }
     }
 
+    /// A line of the journal saying one of its orders is done with for good (a pre-sent one that bought nothing): a restart
+    /// does not look for it. (Lost — the disk refused it: looked for once more after a restart, and dropped again.)
+    pub fn journal_gone(&mut self, key: &str, hash: &str) {
+        use std::io::Write;
+        let Some(file) = self.journal.as_mut() else { return };
+        let mut line = if self.journal_cut { b"\n".to_vec() } else { vec![] };
+        line.extend(serde_json::to_vec(&json!({"key": key, "gone": hash})).unwrap_or_default());
+        line.push(b'\n');
+        if let Ok(wrote) = file.write(&line) {
+            self.journal_cut = wrote != line.len(); // (a part of it: the next line begins on a line of its own)
+        }
+    }
+
     /// At the start: the journal's orders the records do not hold onto their records as orders whose answer is unknown (looked
-    /// for by their hash, never sent again); then, the store written, the journal begun anew.
+    /// for by their hash, never sent again) — but those a later line says are done with (journal_gone); then, the store
+    /// written, the journal begun anew.
     pub fn recover(&mut self) {
         let path = self.journal_path();
         if path.is_empty() {
@@ -1025,6 +1076,11 @@ impl Taker {
         }
         if let Ok(text) = std::fs::read(&path) {
             let text = String::from_utf8_lossy(&text).to_string();
+            let gone: HashSet<String> = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter_map(|entry| entry.get("gone").and_then(Value::as_str).map(str::to_lowercase))
+                .collect();
             for line in text.lines() {
                 let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
                 let key = entry.s("key");
@@ -1037,7 +1093,13 @@ impl Taker {
                 });
                 let old = kept.is_none() && rec.i("start_ms") < self.now() - KEEP_DAYS * DAY_MS;
                 let hash = order.s("hash");
-                if key.is_empty() || hash.is_empty() || !rec.t("slug") || rec_orders(&rec).any(|o| o.s("hash") == hash) || old {
+                if key.is_empty()
+                    || hash.is_empty()
+                    || !rec.t("slug")
+                    || rec_orders(&rec).any(|o| o.s("hash") == hash)
+                    || old
+                    || gone.contains(&hash.to_lowercase())
+                {
                     continue;
                 }
                 let mut order = order;

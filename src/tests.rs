@@ -3619,6 +3619,842 @@ fn the_snipe_reads_go_through_the_main_key_alone_outside_the_steady_pace() {
     });
 }
 
+/// A rig at ``after_ms`` past the soonest window's makers' moment (and ``pairs``), signed in, RULE_PRESEND_MS at 50 ms from
+/// the test's first turn on: set up with the pre-sending off and the setup's own work in the background (the warm-up's
+/// sign-in, a REST read) awaited — whichever of them came first in the setup's turn, the first turn starts from the same place.
+async fn presend_bare_rig(after_ms: i64, pairs: &[(&str, &str)]) -> Rig {
+    presend_quiet(at_the_moment(after_ms, pairs).await).await
+}
+
+/// Rig ``r`` (its window found) quiet as presend_bare_rig has it: the setup's own work awaited, signed in, RULE_PRESEND_MS 50.
+async fn presend_quiet(r: Rig) -> Rig {
+    let tasks: Vec<_> = {
+        let mut t = r.me.borrow_mut();
+        let mut tasks: Vec<_> =
+            [t.warming.take(), t.verifying.take(), t.prewarming.take(), t.allowance_task.take()].into_iter().flatten().collect();
+        tasks.append(&mut t.sniping);
+        tasks
+    };
+    for task in tasks {
+        let _ = task.await;
+    }
+    r.me.borrow().api.clone().ensure_auth().await.unwrap();
+    r.me.borrow_mut().config.presend_ms = 50.0;
+    r
+}
+
+/// presend_bare_rig with the wallet's events subscribed — a feed the fake fills as Predict would — and nothing on offer.
+async fn presend_rig(after_ms: i64, pairs: &[(&str, &str)]) -> Rig {
+    with_feed(presend_bare_rig(after_ms, pairs).await)
+}
+
+fn with_feed(r: Rig) -> Rig {
+    let feed = crate::stream::WalletFeed::detached("ok");
+    *r.api.feed.borrow_mut() = Some(feed.clone());
+    *r.stream.fake_feed.borrow_mut() = Some(feed);
+    r
+}
+
+/// One turn of the pre-sent orders' clock, the requests it started answered.
+async fn presend_turn(r: &Rig) {
+    taker::presend::presend_tick(&r.me);
+    r.sends().await;
+}
+
+/// The soonest window's makers' moment (RULE_LEAD_MINUTES 300).
+fn moment() -> i64 {
+    start() - 300 * 60_000
+}
+
+/// A number on the window's real record (0 without one).
+fn rec_i(r: &Rig, name: &str) -> i64 {
+    r.me.borrow().record(&slug_of(start()), Some("on")).map(|rec| rec.i(name)).unwrap_or(0)
+}
+
+/// The window's real record's orders: (pre-sent?, state, shares) each.
+fn rec_orders(r: &Rig) -> Vec<(bool, String, f64)> {
+    let t = r.me.borrow();
+    let Some(rec) = t.record(&slug_of(start()), Some("on")) else { return vec![] };
+    crate::rules::orders(rec).map(|o| (o.t("presend"), o.state().to_string(), o.f("shares"))).collect()
+}
+
+fn presend_over(r: &Rig) -> bool {
+    r.me.borrow().track.get(&slug_of(start())).map(|w| w.borrow().presend_over).unwrap_or(false)
+}
+
+#[test]
+fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
+    run(async {
+        let r = at_the_moment(2_000, &[]).await;
+        *r.stream.fake_feed.borrow_mut() = Some(crate::stream::WalletFeed::detached("ok"));
+        r.me.borrow().api.clone().ensure_auth().await.unwrap();
+        presend_turn(&r).await;
+        assert!(r.created().is_empty());
+        {
+            let t = r.me.borrow();
+            assert_eq!((t.presend_every(), t.presend_feed.is_some(), t.presend_text()), (None, false, String::new()));
+            assert!(t.state()["presend"].is_null());
+        }
+        let c = Config::from_env(&env_of(&[])).unwrap();
+        assert_eq!((c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part), (0.0, 1.5, 10.5, 5));
+        let set = [("RULE_PRESEND_MS", "40"), ("RULE_PRESEND_FROM_S", "2"), ("RULE_PRESEND_UNTIL_S", "12.5"), ("RULE_PRESEND_PART", "4")];
+        let c = Config::from_env(&env_of(&set)).unwrap();
+        assert_eq!((c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part), (40.0, 2.0, 12.5, 4));
+        for bad in [
+            ("RULE_PRESEND_MS", "19"),
+            ("RULE_PRESEND_MS", "1001"),
+            ("RULE_PRESEND_PART", "0"),
+            ("RULE_PRESEND_PART", "21"),
+            ("RULE_PRESEND_PART", "2.5"),
+            ("RULE_PRESEND_FROM_S", "61"),
+            ("RULE_PRESEND_UNTIL_S", "1.5"),
+        ] {
+            assert!(Config::from_env(&env_of(&[bad])).is_err(), "{bad:?}");
+        }
+        assert!(Config::from_env(&env_of(&[("RULE_PRESEND_MS", "20")])).is_ok());
+        // only real orders are pre-sent: the paper mode sends none, and subscribes to nothing
+        let r = presend_rig(2_000, &[("RULE_TAKER", "paper")]).await;
+        presend_turn(&r).await;
+        assert!(r.created().is_empty());
+        assert!(r.me.borrow().presend_feed.is_none());
+    });
+}
+
+#[test]
+fn pre_sent_orders_go_out_in_their_seconds_every_gap_and_never_past_the_rule_s_shares() {
+    run(async {
+        let r = presend_rig(1_000, &[]).await;
+        presend_turn(&r).await;
+        assert!(r.created().is_empty(), "before RULE_PRESEND_FROM_S: none");
+        assert!(r.me.borrow().presend_feed.is_some(), "the wallet's events subscribed ahead of them");
+        r.advance(500);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        let data = r.created()[0]["data"].clone();
+        // a MARKET buy of a fifth of the rule's 50 shares at its 58¢ at the most — nothing held back for the other orders
+        assert_eq!((data.sv("strategy"), data.sv("slippageBps"), &data["isMinAmountOut"]), ("MARKET", "0", &json!(false)));
+        assert_eq!(data.sv("reservedBalancePolicy"), crate::wallet::SKIP_RESERVED);
+        assert_eq!(data.sv("pricePerShare"), (58 * 10u128.pow(16)).to_string());
+        assert_eq!(data["order"]["tokenId"], TOKEN_UP);
+        assert_eq!(r.taker_amount(0), 10 * WEI);
+        let o = r.order(0);
+        assert_eq!((o.state(), o.f("shares"), o.f("limit"), o.i("presend")), ("open", 10.0, 0.58, 1));
+        assert_eq!(o.s("hash"), data["order"]["hash"].as_str().unwrap().to_lowercase());
+        assert_eq!(o.i("next_ms"), r.clock.get() + taker::PRESEND_READ_MS);
+        assert_eq!(rec_i(&r, "presend_sent"), 1);
+        assert!(r.word().contains("预发中：已发 1 张（每张 10 份，≤58¢）"), "{}", r.word());
+        // within RULE_PRESEND_MS of it: none; at it: the next, a salt of its own
+        r.advance(30);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1);
+        r.advance(20);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2);
+        assert_ne!(r.created()[0]["data"]["order"]["salt"], r.created()[1]["data"]["order"]["salt"]);
+        // five on their way are the rule's 50 shares, held as bought: no sixth until one is known to have bought nothing
+        for _ in 0..6 {
+            r.advance(50);
+            presend_turn(&r).await;
+        }
+        assert_eq!(r.created().len(), 5, "{}", r.word());
+        assert!(r.word().contains("这一场的 50 份都在预发单上，等它们的结果"), "{}", r.word());
+        assert_eq!(r.me.borrow().record(&slug_of(start()), Some("on")).map(held), Some(50.0));
+        // Predict's word on each: nothing on offer when its wait was over — not taken. Dropped from the record (counted),
+        // their shares free again: the next goes out at once
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 6);
+        assert_eq!((rec_i(&r, "presend_sent"), rec_i(&r, "presend_gone")), (6, 5));
+        assert_eq!(rec_orders(&r), vec![(true, "open".to_string(), 10.0)], "the dropped ones are off the record");
+        assert_eq!(r.me.borrow().presends, 6);
+        assert!(r.api.removed.borrow().is_empty(), "none asked to be withdrawn: a market order never rests");
+        // past RULE_PRESEND_UNTIL_S: none
+        r.clock.set(moment() + 10_500);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 6);
+        r.clock.set(moment() + 10_499);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 7);
+        // the status says what it does and did
+        let text = r.me.borrow().fast_line(r.me.borrow().now());
+        assert!(
+            text.contains("｜预发单（RULE_PRESEND_MS）：对手挂单时刻后 1.5～10.5 秒、卖单出现之前，每 50 ms 发一张市价买单（不高于规则价，每张买规则份数的 1/5）；已发 7 张，买到 0 张"),
+            "{text}"
+        );
+        let state = r.me.borrow().state();
+        assert_eq!((state["presend"]["sent"].as_i64(), state["presend"]["feed"].as_str()), (Some(7), Some("ok")));
+    });
+}
+
+#[test]
+fn a_pre_sent_order_that_matched_ends_the_pre_sending_and_is_followed_to_its_fills() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        r.api.market_ask.set(55 * 10u128.pow(16)); // (the makers' ladder there by the time its wait is over)
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1);
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "matched: no more of them");
+        let o = r.order(0);
+        assert_eq!((o.f("matched"), o.i("next_ms")), (10.0, r.clock.get() + taker::FILL_READ_MS));
+        assert_eq!(r.me.borrow().presend_matched, 1);
+        assert!(presend_over(&r));
+        r.advance(100);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1);
+        // followed as any order: read, its fills taken — and never asked to be withdrawn (a market order never rests)
+        r.advance(taker::FILL_READ_MS);
+        orders::follow(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.state(), o.f("filled")), ("final", 10.0));
+        assert!(r.api.removed.borrow().is_empty());
+        assert_eq!(rec_i(&r, "presend_gone"), 0);
+        // the race tells it as sent before the offer showed
+        let text = {
+            let t = r.me.borrow();
+            crate::rules::race_text(&crate::rules::races(&t.recs, "on", 0)[0])
+        };
+        assert!(text.contains("买到 10/10 份；预发 1 张｜第 1 张（预发） 要 10 成交 10"), "{text}");
+        assert!(!text.contains("自成交"), "{text}");
+    });
+}
+
+#[test]
+fn an_offer_ends_pre_sending_and_the_window_s_own_order_counts_the_pre_sent_ones_as_bought() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        for _ in 0..3 {
+            presend_turn(&r).await;
+            r.advance(50);
+        }
+        assert_eq!(r.created().len(), 3);
+        // the makers' ladder on the push: the window's own order goes out on it at once — for the 20 shares the three pre-sent
+        // ones on their way (30) leave, though three orders of the window are open
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        assert_eq!(r.created().len(), 4, "{}", r.word());
+        assert_eq!(r.created()[3]["data"].sv("strategy"), "LIMIT");
+        assert_eq!(r.taker_amount(3), 20 * WEI);
+        r.sends().await;
+        // its salt is the one it would have had with no pre-sent order before it (they never count toward it)
+        let made = {
+            let t = r.me.borrow();
+            let b = t.track.get(&slug_of(start())).unwrap().clone();
+            let b = b.borrow();
+            let rule = b.rule();
+            t.order_for(&b, rule, rust_decimal::Decimal::from(20), rust_decimal::Decimal::new(58, 2), false, 0).unwrap().0
+        };
+        assert_eq!(r.created()[3]["data"]["order"]["salt"], made.salt.to_string());
+        // and no more pre-sent ones: the window's own order took it from there
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 4);
+        assert!(presend_over(&r));
+    });
+}
+
+#[test]
+fn a_pre_sent_order_predict_refuses_ends_the_window_s_pre_sending_and_is_told() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        r.api.market_closed.set(true);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1);
+        assert!(rec_orders(&r).is_empty(), "refused: off the record");
+        assert_eq!(rec_i(&r, "presend_gone"), 1);
+        assert!(presend_over(&r));
+        let error = r.me.borrow().error.clone();
+        assert!(error.contains("Predict 拒收预发单") && error.ends_with("：这一场不再预发"), "{error}");
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "none after it");
+        // an event saying one was not taken for anything but an empty book: the same
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        let now = r.clock.get();
+        let event = json!({"type": "orderNotAccepted", "orderHash": hash.to_uppercase(), "reason": "insufficientCollateral"});
+        r.me.borrow_mut().presend_event(&event, now);
+        assert!(rec_orders(&r).is_empty());
+        assert!(presend_over(&r));
+        assert!(r.me.borrow().error.contains("Predict 没接预发单（insufficientCollateral）"), "{}", r.me.borrow().error);
+        // nothing on offer is no such reason: the window keeps pre-sending
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        r.me.borrow_mut().presend_event(&json!({"type": "orderNotAccepted", "orderHash": hash, "reason": "noMarketMatch"}), now);
+        assert!(rec_orders(&r).is_empty() && !presend_over(&r));
+        // a plan naming nothing filled, and the events of other orders: left to the reads
+        r.advance(50);
+        presend_turn(&r).await;
+        r.advance(50);
+        presend_turn(&r).await;
+        let (a, b) = (r.order(0).s("hash"), r.order(1).s("hash"));
+        r.me.borrow_mut().presend_event(&json!({"type": "orderMarketMatchPlan", "orderHash": a, "plannedFill": "0"}), now);
+        r.me.borrow_mut().presend_event(&json!({"type": "orderNotAccepted", "orderHash": "0xother", "reason": "noMarketMatch"}), now);
+        r.me.borrow_mut().presend_event(&json!({"type": "orderCancelled", "orderHash": b}), now);
+        assert_eq!(rec_orders(&r).len(), 2);
+        // a match told after the order's word: the word stands no more — never dropped on a later "not taken"
+        r.me.borrow_mut().presend_event(&json!({"type": "orderMarketMatchPlan", "orderHash": b, "plannedFill": "4000000000000000000"}), now);
+        r.me.borrow_mut().presend_event(&json!({"type": "orderNotAccepted", "orderHash": b, "reason": "noMarketMatch"}), now);
+        assert_eq!(rec_orders(&r).len(), 2);
+        assert_eq!(r.order(1).f("matched"), 4.0);
+    });
+}
+
+#[test]
+fn pre_sending_waits_for_the_wallet_s_events_and_keeps_the_key_s_budget() {
+    run(async {
+        // no events to be had: none sent (an order's fate unknown would hold the window's shares), and said why
+        let r = at_the_moment(2_000, &[("RULE_PRESEND_MS", "50")]).await;
+        presend_turn(&r).await;
+        assert!(r.me.borrow().presend_feed.is_none(), "not signed in yet: nothing to subscribe with");
+        r.me.borrow().api.clone().ensure_auth().await.unwrap();
+        presend_turn(&r).await;
+        assert!(r.created().is_empty());
+        let text = r.me.borrow().presend_text();
+        assert!(text.contains("；暂停：钱包事件推送没有推送连接，5 秒后重连"), "{text}");
+        assert!(r.word().starts_with("预发暂停：钱包事件推送"), "{}", r.word());
+        // tried again PRESEND_FEED_RETRY_MS on, not before
+        let feed = crate::stream::WalletFeed::detached("");
+        *r.stream.fake_feed.borrow_mut() = Some(feed.clone());
+        *r.api.feed.borrow_mut() = Some(feed.clone());
+        r.advance(taker::PRESEND_FEED_RETRY_MS - 1);
+        presend_turn(&r).await;
+        assert!(!Rc::ptr_eq(r.me.borrow().presend_feed.as_ref().unwrap(), &feed));
+        r.advance(1);
+        presend_turn(&r).await;
+        assert!(Rc::ptr_eq(r.me.borrow().presend_feed.as_ref().unwrap(), &feed));
+        assert!(r.created().is_empty());
+        assert!(r.me.borrow().presend_text().contains("暂停：钱包事件推送连接中"));
+        *feed.state.borrow_mut() = "ok".into();
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1);
+        assert!(!r.me.borrow().presend_text().contains("暂停"));
+        // the key's tokens down to the floor: skipped (counted), none sent; above it: sent
+        let api = r.me.borrow().api.clone();
+        {
+            let mut p = api.pacer.borrow_mut();
+            p.per_min = 1.0;
+            p.tokens = taker::PRESEND_FLOOR - 0.01;
+            p.at = crate::util::mono();
+        }
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), r.me.borrow().presend_waits), (1, 1));
+        assert!(r.me.borrow().presend_text().contains("等额度跳过 1 次（PREDICT_RATE_PER_MIN）"));
+        api.pacer.borrow_mut().tokens = taker::PRESEND_FLOOR + 0.01;
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2);
+        api.pacer.borrow_mut().per_min = 0.0;
+        // the key's budget left this minute under the reserve: held
+        let set = |left: i64| {
+            crate::http::http().net.borrow_mut().entry("api.predict.fun".into()).or_default().limits =
+                format!("ratelimit-limit: 2000; ratelimit-remaining: {left}");
+        };
+        set(taker::PRESEND_RESERVE - 1);
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2);
+        assert!(r.me.borrow().presend_text().contains("暂停：这把 Key 这一分钟剩的额度太少"));
+        set(taker::PRESEND_RESERVE);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 3);
+        set(4000);
+        // paused: none, and said so
+        r.me.borrow_mut().paused = "测试".into();
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 3);
+        assert!(r.me.borrow().presend_text().contains("暂停：已暂停（测试）"));
+        r.me.borrow_mut().paused.clear();
+        // out of the windows' seconds (and the feed's): the feed let go of, once no order's fate is left to tell
+        r.clock.set(moment() + 10_500 + taker::PRESEND_FEED_TAIL_MS);
+        presend_turn(&r).await;
+        assert!(r.me.borrow().presend_feed.is_some(), "three orders' fates still to tell");
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        assert!(r.me.borrow().presend_live.is_empty());
+        presend_turn(&r).await;
+        assert!(r.me.borrow().presend_feed.is_none());
+        assert_eq!(r.me.borrow().presend_held, "");
+    });
+}
+
+#[test]
+fn a_pre_sent_order_read_cancelled_with_nothing_filled_is_dropped_once_a_match_would_show() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        *r.api.feed.borrow_mut() = None; // (no event comes: its fate is the reads')
+        presend_turn(&r).await;
+        let at = r.order(0).i("at");
+        assert_eq!(r.order(0).i("next_ms"), at + taker::PRESEND_READ_MS);
+        // read early (as after a lost answer's 409): cancelled, nothing filled — kept until PRESEND_READ_MS (a match not shown
+        // yet would be lost)
+        r.advance(1_000);
+        let hash = r.order(0).s("hash");
+        r.me.borrow_mut().order_mut(&slug_of(start()), &hash).unwrap().insert("next_ms".into(), json!(0));
+        orders::follow(&r.me).await;
+        assert_eq!(rec_orders(&r).len(), 1);
+        assert_eq!(r.order(0).i("next_ms"), at + taker::PRESEND_READ_MS);
+        r.clock.set(at + taker::PRESEND_READ_MS);
+        orders::follow(&r.me).await;
+        assert!(rec_orders(&r).is_empty(), "nothing bought: dropped");
+        assert_eq!(rec_i(&r, "presend_gone"), 1);
+        assert!(r.me.borrow().presend_live.is_empty());
+        // read while open (its match being settled): read again a second on — never asked to be withdrawn
+        let r = presend_rig(2_000, &[]).await;
+        *r.api.feed.borrow_mut() = None;
+        r.api.market_rests.set(true);
+        presend_turn(&r).await;
+        r.clock.set(r.order(0).i("next_ms"));
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).i("next_ms"), r.clock.get() + taker::FOLLOW_EVERY_MS);
+        assert!(r.api.removed.borrow().is_empty());
+        // filled after all (its match shown late): as any order, its fills held
+        let hash = r.order(0).s("hash");
+        if let Some(row) = r.api.orders.borrow_mut().get_mut(&hash) {
+            row.insert("status".into(), json!("CANCELLED"));
+            row.insert("amountFilled".into(), json!((4 * WEI).to_string()));
+        }
+        r.advance(taker::FOLLOW_EVERY_MS);
+        orders::follow(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.state(), o.f("filled")), ("closing", 4.0));
+    });
+}
+
+#[test]
+fn a_restart_looks_for_the_pre_sent_orders_in_the_journal_but_those_done_with() {
+    run(async {
+        let dir = std::env::temp_dir().join(format!("ruletaker-presend-{}-{}", std::process::id(), crate::util::now_ms()));
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let api = FakePredict::new();
+        let lead = [("RULE_LEAD_MINUTES", "300"), ("RULE_PRESEND_MS", "50")];
+        let r = rig_with(moment() + 2_000, Store::open(&path).unwrap(), api.clone(), &lead);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            let w = t.track.get(&slug_of(start())).unwrap();
+            w.borrow_mut().open_ms = t.now();
+        }
+        let feed = crate::stream::WalletFeed::detached("ok");
+        *r.api.feed.borrow_mut() = Some(feed.clone());
+        *r.stream.fake_feed.borrow_mut() = Some(feed);
+        r.me.borrow().api.clone().ensure_auth().await.unwrap();
+        presend_turn(&r).await;
+        r.advance(50);
+        presend_turn(&r).await;
+        let (first, second) = (r.order(0).s("hash"), r.order(1).s("hash"));
+        // the first known to have bought nothing (dropped: a line says so), the second's fate not known when the process ends
+        r.me.borrow_mut().presend_event(&json!({"type": "orderNotAccepted", "orderHash": first, "reason": "noMarketMatch"}), 0);
+        let journal = r.me.borrow().journal_path();
+        let lines: Vec<Value> =
+            std::fs::read_to_string(&journal).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let named = |key: &str| lines.iter().filter(|l| l.get(key).is_some()).count();
+        assert_eq!((named("order"), named("gone")), (2, 1));
+        assert_eq!(lines[2]["gone"], json!(first));
+        assert!(r.me.borrow().store.flush(10.0));
+        let mut store = Store::open(&path).unwrap();
+        let stored = store.take_prefix("rule:");
+        // the record as written: the first off it, counted
+        let rec = stored.iter().map(|(_, v)| v).find(|v| v.s("slug") == slug_of(start())).expect("written");
+        let hashes: Vec<String> = crate::rules::orders(rec.as_object().unwrap()).map(|o| o.s("hash")).collect();
+        assert_eq!((hashes, rec.i("presend_gone")), (vec![second.clone()], 1));
+        // the store lost the record: the journal brings back the second alone
+        let keys: Vec<String> = stored.into_iter().map(|(k, _)| k).collect();
+        store.delete_keys(&keys);
+        assert!(store.flush(10.0));
+        drop(store);
+        drop(r);
+        let again = rig_with(moment() + 2_000, Store::open(&path).unwrap(), api, &lead);
+        let back: Vec<(String, String)> = {
+            let t = again.me.borrow();
+            let rec = t.record(&slug_of(start()), Some("on")).expect("brought back");
+            crate::rules::orders(rec).map(|o| (o.s("hash"), o.state().to_string())).collect()
+        };
+        assert_eq!(back, vec![(second, "unknown".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn a_pre_sent_order_on_its_way_counts_against_the_balance() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        r.api.create_delay.set(0.05); // (Predict takes 50 ms to answer)
+        let before = r.me.borrow().usd(None).unwrap();
+        taker::presend::presend_tick(&r.me);
+        {
+            let t = r.me.borrow();
+            assert_eq!(t.record(&slug_of(start()), Some("on")).map(|rec| crate::rules::orders(rec).count()), Some(1));
+            assert!(t.recent_keys.contains(&crate::rules::rid(&slug_of(start()), "on")), "among the recent records at once");
+            let spent = before - t.usd(None).unwrap();
+            assert!((spent - 5.8).abs() < 1e-9, "its 10 shares at 58¢ held from the balance while it is on its way: {spent}");
+        }
+        r.sends().await;
+        assert_eq!(r.order(0).state(), "open");
+    });
+}
+
+#[test]
+fn a_pre_sent_order_s_slice_salt_and_seconds() {
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")]);
+    let t = r.me.borrow();
+    let d = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+    // a fifth of the shares, whole; at least what makes a dollar
+    for (shares, limit, want) in [(50, "0.58", "10"), (52, "0.58", "10"), (3, "0.58", "2"), (5, "0.33", "4"), (5, "0.5", "2"), (100, "0.01", "100")] {
+        assert_eq!(t.presend_slice(shares, d(limit)), d(want), "{shares} at {limit}");
+    }
+    assert_eq!(t.presend_span(), (1_500, 10_500));
+    let mut w = taker::Win { start: start(), rule: "gold_shut", ..Default::default() };
+    assert!(!t.in_presend(&w, moment() + 1_500), "no market");
+    w.market = Some(Obj::new());
+    assert!(!t.in_presend(&w, moment() + 1_500), "not open for matching");
+    w.open_ms = 1;
+    assert!(!t.in_presend(&w, moment() + 1_499));
+    assert!(t.in_presend(&w, moment() + 1_500));
+    assert!(t.in_presend(&w, moment() + 10_499));
+    assert!(!t.in_presend(&w, moment() + 10_500));
+    // a salt for each order and moment
+    let salt = |n: i64, now: i64| t.presend_salt(&w, "77001", TOKEN_UP, n, now);
+    assert_ne!(salt(0, 1), salt(1, 1));
+    assert_ne!(salt(0, 1), salt(0, 2));
+    assert_eq!(salt(3, 7), salt(3, 7));
+    assert!(salt(0, 1) < crate::wallet::MAX_SALT);
+}
+
+#[test]
+fn no_pre_sent_order_goes_out_in_the_last_seconds_the_window_takes_none() {
+    run(async {
+        // RULE_LEAD_MINUTES 1, RULE_PRESEND_UNTIL_S 60: the pre-send seconds run up to the start — past the moment the window
+        // stops sending orders (STOP_MS before it): none goes out from there
+        let r = rig(start() - 60_000 + 2_000, &[("RULE_LEAD_MINUTES", "1"), ("RULE_PRESEND_UNTIL_S", "60")]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        let r = with_feed(presend_quiet(r).await);
+        r.clock.set(start() - taker::STOP_MS);
+        presend_turn(&r).await;
+        assert!(r.created().is_empty(), "{}", r.me.borrow().track.get(&slug_of(start())).unwrap().borrow().word);
+        r.clock.set(start() - taker::STOP_MS - 1);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "a millisecond before: one goes out");
+    });
+}
+
+#[test]
+fn the_rest_reads_clock_turns_the_pre_sending_too() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        flow::verify_tick(&r.me);
+        r.sends().await;
+        assert_eq!(r.created().iter().filter(|b| b["data"]["strategy"] == "MARKET").count(), 1);
+    });
+}
+
+#[test]
+fn a_pre_sent_order_is_recorded_as_one() {
+    run(async {
+        let (r, dir) = recording_rig("record-presend", &[]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        let r = with_feed(presend_quiet(r).await);
+        presend_turn(&r).await;
+        assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
+        let lines = crate::replay::read(&dir.join("books").join(format!("{}.jsonl", slug_of(start()))));
+        let sent: Vec<&Value> = lines.iter().filter(|l| l["e"] == "order").collect();
+        assert_eq!(sent.len(), 1, "{lines:?}");
+        assert_eq!(sent[0]["presend"], json!(1), "{}", sent[0]);
+        let text = crate::replay::timeline(&lines, &crate::replay::Opts { all: true, ..Default::default() });
+        assert!(text.contains("（预发第 1 张）"), "{text}");
+    });
+}
+
+/// RULE_PRESEND_MS's runs for tests/vectors/presend.json (the Python version is held to the same file): each a rig ``after`` ms
+/// past the makers' moment, then its steps — what each left is the vector's.
+const PRESEND_RUNS: &str = r#"[
+  {"name": "goes_out", "after": 1000, "steps": [["turn"], ["advance", 500], ["turn"], ["advance", 30], ["turn"], ["advance", 20],
+    ["turn"], ["advance", 50], ["turn"], ["advance", 50], ["turn"], ["advance", 50], ["turn"], ["advance", 50], ["turn"],
+    ["advance", 50], ["turn"], ["advance", 300], ["trip"], ["turn"], ["at", 10500], ["turn"], ["at", 10499], ["turn"]]},
+  {"name": "matched", "after": 2000, "steps": [["ask", "550000000000000000"], ["turn"], ["advance", 300], ["trip"], ["turn"],
+    ["advance", 100], ["turn"], ["advance", 1500], ["follow"]]},
+  {"name": "offer", "after": 2000, "steps": [["turn"], ["advance", 50], ["turn"], ["advance", 50], ["turn"], ["offer"],
+    ["advance", 50], ["turn"]]},
+  {"name": "refused", "after": 2000, "steps": [["closed"], ["turn"], ["advance", 50], ["turn"]]},
+  {"name": "events", "after": 2000, "steps": [["turn"], ["advance", 50], ["turn"], ["advance", 50], ["turn"],
+    ["event", {"type": "orderMarketMatchPlan", "order": 0, "plannedFill": "0"}],
+    ["event", {"type": "orderNotAccepted", "orderHash": "0xother", "reason": "noMarketMatch"}],
+    ["event", {"type": "orderCancelled", "order": 1}],
+    ["event", {"type": "orderMarketMatchPlan", "order": 1, "plannedFill": "4000000000000000000"}],
+    ["event", {"type": "orderNotAccepted", "order": 1, "reason": "noMarketMatch"}],
+    ["event", {"type": "orderNotAccepted", "order": 2, "reason": "noMarketMatch"}],
+    ["event", {"type": "orderNotAccepted", "order": 0, "upper": true, "reason": "insufficientCollateral"}],
+    ["advance", 50], ["turn"]]},
+  {"name": "odd_reason", "after": 2000, "steps": [["turn"], ["event", {"type": "orderNotAccepted", "order": 0, "reason": "no such word!"}],
+    ["advance", 50], ["turn"]]},
+  {"name": "waits", "after": 2000, "steps": [["tokens", -3.01], ["turn"], ["tokens", -2.99], ["turn"], ["unpaced"], ["left", 299],
+    ["advance", 50], ["turn"], ["left", 300], ["turn"], ["left", null], ["pause", "测试"], ["advance", 50], ["turn"], ["pause", ""],
+    ["turn"]]},
+  {"name": "no_feed", "after": 2000, "feed": null, "steps": [["turn"], ["feed", ""], ["advance", 4999], ["turn"], ["advance", 1],
+    ["turn"], ["feed_state", "ok"], ["turn"]]},
+  {"name": "reads", "after": 2000, "steps": [["no_events"], ["turn"], ["advance", 1000], ["due", 0], ["follow"], ["at", 12000],
+    ["follow"]]},
+  {"name": "rests", "after": 2000, "steps": [["no_events"], ["rests"], ["turn"], ["at", 12000], ["follow"], ["fill", 0, 4],
+    ["advance", 1000], ["follow"], ["advance", 60000], ["follow"], ["turn"]]},
+  {"name": "tail", "after": 10400, "steps": [["turn"], ["advance", 300], ["trip"], ["turn"], ["at", 20499], ["turn"], ["at", 20500],
+    ["turn"]]},
+  {"name": "tail_live", "after": 10400, "steps": [["turn"], ["at", 20500], ["turn"], ["advance", 300], ["trip"], ["turn"], ["turn"]]},
+  {"name": "cooled", "after": 2000, "env": {"RULE_API_KEY_2": "B"}, "steps": [["cool"], ["turn"], ["advance", 50], ["turn"]]},
+  {"name": "room", "after": 2000, "env": {"RULE_GOLD_SHARES": "52"}, "steps": [["turn"], ["advance", 50], ["turn"], ["advance", 50],
+    ["turn"], ["advance", 50], ["turn"], ["advance", 50], ["turn"], ["advance", 50], ["turn"]]},
+  {"name": "cap", "after": 2000, "env": {"RULE_MAX_DAY_USD": "10"}, "steps": [["turn"], ["advance", 50], ["turn"]]},
+  {"name": "paper", "after": 2000, "env": {"RULE_TAKER": "paper"}, "steps": [["turn"], ["advance", 50], ["turn"]]},
+  {"name": "early_match", "after": 2000, "steps": [["slow", 0.05], ["tick"],
+    ["event", {"type": "orderMarketMatchPlan", "order": 0, "plannedFill": "10000000000000000000"}], ["sends"]]},
+  {"name": "told_match", "after": 2000, "steps": [["turn"],
+    ["event", {"type": "orderMarketMatchPlan", "order": 0, "plannedFill": "10000000000000000000"}], ["fill", 0, 0], ["at", 12000],
+    ["follow"]]},
+  {"name": "unreachable", "after": 2000, "steps": [["unreachable", true], ["turn"], ["unreachable", false], ["advance", 50],
+    ["turn"]]},
+  {"name": "conflict", "after": 2000, "steps": [["conflict"], ["turn"], ["advance", 1500], ["turn"]]},
+  {"name": "refill", "after": 2000, "steps": [["refill", -3.5, 60, 1.0], ["turn"]]},
+  {"name": "presign", "after": 2000, "env": {"RULE_GOLD_SHARES": "100"}, "steps": [["presign"], ["turn"], ["advance", 50], ["turn"],
+    ["advance", 50], ["turn"], ["presign"]]}
+]"#;
+
+/// A rig for a run of PRESEND_RUNS: at ``after`` ms past the makers' moment, RULE_PRESEND_MS 50 (and the run's ``env``), signed
+/// in, the wallet's events subscribed — but for ``"feed": null`` (none to be had yet).
+async fn presend_run_rig(run: &Value) -> Rig {
+    let after = run["after"].as_i64().unwrap();
+    let env: Vec<(String, String)> =
+        run.get("env").and_then(Value::as_object).map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect()).unwrap_or_default();
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    if run.get("feed").is_some_and(Value::is_null) {
+        return presend_bare_rig(after, &pairs).await;
+    }
+    presend_rig(after, &pairs).await
+}
+
+/// One step of a run of PRESEND_RUNS, then what it left: the requests made since the last step (their bodies' fields), the
+/// window's record (each order: its number among the pre-sent ones, state, shares, filled, matched, next read from now), the
+/// window's word, the status' line, the operator's last word, the counts (the orders signed ahead among them).
+async fn presend_step(r: &Rig, step: &Value, seen: &mut usize) -> Value {
+    let arg = |i: usize| step.get(i).cloned().unwrap_or(Value::Null);
+    let api = r.me.borrow().api.clone();
+    let set_limits = |text: String| crate::http::http().net.borrow_mut().entry("api.predict.fun".into()).or_default().limits = text;
+    match step[0].as_str().unwrap() {
+        "turn" => presend_turn(r).await,
+        "tick" => taker::presend::presend_tick(&r.me),
+        "sends" => r.sends().await,
+        "advance" => r.advance(arg(1).as_i64().unwrap()),
+        "at" => r.clock.set(moment() + arg(1).as_i64().unwrap()),
+        "trip" => r.api.trip(),
+        "follow" => orders::follow(&r.me).await,
+        "offer" => {
+            r.push(MID, book(&[("0.55", "100")], &[]));
+            r.sends().await;
+        }
+        "ask" => r.api.market_ask.set(arg(1).as_str().unwrap().parse().unwrap()),
+        "slow" => r.api.create_delay.set(arg(1).as_f64().unwrap()),
+        "unreachable" => r.api.refuse_connect.set(arg(1).as_bool().unwrap()),
+        "conflict" => *r.api.create_error.borrow_mut() = Some(RemoteError::new("HTTP 409: Conflict")),
+        "presign" => {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            taker::look::presign(&mut t, now);
+        }
+        "closed" => r.api.market_closed.set(true),
+        "rests" => r.api.market_rests.set(true),
+        "no_events" => *r.api.feed.borrow_mut() = None,
+        "feed" => {
+            let feed = crate::stream::WalletFeed::detached(arg(1).as_str().unwrap());
+            *r.stream.fake_feed.borrow_mut() = Some(feed.clone());
+            *r.api.feed.borrow_mut() = Some(feed);
+        }
+        "feed_state" => {
+            let feed = r.stream.fake_feed.borrow().clone().unwrap();
+            *feed.state.borrow_mut() = arg(1).as_str().unwrap().to_string();
+        }
+        "due" => {
+            let hash = r.order(arg(1).as_u64().unwrap() as usize).s("hash");
+            r.me.borrow_mut().order_mut(&slug_of(start()), &hash).unwrap().insert("next_ms".into(), json!(0));
+        }
+        "fill" => {
+            let hash = r.order(arg(1).as_u64().unwrap() as usize).s("hash");
+            let shares = arg(2).as_u64().unwrap() as u128;
+            let mut rows = r.api.orders.borrow_mut();
+            let row = rows.get_mut(&hash).unwrap();
+            row.insert("status".into(), json!("CANCELLED"));
+            row.insert("amountFilled".into(), json!((shares * WEI).to_string()));
+        }
+        "event" => {
+            let mut data = arg(1).as_object().unwrap().clone();
+            if let Some(i) = data.remove("order") {
+                let hash = r.order(i.as_u64().unwrap() as usize).s("hash");
+                let upper = data.remove("upper").is_some_and(|u| u == json!(true));
+                data.insert("orderHash".into(), json!(if upper { hash.to_uppercase() } else { hash }));
+            }
+            let now = r.clock.get();
+            r.me.borrow_mut().presend_event(&Value::Object(data), now);
+        }
+        "pause" => r.me.borrow_mut().paused = arg(1).as_str().unwrap().to_string(),
+        "tokens" => {
+            let mut p = api.pacer.borrow_mut();
+            p.per_min = 1.0;
+            p.tokens = arg(1).as_f64().unwrap();
+            p.at = crate::util::mono();
+        }
+        "unpaced" => api.pacer.borrow_mut().per_min = 0.0,
+        "refill" => {
+            let mut p = api.pacer.borrow_mut();
+            (p.tokens, p.per_min) = (arg(1).as_f64().unwrap(), arg(2).as_f64().unwrap());
+            p.at = crate::util::mono() - arg(3).as_f64().unwrap();
+        }
+        "cool" => api.cool_key(0),
+        "left" => set_limits(match arg(1).as_i64() {
+            Some(left) => format!("ratelimit-limit: 2000; ratelimit-remaining: {left}"),
+            None => String::new(),
+        }),
+        other => panic!("no such step: {other}"),
+    }
+    let created = r.created();
+    let bodies: Vec<Value> = created[*seen..]
+        .iter()
+        .map(|b| {
+            let (d, o) = (&b["data"], &b["data"]["order"]);
+            json!({"strategy": d["strategy"], "price": d["pricePerShare"], "reserved": d.get("reservedBalancePolicy").cloned().unwrap_or(Value::Null),
+                   "salt": o["salt"], "maker": o["makerAmount"], "taker": o["takerAmount"], "expiration": o["expiration"],
+                   "token": o["tokenId"], "hash": o["hash"]})
+        })
+        .collect();
+    *seen = created.len();
+    let t = r.me.borrow();
+    let now = t.now();
+    let rec = t.record(&slug_of(start()), Some("on"));
+    let orders: Vec<Value> = rec
+        .map(|rec| {
+            crate::rules::orders(rec)
+                .map(|o| {
+                    let next = if o.has("next_ms") { json!(o.i("next_ms") - now) } else { Value::Null };
+                    json!([o.i("presend"), o.state(), o.f("shares"), o.f("filled"), o.f("matched"), next])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let w = t.track.get(&slug_of(start())).unwrap().borrow();
+    json!({"bodies": bodies, "orders": orders, "sent": rec.map(|r| r.i("presend_sent")).unwrap_or(0),
+           "gone": rec.map(|r| r.i("presend_gone")).unwrap_or(0), "word": w.word, "over": w.presend_over,
+           "text": t.presend_text(), "error": t.error, "live": t.presend_live.len(),
+           "counts": [t.presends, t.presend_matched, t.presend_waits, t.presigned],
+           "feed": t.presend_feed.as_ref().map(|f| f.state.borrow().clone())})
+}
+
+/// A run of PRESEND_RUNS from its start: what each step left.
+async fn presend_run(run: &Value) -> Vec<Value> {
+    let r = presend_run_rig(run).await;
+    let mut seen = 0;
+    let mut out = vec![];
+    for step in run.arr("steps") {
+        out.push(presend_step(&r, step, &mut seen).await);
+    }
+    crate::http::http().net.borrow_mut().entry("api.predict.fun".into()).or_default().limits.clear();
+    out
+}
+
+/// The small parts of RULE_PRESEND_MS for tests/vectors/presend.json: a slice of a rule's shares (shares, limit, part), the
+/// pre-send seconds (from, until), a salt (n, now), the status' line (the settings and the counts).
+fn presend_units() -> Vec<Value> {
+    let mut out = vec![];
+    for (shares, limit, part) in [(50, "0.58", "5"), (52, "0.58", "5"), (3, "0.58", "5"), (5, "0.33", "5"), (5, "0.5", "5"),
+        (100, "0.01", "5"), (50, "0.58", "1"), (50, "0.58", "20"), (7, "0.99", "3"), (1000, "0.05", "7")]
+    {
+        let t = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_PRESEND_PART", part)]);
+        let got = t.me.borrow().presend_slice(shares, limit.parse().unwrap());
+        out.push(json!(["slice", [shares, limit, part], got.normalize().to_string()]));
+    }
+    for (from, until) in [("1.5", "10.5"), ("0", "60"), ("0.25", "0.75"), ("2.0004", "2.0006"), ("3.0005", "4.0015")] {
+        let t = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_PRESEND_FROM_S", from), ("RULE_PRESEND_UNTIL_S", until)]);
+        let (a, b) = t.me.borrow().presend_span();
+        out.push(json!(["span", [from, until], [a, b]]));
+    }
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")]);
+    let w = taker::Win { start: start(), rule: "gold_shut", ..Default::default() };
+    for (n, now) in [(0, 0), (1, 0), (0, 1), (7, moment() + 2_000), (12_345, 9_999_999_999_999)] {
+        let got = r.me.borrow().presend_salt(&w, "77001", TOKEN_UP, n, now);
+        out.push(json!(["salt", [n, now], got.to_string()]));
+    }
+    for (market, open, after) in [(false, 0, 2_000), (false, 1, 2_000), (true, 0, 2_000), (true, 1, 1_499), (true, 1, 1_500),
+        (true, 1, 10_499), (true, 1, 10_500), (true, 1, -1_000)]
+    {
+        let w = taker::Win { start: start(), rule: "gold_shut", market: market.then(Obj::new), open_ms: open, ..Default::default() };
+        let got = r.me.borrow().in_presend(&w, moment() + after);
+        out.push(json!(["in", [market, open, after], got]));
+    }
+    for (env, counts) in [
+        (vec![("RULE_PRESEND_MS", "50")], (0, 0, 0, "")),
+        (vec![("RULE_PRESEND_MS", "33.5"), ("RULE_PRESEND_FROM_S", "0.25"), ("RULE_PRESEND_UNTIL_S", "60")], (12, 1, 0, "")),
+        (vec![("RULE_PRESEND_MS", "1000"), ("RULE_PRESEND_PART", "20")], (3, 0, 4, "主用 Key 限流冷却中")),
+        (vec![("RULE_PRESEND_MS", "20"), ("RULE_PRESEND_FROM_S", "2.0004"), ("RULE_PRESEND_UNTIL_S", "2.0006")], (0, 0, 1, "x")),
+        (vec![], (5, 5, 5, "y")),
+    ] {
+        let r = rig(start(), &env);
+        let text = {
+            let mut t = r.me.borrow_mut();
+            (t.presends, t.presend_matched, t.presend_waits, t.presend_held) = (counts.0, counts.1, counts.2, counts.3.to_string());
+            t.presend_text()
+        };
+        let env: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        out.push(json!(["text", [env, [counts.0, counts.1, counts.2, counts.3]], text]));
+    }
+    out
+}
+
+/// tests/vectors/presend.json written anew from what this version does (the Python version is held to the same file):
+/// `cargo test write_the_pre_send_vector -- --ignored`, then read the difference.
+#[test]
+#[ignore]
+fn write_the_pre_send_vector() {
+    run(async {
+        let path = format!("{}/tests/vectors/presend.json", env!("CARGO_MANIFEST_DIR"));
+        let runs: Vec<Value> = serde_json::from_str(PRESEND_RUNS).unwrap();
+        let mut out = vec![];
+        for run in &runs {
+            let mut run = run.clone();
+            run["snaps"] = json!(presend_run(&run).await);
+            out.push(run);
+        }
+        let all = json!({"runs": out, "units": presend_units()});
+        std::fs::write(&path, serde_json::to_string(&all).unwrap() + "\n").unwrap();
+    });
+}
+
+#[test]
+fn the_pre_sending_does_what_its_vector_says() {
+    run(async {
+        let v = crate::parity::vectors("presend.json");
+        let runs: Vec<Value> = serde_json::from_str(PRESEND_RUNS).unwrap();
+        assert_eq!(v.arr("runs").len(), runs.len());
+        for (run, case) in runs.iter().zip(v.arr("runs")) {
+            assert_eq!((&run["name"], &run["steps"]), (&case["name"], &case["steps"]), "the vector's runs are these");
+            let snaps = presend_run(run).await;
+            for (i, (got, want)) in snaps.iter().zip(case.arr("snaps")).enumerate() {
+                assert_eq!(got, want, "{} step {i}: {}", run["name"], run["steps"][i]);
+            }
+            assert_eq!(snaps.len(), case.arr("snaps").len());
+        }
+        assert_eq!(json!(presend_units()), v["units"]);
+    });
+}
+
 #[test]
 fn an_offer_a_rest_read_brings_first_is_bought_and_told_so() {
     run(async {

@@ -98,7 +98,7 @@ impl Taker {
         } else {
             text += "：推送一有变化就看，另外每 30 秒读一次、开场前 15 分钟每 2 秒";
         }
-        text + &moment
+        text + &moment + &self.presend_text()
     }
 
     pub fn first_plan(&self, now: i64) -> String {

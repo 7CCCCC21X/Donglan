@@ -1,0 +1,491 @@
+//! RULE_PRESEND_MS: orders sent before an offer shows. In a window's seconds after its makers' moment (RULE_PRESEND_FROM_S to
+//! RULE_PRESEND_UNTIL_S), until an offer at the rule's price shows, a MARKET buy at the rule's price goes out every
+//! RULE_PRESEND_MS: Predict holds each for its speed bump (150 ms on 12-04), then matches it against the book as it stands by
+//! then, or cancels it — it never rests on the book: with nothing on offer it buys nothing and costs nothing (the trial,
+//! 12-04). The one whose wait ends just after the makers' ladder shows buys there, ahead of every order sent on seeing it
+//! (each of those waits out the same bump, after the push's delay).
+//!
+//! Never more than the rule's shares: each buys RULE_PRESEND_PART's part of them, and one goes out only while the window's
+//! orders not known done — the pre-sent ones on their way among them, counted whole — and its fills leave room for it: those on
+//! their way may all fill at once. Each is written down (the journal, the record) before it leaves, as a rule order is; its
+//! fate comes from the wallet's events (none subscribed: none goes out). Not taken (nothing on offer): it is dropped from the
+//! record, counted there, and a journal line says so (a restart does not look for it). Matched: the window's pre-sending
+//! ends, and the order is followed as any other (its fills, their price). No event of it PRESEND_READ_MS on: read by its hash.
+//! Once an offer at the rule's price shows, the window's own order (look) takes the rest, counting the pre-sent orders still
+//! on their way as bought.
+use super::look::{Placed, Sending, expiry_for, sent_or_not};
+use super::*;
+use crate::predict::{outcome_for_side, parse_market, wei_units};
+use crate::rules::{dec_f64, f64_dec, held};
+use crate::sync::start_now;
+use crate::util::{DUST, Kind, g};
+use crate::wallet::{MAX_SALT, build_order, limit_amounts, market_body, to_wei};
+use sha2::{Digest, Sha256};
+
+impl Taker {
+    /// The pre-sent orders' interval (s); None when they are off (RULE_PRESEND_MS 0).
+    pub fn presend_every(&self) -> Option<f64> {
+        (self.config.presend_ms > 0.0).then_some(self.config.presend_ms / 1000.0)
+    }
+
+    /// RULE_PRESEND_FROM_S and RULE_PRESEND_UNTIL_S, in ms after the makers' moment.
+    pub fn presend_span(&self) -> (i64, i64) {
+        ((self.config.presend_from_s * 1000.0).round() as i64, (self.config.presend_until_s * 1000.0).round() as i64)
+    }
+
+    /// Whether window ``w`` is in its pre-send seconds: RULE_PRESEND_FROM_S to RULE_PRESEND_UNTIL_S after its makers' moment,
+    /// its market open for matching.
+    pub fn in_presend(&self, w: &Win, now: i64) -> bool {
+        let at = self.moment(w);
+        let (from, until) = self.presend_span();
+        at != 0 && from <= now - at && now - at < until && w.market.is_some() && w.open_ms != 0
+    }
+
+    /// Whether the wallet's events are wanted now: pre-sending on (real orders) and a window within PRESEND_FEED_LEAD_MS of its
+    /// pre-send seconds or PRESEND_FEED_TAIL_MS past them — or a pre-sent order whose fate the events have yet to tell.
+    pub fn presend_feed_wanted(&self, now: i64) -> bool {
+        if self.presend_every().is_none() || self.settings.mode != "on" {
+            return false;
+        }
+        if !self.presend_live.is_empty() {
+            return true;
+        }
+        let (from, until) = self.presend_span();
+        self.track.values().any(|w| {
+            let b = w.borrow();
+            let at = self.moment(&b);
+            at != 0 && b.market.is_some() && at + from - PRESEND_FEED_LEAD_MS <= now && now < at + until + PRESEND_FEED_TAIL_MS
+        })
+    }
+
+    /// Why no pre-sent order may go out now ("" when one may): the wallet's events not subscribed (an order's fate unknown
+    /// would hold the window's shares), the main key cooling, its budget left this minute down to PRESEND_RESERVE.
+    pub fn presend_why(&self) -> String {
+        match &self.presend_feed {
+            None => return "钱包事件推送还没连上（预发单买没买到靠它告诉）".into(),
+            Some(feed) if !feed.ok() => {
+                let state = feed.state.borrow().clone();
+                return if state.is_empty() {
+                    "钱包事件推送连接中".into()
+                } else {
+                    format!("钱包事件推送{state}，{} 秒后重连", PRESEND_FEED_RETRY_MS / 1000)
+                };
+            }
+            _ => {}
+        }
+        if self.api.key_cooling(0) > 0.0 {
+            return "主用 Key 限流冷却中".into();
+        }
+        if self.key_left().is_some_and(|left| left < PRESEND_RESERVE) {
+            return "这把 Key 这一分钟剩的额度太少".into();
+        }
+        String::new()
+    }
+
+    /// The shares of one pre-sent order of a rule that buys ``shares`` a window at ``limit``: RULE_PRESEND_PART's part of them,
+    /// whole — at least what makes Predict's least order (1 USDT).
+    pub fn presend_slice(&self, shares: i64, limit: Decimal) -> Decimal {
+        let part = (Decimal::from(shares) / Decimal::from(self.config.presend_part.max(1))).floor();
+        let least = if limit > Decimal::ZERO { (Decimal::ONE / limit).ceil() } else { Decimal::ZERO };
+        part.max(least)
+    }
+
+    /// The salt of a window's ``n``-th pre-sent order made at ``now``: its own (the window's own order's comes from its count
+    /// of the others — order_for — and never meets one of these).
+    pub fn presend_salt(&self, w: &Win, market_id: &str, token: &str, n: i64, now: i64) -> u64 {
+        let maker = self.wallet.as_ref().map(|x| x.maker.to_lowercase()).unwrap_or_default();
+        let identity = format!("presend-v1|{}|{maker}|{market_id}|{token}|{}|{n}|{now}", self.config.chain_id, w.start);
+        let digest = Sha256::digest(identity.as_bytes());
+        let mut head = [0u8; 8];
+        head.copy_from_slice(&digest[..8]);
+        u64::from_be_bytes(head) % MAX_SALT
+    }
+
+    /// RULE_PRESEND_MS in the status: what it does and what it did ("" when it is off).
+    pub fn presend_text(&self) -> String {
+        let Some(every) = self.presend_every() else { return String::new() };
+        let (from, until) = self.presend_span();
+        let mut text = format!(
+            "｜预发单（RULE_PRESEND_MS）：对手挂单时刻后 {}～{} 秒、卖单出现之前，每 {} ms 发一张市价买单（不高于规则价，每张买规则份数的 1/{}）；已发 {} 张，买到 {} 张",
+            g(from as f64 / 1000.0),
+            g(until as f64 / 1000.0),
+            g(every * 1000.0),
+            self.config.presend_part,
+            self.presends,
+            self.presend_matched
+        );
+        if self.presend_waits > 0 {
+            text += &format!("，等额度跳过 {} 次（PREDICT_RATE_PER_MIN）", self.presend_waits);
+        }
+        if !self.presend_held.is_empty() {
+            text += &format!("；暂停：{}", self.presend_held);
+        }
+        text
+    }
+
+    /// No more pre-sent orders for window ``slug``: an offer at its price seen, one of them matched — or ``why`` (said on the
+    /// window, told to the operator once).
+    pub fn presend_stop(&mut self, slug: &str, why: &str) {
+        let Some(w) = self.track.get(slug).cloned() else { return };
+        let first = {
+            let mut b = w.borrow_mut();
+            let first = !b.presend_over;
+            b.presend_over = true;
+            if !why.is_empty() {
+                b.word = why.to_string();
+            }
+            first
+        };
+        if first && !why.is_empty() {
+            let name = self.recs.get(&rid(slug, "on")).map(|r| r.s("name")).filter(|n| !n.is_empty()).unwrap_or(slug.to_string());
+            self.note(&format!("{name} {why}：这一场不再预发"));
+        }
+    }
+
+    /// A pre-sent order that bought nothing, out of its record (counted there: ``presend_gone``) and out of the journal's
+    /// recovery (a line saying so): nothing of it is held, owed or looked for again.
+    pub fn drop_presend(&mut self, key: &str, hash: &str) {
+        self.presend_live.remove(hash);
+        let Some(rec) = self.recs.get_mut(key) else { return };
+        let Some(Value::Array(list)) = rec.get_mut("orders") else { return };
+        let before = list.len();
+        list.retain(|o| o.get("hash").and_then(Value::as_str) != Some(hash));
+        if list.len() == before {
+            return;
+        }
+        let gone = rec.i("presend_gone") + 1;
+        rec.insert("presend_gone".into(), json!(gone));
+        self.journal_gone(key, hash);
+        self.save_key(key);
+    }
+
+    /// The wallet's events come since the last turn: each pre-sent order's fate as Predict tells it (presend_event). The
+    /// orders it can no longer tell (gone from their records, or done) let go of.
+    fn take_events(&mut self, now: i64) {
+        if let Some(feed) = self.presend_feed.clone() {
+            let fresh: Vec<Value> = {
+                let events = feed.events.borrow();
+                let from = self.presend_seen.min(events.len());
+                self.presend_seen = events.len();
+                events[from..].iter().map(|(_, data)| data.clone()).collect()
+            };
+            for data in fresh {
+                self.presend_event(&data, now);
+            }
+        }
+        let stale: Vec<String> = self
+            .presend_live
+            .iter()
+            .filter(|(hash, key)| self.order_of(key, hash).is_none_or(|o| is_final(o.state())))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        for hash in stale {
+            self.presend_live.remove(&hash);
+        }
+    }
+
+    /// One of the wallet's events. A pre-sent order matched (its plan names shares filled): the window's pre-sending over, the
+    /// order read soon for its fills. Not taken: dropped from its record (nothing bought, nothing owed) — and when that was
+    /// for anything but nothing on offer, the window's pre-sending over too (its next would be refused the same way). Events
+    /// of other orders (a matched one's among them: it waits for none more), and the other events of these, are left to the
+    /// reads.
+    pub fn presend_event(&mut self, data: &Value, now: i64) {
+        let hash = data.s("orderHash").to_lowercase();
+        let Some(key) = self.presend_live.get(&hash).cloned() else { return };
+        let slug = self.recs.get(&key).map(|r| r.s("slug")).unwrap_or_default();
+        match data.sv("type") {
+            "orderMarketMatchPlan" => {
+                let planned = wei_units(data.get("plannedFill")).unwrap_or(0.0);
+                if planned <= DUST {
+                    return;
+                }
+                self.presend_live.remove(&hash);
+                self.presend_matched += 1;
+                if let Some(o) = self.order_mut(&key, &hash) {
+                    o.insert("matched".into(), jf(planned));
+                    if o.state() == "open" {
+                        o.insert("next_ms".into(), json!(now + FILL_READ_MS));
+                    }
+                }
+                self.presend_stop(&slug, "");
+                self.save_key(&key);
+            }
+            "orderNotAccepted" => {
+                let reason = super::trial::plain(&data.s("reason"));
+                if reason != "noMarketMatch" {
+                    self.presend_stop(&slug, &format!("Predict 没接预发单（{reason}）"));
+                }
+                self.drop_presend(&key, &hash);
+            }
+            _ => {}
+        }
+    }
+
+    /// The wallet's events opened while presend_feed_wanted() — with the sign-in's token (none yet: not opened; the busy
+    /// stretch's warm-up signs in) — and closed when not; one that failed opened again PRESEND_FEED_RETRY_MS after the last try.
+    fn keep_feed(&mut self, now: i64) {
+        if !self.presend_feed_wanted(now) {
+            if let Some(feed) = self.presend_feed.take() {
+                feed.close();
+                self.presend_seen = 0;
+            }
+            return;
+        }
+        let failed = self.presend_feed.as_ref().is_some_and(|f| !f.ok() && !f.state.borrow().is_empty());
+        if (self.presend_feed.is_none() || failed) && now - self.presend_feed_ms >= PRESEND_FEED_RETRY_MS {
+            let jwt = self.api.jwt.borrow().clone();
+            if jwt.is_empty() {
+                return;
+            }
+            if let Some(feed) = self.presend_feed.take() {
+                feed.close();
+            }
+            self.presend_feed = Some(self.stream.wallet_feed(&jwt));
+            self.presend_seen = 0;
+            self.presend_feed_ms = now;
+        }
+    }
+
+    /// The windows due a pre-sent order now (in their pre-send seconds, before their start, their pre-sending not over — an
+    /// offer at their price seen ends it, look —, the last one RULE_PRESEND_MS ago), one made for each while the key's tokens stay above
+    /// PRESEND_FLOOR: (its record's key, its hash, the window, the request's bytes).
+    fn presend_due(&mut self, now: i64) -> Vec<(String, String, String, Rc<Vec<u8>>)> {
+        let Some(every) = self.presend_every() else { return vec![] };
+        let gap = (every * 1000.0).round() as i64;
+        let windows: Vec<(String, W)> = self
+            .track
+            .iter()
+            .filter(|(_, w)| {
+                let b = w.borrow();
+                self.in_presend(&b, now) && self.phase(&b, now) == "before" && !b.presend_over
+            })
+            .map(|(s, w)| (s.clone(), w.clone()))
+            .collect();
+        if windows.is_empty() || self.settings.mode != "on" {
+            self.presend_held.clear();
+            return vec![];
+        }
+        let why = match self.block(0.0, None) {
+            why if why.is_empty() => self.presend_why(),
+            why => why,
+        };
+        self.presend_held = why.clone();
+        if !why.is_empty() {
+            for (_, w) in &windows {
+                w.borrow_mut().word = format!("预发暂停：{why}");
+            }
+            return vec![];
+        }
+        let mut out = vec![];
+        for (slug, w) in windows {
+            if now - w.borrow().presend_last < gap {
+                continue;
+            }
+            if self.api.pacer.borrow_mut().left() < PRESEND_FLOOR {
+                self.presend_waits += 1;
+                break;
+            }
+            if let Some(made) = self.presend_one(&slug, &w, now) {
+                out.push(made);
+            }
+        }
+        out
+    }
+
+    /// Window ``slug``'s next pre-sent order, made now: RULE_PRESEND_PART's part of the rule's shares, a MARKET buy at the
+    /// rule's price, signed (a salt of its own), on the window's record with its shares held, on its way (sending). None — and
+    /// the window's word says why — while there is no room for it (the window's orders not known done and its fills leave
+    /// less), the balance or the day's cap does not allow it, or the market's tokens cannot be told apart.
+    fn presend_one(&mut self, slug: &str, w: &W, now: i64) -> Option<(String, String, String, Rc<Vec<u8>>)> {
+        let b = w.borrow();
+        let rule = b.rule();
+        let cents = self.settings.price(rule.key);
+        if cents <= 0 {
+            return None;
+        }
+        let done = self.finished(slug, rule, false);
+        if !done.is_empty() {
+            drop(b);
+            w.borrow_mut().word = done;
+            return None;
+        }
+        let limit = Decimal::from(cents) / Decimal::from(100);
+        let key = rid(slug, "on");
+        let shares = self.settings.shares_of(rule.market);
+        let slice = self.presend_slice(shares, limit);
+        let room = Decimal::from(shares) - f64_dec(self.recs.get(&key).map(held).unwrap_or(0.0));
+        let why = if slice > room {
+            "再发一张就超过规则份数，等在途的单的结果".to_string()
+        } else if self.clamp(slice, limit, now) < slice {
+            "USDT 余额或每天上限不够一张预发单".to_string()
+        } else {
+            self.block(dec_f64(slice * limit), None)
+        };
+        if !why.is_empty() {
+            drop(b);
+            w.borrow_mut().word = format!("预发：{why}");
+            return None;
+        }
+        let wallet = self.wallet.clone()?;
+        let info = parse_market(b.market.as_ref()?, self.config.fee_bps);
+        let (outcome, assumed) = outcome_for_side(rule.side, &info.outcomes);
+        let outcome = outcome.filter(|_| assumed.is_empty())?;
+        let n = self.recs.get(&key).map(|r| r.i("presend_sent")).unwrap_or(0);
+        let salt = self.presend_salt(&b, &info.market_id, &outcome.token, n, now);
+        let expires = expiry_for(b.start, STOP_MS, now);
+        let amounts = limit_amounts(true, to_wei(dec_f64(limit)), to_wei(dec_f64(slice))).ok()?;
+        let order = build_order(&wallet, &outcome.token, amounts.maker, amounts.taker, info.fee_bps, expires, salt);
+        let (digest, signature) = wallet.sign_order(&order, info.neg_risk, info.yield_bearing).ok()?;
+        let hash = digest.to_lowercase();
+        let take = Decimal::try_from_i128_with_scale(amounts.taker as i128, 18).map(|d| d.normalize()).unwrap_or(slice);
+        let body = Rc::new(market_body(&order, &signature, &digest, amounts.price_per_share, true));
+        let mut o = Obj::new();
+        o.insert("hash".into(), json!(hash));
+        o.insert("id".into(), json!(""));
+        o.insert("state".into(), json!("placing"));
+        o.insert("shares".into(), jf(dec_f64(take)));
+        o.insert("limit".into(), jf(dec_f64(limit)));
+        o.insert("filled".into(), json!(0.0));
+        o.insert("avg".into(), Value::Null);
+        o.insert("fee_bps".into(), json!(info.fee_bps));
+        o.insert("at".into(), json!(now));
+        o.insert("expires".into(), json!(expires));
+        o.insert("presend".into(), json!(n + 1));
+        o.insert("signed_wall".into(), json!(now_ms()));
+        if !self.recs.contains_key(&key) {
+            let rec = self.new_record(slug, &b, rule, outcome.index_set, Some("on"));
+            self.recs.insert(key.clone(), rec);
+        }
+        drop(b);
+        let rec = self.recs.get_mut(&key)?;
+        if rec.i("index_set") == 0 {
+            rec.insert("index_set".into(), json!(outcome.index_set));
+        }
+        rec.insert("presend_sent".into(), json!(n + 1));
+        push_order(rec, o);
+        self.sending.insert(hash.clone(), slug.to_string()); // (on its way from here: follow() leaves it to send_presend())
+        self.decided.insert(hash.clone(), self.settings.clone());
+        self.presend_live.insert(hash.clone(), key.clone());
+        self.presends += 1;
+        let mut b = w.borrow_mut();
+        b.presend_last = now;
+        b.presend_n += 1;
+        b.word = format!("预发中：已发 {} 张（每张 {} 份，≤{cents}¢），等卖单出现", b.presend_n, take.normalize());
+        Some((key, hash, slug.to_string(), body))
+    }
+}
+
+/// RULE_PRESEND_MS, each turn of the REST reads' clock (VERIFY_POLL_S): the wallet's events taken (each pre-sent order's
+/// fate), their feed opened or closed as the windows want it, then a pre-sent order for each window due one — its request
+/// started within this very call.
+pub fn presend_tick(me: &Me) {
+    let sends = {
+        let mut held_t = me.borrow_mut();
+        let t = &mut *held_t;
+        if t.presend_every().is_none() {
+            return; // (RULE_PRESEND_MS is read once, at the start: off, no feed was opened, no order sent)
+        }
+        let now = t.now();
+        t.take_events(now);
+        t.keep_feed(now);
+        t.presend_due(now)
+    };
+    for (key, hash, slug, body) in sends {
+        let task = start_now(send_presend(me.clone(), slug, key.clone(), hash, body));
+        let mut t = me.borrow_mut();
+        // (the record written behind once the request is out — its journal line went before it —, and among the recent ones
+        // from now: the balance and the day's spend count the order on its way, as place() has it)
+        t.save_key(&key);
+        if let Some(task) = task {
+            t.sends.push(task);
+        }
+    }
+}
+
+/// One pre-sent order out: its line in the journal first (none to be had with a store on disk: not sent — a pre-sent order
+/// never waits on the store's writing), then the request; Predict's answer onto its record. Taken: its fate awaited from the wallet's events (read by its
+/// hash PRESEND_READ_MS on; FILL_READ_MS once matched). Refused or never sent: dropped (refused: the window's pre-sending
+/// over, the operator told). No answer: looked for by its hash, as any order whose answer is lost.
+pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body: Rc<Vec<u8>>) {
+    let _sending = Sending(me.clone(), hash.clone());
+    let api = {
+        let mut t = me.borrow_mut();
+        let Some(order) = t.order_of(&key, &hash).cloned() else { return };
+        if !t.journal_write(&key, &order) && t.store.persistent() {
+            t.drop_presend(&key, &hash);
+            t.presend_stop(&slug, "订单日志写不进，预发单不发");
+            return;
+        }
+        if let Some(o) = t.order_mut(&key, &hash) {
+            o.insert("sent_wall".into(), json!(now_ms()));
+        }
+        t.api.clone()
+    };
+    let gate = api.order_gate(&hash);
+    let mut request = std::pin::pin!(api.create_order(body, gate));
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx))).await;
+    me.borrow().record_order(&key, &hash, "order");
+    let result = match first {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => request.await,
+    };
+    let mut held_t = me.borrow_mut();
+    let t = &mut *held_t;
+    let now = t.now();
+    t.decided.remove(&hash);
+    let Some(o) = t.order_mut(&key, &hash) else { return }; // (its fate came before its answer: dropped already)
+    o.insert("answered_wall".into(), json!(now_ms()));
+    let gone = match result {
+        Ok(created) => {
+            let next = if o.t("matched") { FILL_READ_MS } else { PRESEND_READ_MS };
+            o.insert("id".into(), json!(created.order_id));
+            o.insert("state".into(), json!("open"));
+            o.insert("next_ms".into(), json!(now + next));
+            o.insert("queued_ms".into(), jf(crate::util::round_to(created.queued_ms, 1)));
+            if let Some(c) = created.connect_ms {
+                o.insert("connect_ms".into(), jf(crate::util::round_to(c, 1)));
+            }
+            if created.wrote_wall > 0 {
+                o.insert("wrote_wall".into(), json!(created.wrote_wall));
+            }
+            None
+        }
+        Err(error) => {
+            let text = clean(&error);
+            let placed = if error.kind == Kind::NotSent { Placed::NotSent } else { sent_or_not(&error) };
+            match placed {
+                Placed::NotSent => {
+                    o.insert("state".into(), json!("not_sent"));
+                    o.insert("error".into(), json!(text));
+                    Some(String::new())
+                }
+                Placed::Refused => {
+                    o.insert("state".into(), json!("rejected"));
+                    o.insert("error".into(), json!(text.clone()));
+                    Some(text)
+                }
+                Placed::Maybe => {
+                    // a timeout, a lost answer, a bare 409: it may exist — looked for by its hash (its events may still tell)
+                    let status = error.status();
+                    o.insert("state".into(), json!("unknown"));
+                    o.insert("error".into(), json!(text));
+                    o.insert("next_ms".into(), json!(now + if status == 409 { FILL_READ_MS } else { UNKNOWN_EVERY_MS }));
+                    if status == 409 {
+                        o.insert("conflict".into(), json!(true));
+                    }
+                    None
+                }
+            }
+        }
+    };
+    t.record_order(&key, &hash, "answer");
+    match gone {
+        None => t.save_key(&key),
+        Some(why) => {
+            t.drop_presend(&key, &hash);
+            if !why.is_empty() {
+                t.presend_stop(&slug, &format!("Predict 拒收预发单：{why}"));
+            }
+        }
+    }
+}

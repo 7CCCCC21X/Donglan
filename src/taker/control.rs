@@ -1480,6 +1480,14 @@ impl Taker {
             },
             "fast": {"hours": day_spans_text(&s.fast), "active": self.fast, "next_ms": wait.filter(|w| *w != 0).map(|w| now + w),
                      "looks": self.fast_looks, "verifies": self.verifies, "diffs": self.verify_diffs},
+            "presend": if self.presend_every().is_some() {
+                json!({"every_ms": jf(self.config.presend_ms), "from_s": jf(self.config.presend_from_s),
+                       "until_s": jf(self.config.presend_until_s), "part": self.config.presend_part, "sent": self.presends,
+                       "matched": self.presend_matched, "waits": self.presend_waits, "held": self.presend_held,
+                       "feed": self.presend_feed.as_ref().map(|f| if f.ok() { "ok".to_string() } else { f.state.borrow().clone() })})
+            } else {
+                Value::Null
+            },
             "lead_minutes": s.lead_minutes, "plan": self.first_plan(now),
             "today": {"spent": jf(round_to(spent_on(self.recent_refs(), &day_of(now), &s.mode), 2)), "pnl": jf(round_to(self.today_pnl(), 4)),
                       "max_day_usd": jf(s.max_day_usd), "loss_cap": jf(self.loss_cap), "loss_floor": floor.map(jf),
