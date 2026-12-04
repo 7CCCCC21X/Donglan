@@ -240,9 +240,9 @@ bash deploy/gcp/rt.sh env
 
 一个网页，两个标签：**控制台**和**复盘**。网页在虚拟机上只对本机开放（`127.0.0.1:8080`），不开任何公网端口；从浏览器看要走一条 SSH 通道：
 
-1. 在 Cloud Shell 里运行 `bash deploy/gcp/rt.sh console`（窗口保持开着），**等它显示“✅ 通道已接通”**——加固后走 Google 的 IAP 通道，要几秒到十几秒。在这之前点预览会看到“Unable to forward your request to a backend / Couldn't connect to a server on port 8080”，等接通后刷新那一页就好。
+1. 在 Cloud Shell 里运行 `bash deploy/gcp/rt.sh console`（窗口保持开着），**等它显示“✅ 通道已接通”**——一般十几秒，Cloud Shell 慢的时候要半分钟以上；等的时候每隔几秒显示一次“还在接通，已等 N 秒”。在这之前点预览会看到“Unable to forward your request to a backend / Couldn't connect to a server on port 8080”，等接通后刷新那一页就好。
 2. 点 Cloud Shell 工具栏右上角的 **「网页预览」**（Web preview，方框里一个眼睛的图标）→ **「在端口 8080 上预览」**。浏览器新开一页就是控制台。这个预览地址只有登录了你的 Google 账号才能打开。
-3. 看完回到 Cloud Shell 按 `Ctrl+C` 关掉通道。
+3. 看完回到 Cloud Shell 按 `Ctrl+C` 关掉通道（显示“通道已关闭”）。还没接通就按了 `Ctrl+C` 也没关系：它说“已取消”，重新运行一次、等到 ✅ 就好。
 
 **为什么会“打不开”**：这个网页跟着 Cloud Shell 走——通道开在 Cloud Shell 里，Cloud Shell 闲置一段时间会被 Google 收回，通道也就没了（这是 Cloud Shell 本身的规矩，改不了）。`rt.sh console` 在 Cloud Shell 还在的时候，通道断了会自动重连（“已重新接通，刷新网页就好”）；Cloud Shell 被收回之后回来再运行一次这个命令。**随时都能用的是 Telegram 机器人**：`/menu` 里有状态、暂停 / 恢复、切模式、⚙️ 设置（点一项换一个值）、📈 复盘，手机上也一样，不用开 Cloud Shell。图表和导出 CSV 才需要这个网页。
 

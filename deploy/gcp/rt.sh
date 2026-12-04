@@ -88,6 +88,7 @@ ssh_to() {  # ssh_to NAME ZONE [gcloud compute ssh arguments...] — through IAP
 
 kill_tree() {  # a process and everything it started (gcloud starts ssh, ssh the IAP helper)
   local p
+  [ -n "${1:-}" ] || return 0  # (none given: nothing to stop — never a pgrep -P with no parent named)
   for p in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$p"; done
   kill "$1" 2>/dev/null || true
 }
@@ -397,25 +398,47 @@ case "$cmd" in
     # The page on the VM listens on 127.0.0.1 only: an SSH tunnel brings it to this Cloud Shell's port, and Cloud Shell's web
     # preview shows that port in the browser, behind the Google login — no port is opened to the internet.
     LOCAL="${1:-8080}"
+    # Ctrl+C is how this command ends, and it may come at any moment — while gcloud is still starting too. gcloud never gets it
+    # (each one is started with Ctrl+C ignored: one interrupted while it starts prints a Python traceback that reads like a
+    # failure); the trap stops whatever runs, quietly, and says whether the tunnel had been opened at all.
+    step="" tunnel="" first=1
+    said="$(mktemp)"
+    err="$(mktemp)"
+    console_stop() {
+      kill_tree "$step"
+      kill_tree "$tunnel"
+      rm -f "$said" "$err"
+      echo
+      if [ "$first" = 1 ]; then
+        echo "已取消：通道还没接通就停下了。要打开控制台，重新运行 bash deploy/gcp/rt.sh console，等它显示 ✅ 再点网页预览"
+      else
+        echo "通道已关闭"
+      fi
+      exit 0
+    }
+    trap console_stop INT TERM
     # The page's port as the settings file has it. A failed look (an SSH hiccup through IAP) never ends the command unsaid:
     # told, and 8080 (the default) taken.
-    echo "连接虚拟机（${IAP[*]:+走 Google 的 IAP 通道，}要几秒）…"
-    err="$(mktemp)"
-    REMOTE_PORT="$(vm_call port 2>"$err" | tr -d '[:space:]' || true)"
+    echo "连接虚拟机（${IAP[*]:+走 Google 的 IAP 通道，}一般十几秒）…"
+    ( trap '' INT; vm_call port ) >"$said" 2>"$err" &
+    step=$!
+    wait "$step" || true
+    step=""
+    REMOTE_PORT="$(tr -d '[:space:]' < "$said")"
     if [ -z "$REMOTE_PORT" ] && grep -qviE 'numpy|increasing_the_tcp|^$|^warning:|To increase the performance|please see|ctions,' "$err"; then
       echo "⚠️ 读设置时 SSH 报错（下面是原话），先按默认端口 8080 接通道试试："
       grep -viE 'numpy|increasing_the_tcp|To increase the performance|please see|ctions,|^warning:$|^$' "$err" | tail -5 | sed 's/^/   /'
     fi
-    rm -f "$err"
+    rm -f "$said" "$err"
     case "$REMOTE_PORT" in ''|*[!0-9]*) REMOTE_PORT=8080 ;; esac
-    tunnel=""
-    trap 'kill_tree "$tunnel"; echo; echo "通道已关闭"; exit 0' INT TERM
     open_tunnel() {  # the tunnel up and the page answering through it: 0; why not: 1 (said)
-      ssh_to "$VM" "$ZONE" -- -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-        -L "$LOCAL:127.0.0.1:$REMOTE_PORT" &
+      ( trap '' INT; ssh_to "$VM" "$ZONE" -- -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+        -L "$LOCAL:127.0.0.1:$REMOTE_PORT" ) &
       tunnel=$!
-      # Told ready only once the page itself answers through it (the service's /healthz: no key needed)
-      local state="down" silent=0 code
+      # Told ready only once the page itself answers through it (the service's /healthz: no key needed). How long it has
+      # waited is said every few seconds: gcloud in Cloud Shell can take half a minute to start, and a silent wait reads as a
+      # hang.
+      local state="down" silent=0 code began=$SECONDS told=0 waited
       for _ in $(seq 1 60); do
         kill -0 "$tunnel" 2>/dev/null || { state="gone"; break; }
         code=0
@@ -426,6 +449,11 @@ case "$cmd" in
           if [ "$silent" -ge 10 ]; then state="noservice"; break; fi
         fi
         sleep 1
+        waited=$((SECONDS - began))
+        if [ "$waited" -ge $((told + 5)) ]; then
+          told=$waited
+          echo "   还在接通，已等 $waited 秒…"
+        fi
       done
       case "$state" in
         up) return 0 ;;
@@ -435,8 +463,7 @@ case "$cmd" in
       esac
       return 1
     }
-    echo "接通控制台通道：Cloud Shell 端口 $LOCAL → 虚拟机 $VM 的 127.0.0.1:$REMOTE_PORT（${IAP[*]:+走 Google 的 IAP 通道，}要几秒，先别点网页预览）…"
-    first=1
+    echo "接通控制台通道：Cloud Shell 端口 $LOCAL → 虚拟机 $VM 的 127.0.0.1:$REMOTE_PORT（${IAP[*]:+走 Google 的 IAP 通道，}一般十几秒，Cloud Shell 慢的时候要半分钟以上；等它显示 ✅ 再点网页预览）…"
     fails=0
     while true; do
       if open_tunnel; then

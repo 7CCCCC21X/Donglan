@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 
 from ruletaker.config import Config, Stored, load_env_file, secrets_of
 
@@ -1157,6 +1159,228 @@ class RtTrialTest(unittest.TestCase):
         with open(RT, encoding="utf-8") as f:
             head = f.read().split("set -euo pipefail")[0]
         self.assertIn("rt.sh trial [buy|last]", head)
+
+
+# gcloud stood in for, for `rt.sh console`: what `compute ssh … --command` is asked to run is run here as FAKE_GCLOUD runs it, after
+# RT_TEST_SLOW_CALL seconds; the tunnel (`compute ssh … -- -N … -L PORT:127.0.0.1:PORT`) forwards that port to the one given,
+# after RT_TEST_SLOW seconds. Each wait is a Python process, as gcloud is while it starts: its pid written down in "pids", and
+# Ctrl+C, if it ever gets it, written down in "heard" (gcloud, interrupted while it starts, prints a Python traceback).
+FAKE_TUNNEL = r"""#!/usr/bin/env bash
+args=("$@"); cmd=""; fwd=""
+for ((i=0; i<${#args[@]}; i++)); do
+  [ "${args[$i]}" = "--command" ] && cmd="${args[$((i+1))]}"
+  [ "${args[$i]}" = "-L" ] && fwd="${args[$((i+1))]}"
+done
+case "$*" in
+  "config get-value project") echo proj ;;
+  "auth list"*) echo someone@example.com ;;
+  *"firewall-rules describe"*) exit 1 ;;
+  *"compute ssh"*)
+    if [ -n "$fwd" ]; then
+      exec @PY@ @FORWARD@ "$RT_TEST" "${RT_TEST_SLOW:-0}" "${fwd%%:*}" "${fwd##*:}"
+    fi
+    @PY@ @FORWARD@ "$RT_TEST" "${RT_TEST_SLOW_CALL:-0}" || exit 1
+    cmd="${cmd//sudo bash -s /bash -s }"
+    cmd="${cmd//\/etc\/ruletaker\/ruletaker.env/$RT_TEST/rt.env}"
+    bash -c "$cmd" ;;
+esac
+"""
+
+FORWARD = """import os, socket, sys, threading, time
+here, wait = sys.argv[1], float(sys.argv[2])
+with open(os.path.join(here, "pids"), "a") as f:
+    f.write(f"{os.getpid()}\\n")
+try:
+    time.sleep(wait)
+except KeyboardInterrupt:
+    with open(os.path.join(here, "heard"), "a") as f:
+        f.write(f"{os.getpid()}\\n")
+    raise
+if len(sys.argv) < 5:
+    sys.exit(0)
+local, remote = int(sys.argv[3]), int(sys.argv[4])
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", local))
+server.listen(16)
+
+
+def pipe(a, b):
+    try:
+        while data := a.recv(65536):
+            b.sendall(data)
+    except OSError:
+        pass
+    for s in (a, b):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+while True:
+    client, _ = server.accept()
+    upstream = socket.create_connection(("127.0.0.1", remote))
+    threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+"""
+
+
+def alive(pid: int) -> bool:
+    """A process still there (a zombie is not)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def parent(pid: int) -> int:
+    """The process that started a running one."""
+    with open(f"/proc/{pid}/stat") as f:
+        return int(f.read().rsplit(")", 1)[1].split()[1])
+
+
+@unittest.skipUnless(TOOLS and os.path.isfile(RT) and os.path.isdir("/proc"), "no bash / awk / curl, no deploy folder, or no /proc")
+class RtConsoleTest(unittest.TestCase):
+    """bash deploy/gcp/rt.sh console with gcloud and its tunnel stood in for: how long it has waited said while the tunnel opens,
+    ✅ once the page answers through it; Ctrl+C — at whatever moment, gcloud still starting included — stops everything it
+    started without any gcloud getting it (no traceback), and says whether the tunnel had been opened."""
+
+    def setUp(self) -> None:
+        self.server = console()
+        self.dir = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.dir, "bin"))
+        forward = os.path.join(self.dir, "forward.py")
+        with open(forward, "w", encoding="utf-8") as f:
+            f.write(FORWARD)
+        with open(os.path.join(self.dir, "bin", "gcloud"), "w", encoding="utf-8") as f:
+            f.write(FAKE_TUNNEL.replace("@PY@", sys.executable).replace("@FORWARD@", forward))
+        os.chmod(os.path.join(self.dir, "bin", "gcloud"), 0o755)
+        with open(os.path.join(self.dir, "rt.env"), "w") as f:
+            f.write(f"STATUS_PORT={self.server.server_address[1]}\nSTATUS_KEY=k1\n")
+        # pgrep written down, then the real one asked (how the processes it started are found to be stopped)
+        with open(os.path.join(self.dir, "bin", "pgrep"), "w", encoding="utf-8") as f:
+            f.write(f'#!/usr/bin/env bash\nprintf "%s|\\n" "$*" >> "$RT_TEST/pgrep"\nexec {shutil.which("pgrep")} "$@"\n')
+        os.chmod(os.path.join(self.dir, "bin", "pgrep"), 0o755)
+        os.mkdir(os.path.join(self.dir, "tmp"))
+        self.port = free_port()
+        self.procs: list[tuple[subprocess.Popen, threading.Thread]] = []
+
+    def tearDown(self) -> None:
+        for proc, reader in self.procs:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            reader.join(5.0)
+            proc.stdout.close()
+        for pid in self.pids():
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def pids(self) -> list[int]:
+        path = os.path.join(self.dir, "pids")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [int(line) for line in f.read().split()]
+
+    def start(self, **slow: str) -> tuple[subprocess.Popen, list[str]]:
+        """rt.sh console as a terminal starts it (a process group of its own, Ctrl+C at its default), its lines gathered."""
+        env = {**os.environ, "PATH": os.path.join(self.dir, "bin") + os.pathsep + os.environ.get("PATH", ""), "RT_TEST": self.dir,
+               "RT_IAP": "0", "RT_ENV": os.path.join(self.dir, "rt.env"), "TMPDIR": os.path.join(self.dir, "tmp"), **slow}
+        for name in ("PROJECT", "ZONE", "VM", "RT_IMPL"):
+            env.pop(name, None)
+        # (Ctrl+C put back to its default first, for this test may itself have been started with it ignored)
+        at_default = "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])"
+        proc = subprocess.Popen([sys.executable, "-c", at_default, "bash", RT, "console", str(self.port)], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+        lines: list[str] = []
+        reader = threading.Thread(target=lambda: lines.extend(iter(proc.stdout.readline, "")), daemon=True)
+        reader.start()
+        self.procs.append((proc, reader))
+        return proc, lines
+
+    def until(self, done, seconds: float = 30.0) -> bool:
+        began = time.monotonic()
+        while not done() and time.monotonic() - began < seconds:
+            time.sleep(0.05)
+        return done()
+
+    def ctrl_c(self, proc: subprocess.Popen, lines: list[str]) -> str:
+        """Ctrl+C pressed: the whole group gets SIGINT, as from a terminal; what it said, once it has ended."""
+        os.killpg(proc.pid, signal.SIGINT)
+        self.assertEqual(proc.wait(timeout=20), 0)
+        next(reader for p, reader in self.procs if p is proc).join(5.0)
+        return "".join(lines)
+
+    def quiet_and_gone(self, out: str, n: int, stopped: set[int]) -> None:
+        """No gcloud got Ctrl+C (none printed a traceback), none is left running, nor any file of its own; the processes to stop
+        looked for under those that were running when Ctrl+C came (``stopped``) and no others — neither a step already done
+        (its number may be another process's by then) nor "the children of no one"."""
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("KeyboardInterrupt", out)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "heard")), "a gcloud got Ctrl+C")
+        self.assertEqual(len(self.pids()), n, self.pids())
+        self.assertTrue(self.until(lambda: not any(alive(p) for p in self.pids()), 5.0), "a gcloud is left running")
+        self.assertEqual(os.listdir(os.path.join(self.dir, "tmp")), [])
+        with open(os.path.join(self.dir, "pgrep")) as f:
+            asked = f.read().splitlines()
+        self.assertTrue(asked and all(a.startswith("-P ") and a[3:-1].isdigit() for a in asked), asked)
+        self.assertEqual({int(a[3:-1]) for a in asked}, stopped)
+
+    def test_the_wait_is_said_and_the_page_reached_and_ctrl_c_closes_it_quietly(self) -> None:
+        proc, lines = self.start(RT_TEST_SLOW="12")
+        self.assertTrue(self.until(lambda: any(line.startswith("✅ 通道已接通") for line in lines)), lines)
+        # (nothing of its own left in the temporary folder while it runs)
+        self.assertEqual(os.listdir(os.path.join(self.dir, "tmp")), [])
+        said = [line.rstrip("\n") for line in lines]
+        self.assertTrue(said[0].startswith("连接虚拟机") and "一般十几秒" in said[0], said[0])
+        self.assertTrue(said[1].startswith(f"接通控制台通道：Cloud Shell 端口 {self.port} → 虚拟机 ruletaker 的 "
+                                           f"127.0.0.1:{self.server.server_address[1]}（"), said[1])
+        self.assertIn("等它显示 ✅ 再点网页预览", said[1])
+        # (while the tunnel opens — twelve seconds here —: how long it has waited, every five seconds or so)
+        waits = [int(line.split("已等 ")[1].split(" 秒")[0]) for line in said[2:] if line.startswith("   还在接通，已等 ")]
+        self.assertEqual(len(waits), 2, said)
+        self.assertTrue(5 <= waits[0] <= 6 and 5 <= waits[1] - waits[0] <= 6, waits)
+        self.assertTrue(said[2 + len(waits)].startswith("✅ 通道已接通"), said)
+        # the page reached through it
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/healthz", timeout=5) as answer:
+            self.assertEqual(answer.status, 200)
+        tunnel = self.pids()[-1]
+        running = {parent(tunnel), tunnel}
+        out = self.ctrl_c(proc, lines)
+        self.assertEqual(out.rstrip("\n").split("\n")[-1], "通道已关闭")
+        self.quiet_and_gone(out, 2, running)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", self.port), timeout=2).close()
+
+    def test_ctrl_c_while_the_tunnel_s_gcloud_starts(self) -> None:
+        proc, lines = self.start(RT_TEST_SLOW="60")
+        self.assertTrue(self.until(lambda: len(self.pids()) == 2 and any(line.startswith("接通控制台通道") for line in lines)), lines)
+        time.sleep(0.3)
+        tunnel = self.pids()[-1]
+        running = {parent(tunnel), tunnel}
+        out = self.ctrl_c(proc, lines)
+        self.assertFalse(any(line.startswith("✅") for line in lines), out)
+        self.assertEqual(out.rstrip("\n").split("\n")[-1],
+                         "已取消：通道还没接通就停下了。要打开控制台，重新运行 bash deploy/gcp/rt.sh console，等它显示 ✅ 再点网页预览")
+        self.quiet_and_gone(out, 2, running)
+
+    def test_ctrl_c_while_the_vm_is_still_asked_for_the_page_s_port(self) -> None:
+        proc, lines = self.start(RT_TEST_SLOW_CALL="60")
+        self.assertTrue(self.until(lambda: len(self.pids()) == 1 and any(line.startswith("连接虚拟机") for line in lines)), lines)
+        time.sleep(0.3)
+        # (the step: a shell of its own, gcloud under it, gcloud's Python under that)
+        python, = self.pids()
+        running = {parent(parent(python)), parent(python), python}
+        out = self.ctrl_c(proc, lines)
+        self.assertNotIn("接通控制台通道", out)
+        self.assertTrue(out.rstrip("\n").split("\n")[-1].startswith("已取消：通道还没接通就停下了"), out)
+        self.quiet_and_gone(out, 1, running)
 
 
 class ConsolePageTest(unittest.TestCase):
