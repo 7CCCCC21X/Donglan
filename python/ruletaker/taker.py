@@ -45,15 +45,15 @@ from . import http as nethttp
 from .clock import CALENDAR, day_spans_text
 from . import console
 from .config import Config, RuleSettings
-from .predict import (API_BASES, PREDICT_REST, RPC_URLS, Chain, NotSent, OrderRejected, PredictApi, book_up_first,
-                      category_market, http_status, market_start_price, order_fill, order_final, order_price,
+from .predict import (API_BASES, MATCH_HASHES, PREDICT_REST, RPC_URLS, Chain, NotSent, OrderRejected, PredictApi, book_up_first,
+                      category_market, http_status, market_start_price, order_execution, order_fill, order_final,
                       outcome_for_side, parse_market, predict_resolution, won_index_set, delay_fields, DUPLICATE_WORDS, DOWN_WORDS,
                       UP_WORDS)  # noqa: F401
 from .record import Recorder, folder_of
 from .rules import (FINAL_STATES, MARKET_NAMES, MODES, NEVER_PLACED, PREFIX, RACES_SHOWN, RULE_OF, RULES, WATCH, Rule, avg_price,
-                    claims, cost, course_part, course_speed, course_stats, filled, held, in_flight, lead_note, live_price_of,
-                    live_rule, net, offered, open_cost, open_orders, race_summary, race_text, races, rid, speed_stats, spent_on,
-                    walk, watch_stats, windows, without, day_pnl)
+                    book_execution, claims, cost, course_part, course_speed, course_stats, filled, held, in_flight, lead_note,
+                    live_price_of, live_rule, net, offered, open_cost, open_orders, order_avg, pay_of, price_wanted, race_summary,
+                    race_text, races, rid, speed_stats, spent_on, untold, walk, watch_stats, windows, without, day_pnl)
 from .util import DAY_MS, DUST, LOG, NotOnDisk, bj, clean_error, day_of, dumps_bytes, fmt, money
 from .wallet import MAX_SALT, Wallet, build_order, exchange_key, from_wei, limit_amounts, native_signing, to_wei
 
@@ -83,6 +83,14 @@ LATE_FILL_MS = 60_000         # an order off the book is final only by a read th
 REST_MIN_S = 0.1
 REST_SOON_S = 0.005
 FOLLOW_EVERY_MS = 1_000
+# A fill's real price is in Predict's match events (its record of the order states the shares, not what they cost): read the
+# moment the fill is seen, then again while they do not account for every share of it — EXEC_RETRY_MS on, doubling up to
+# EXEC_RETRY_MAX_MS — and given up when Predict answers EXEC_GIVE_UP_MS after the fill and they still do not (the shares they
+# never named stay booked at the order's limit: never under what they cost). A read that failed is no answer: tried again.
+EXEC_RETRY_MS = 1_000
+EXEC_RETRY_MAX_MS = 600_000
+EXEC_GIVE_UP_MS = DAY_MS
+FILL_TELL_MS = 3_000          # a fill is told at the price it was executed at; not read this long on: at the limit, and said so
 UNKNOWN_EVERY_MS = 10_000
 REVIEW_HELD = 8               # review spans kept worked out (review_data): the page's and /review's few
 REMOVE_SETTLE_MS = 3_000      # a withdrawal Predict confirmed, its record still open this long on: it did not take — asked again
@@ -422,6 +430,12 @@ class RuleTaker:
         self.region = config.region
         self.recs: dict[str, dict] = {k.removeprefix(PREFIX): v for k, v in store.items(PREFIX) if isinstance(v, dict)}
         self.recover()
+        # the real orders (record id, hash) with a fill whose price is still to be read from Predict's match events, or still to
+        # be told (executions) — those of a version that booked every fill at the order's limit among them; and the fills told
+        # at one price and booked at another since, gathered for one line
+        self.pricing: set[tuple[str, str]] = {(k, str(o.get("hash") or "")) for k, r in self.recs.items()
+                                              for o in r.get("orders") or [] if price_wanted(o) or untold(o) > DUST}
+        self.repriced = {"orders": 0, "before": 0.0, "after": 0.0, "pnl": 0.0}
         # the records the hot path sums (the balance spent, the day's spend) are a few: the windows of the last two days — kept
         # apart from the 90 days the store holds, so an order's checks walk a dozen records, not hundreds
         self.recent_keys: set[str] = {k for k, r in self.recs.items() if int(r.get("start_ms") or 0) >= self.now() - RECENT_MS}
@@ -996,6 +1010,7 @@ class RuleTaker:
             self.presign(self.now())
         self.stream.want(set(self.by_market))
         await self.follow()
+        await self.executions()
         await self.settle()
 
     def pace(self, now: int) -> None:
@@ -2222,21 +2237,190 @@ class RuleTaker:
         return "规则吃单：" + "；".join(parts) + "。"
 
     def take_fills(self, rec: dict, order: dict, row: dict) -> None:
+        """What Predict's record of an order says it has filled, taken: the shares (their price is not in that record — it is
+        read from the match events right after, ``executions``, and the fill told then)."""
         shares, status = order_fill(row, float(order["shares"]))
-        price = order_price(row)
-        if self.recorder is not None:  # (for the recording: the order as Predict states it now — written when it changed)
-            self.recorder.status(str(rec.get("market_id", "")), int(time.time() * 1000), str(order.get("hash", "")), status, shares, price)
-        if price is not None:
-            order.update(avg=price, avg_stated=True)
+        if self.recorder is not None:
+            # (for the recording: the order as Predict states it now — written when it changed; its average once the match
+            # events gave it)
+            avg = float(order.get("avg") or 0) if order.get("avg_stated") is True else None
+            self.recorder.status(str(rec.get("market_id", "")), int(time.time() * 1000), str(order.get("hash", "")), status, shares, avg)
         before = float(order.get("filled") or 0)
         if shares > before + DUST:
+            now = self.now()
+            if order.get("told") is None:
+                # (what an earlier version told as it came — at the order's limit, so what that came to is kept beside it)
+                order["told"] = before
+                if before > DUST:
+                    order["told_cost"] = round(before * order_avg(order), 6)
+            if float(order.get("avg") or 0) != 0 and before > DUST:
+                # more of an order whose earlier fills have their price: the new shares at the limit until theirs is read
+                order["avg"] = round((before * float(order["avg"]) + (shares - before) * float(order.get("limit") or 0)) / shares, 12)
             order["filled"] = shares
-            order["filled_ms"] = self.now()  # (the balance read before this cannot have seen it)
+            order["filled_ms"] = now  # (the balance read before this cannot have seen it)
+            order["avg_stated"] = False
+            for k in ("exec_gave_up", "exec_error"):
+                order.pop(k, None)
+            order.update(exec_ms=now, exec_since=now, exec_tries=0)  # (its price asked of the match events at once)
             self.balance_ms = 0  # (the balance read again at once: the fill spent it)
-            avg = float(order.get("avg") or order["limit"])
+            self.pricing.add((rid(rec["slug"], rec["mode"]), str(order.get("hash") or "")))
+
+    def order_of(self, key: str, digest: str) -> dict | None:
+        """An order of a record (by its hash)."""
+        rec = self.recs.get(key)
+        return next((o for o in (rec.get("orders") or []) if str(o.get("hash") or "") == digest), None) if rec is not None else None
+
+    async def executions(self) -> None:
+        """The fills' real prices. Predict's record of an order states the shares filled, not what they cost: that is in its
+        match events, read here for every real order with fills they have not accounted for yet — the moment a fill is seen,
+        then again while they are short of it (EXEC_RETRY_MS on, doubling) — MATCH_HASHES orders a read, the newest fills
+        first, one read a turn. A record already settled has its P&L worked out again at the prices read; then the fills are
+        told, and the ones told at another price before summed up in one line."""
+        if not self.pricing:
+            self.tell_repriced()
+            return
+        now = self.now()
+        due = []
+        for key, digest in sorted(self.pricing):
+            o = self.order_of(key, digest)
+            if o is not None and price_wanted(o) and (o.get("exec_ms") is None or now >= int(o.get("exec_ms") or 0)):
+                due.append((int(o.get("filled_ms") or 0), key, digest))
+        due.sort(key=lambda d: (-d[0], d[1], d[2]))
+        # (more due than this read takes — or none taken while the key cools: the correction is told once, not by halves)
+        cooling = self.cooling() > 0
+        more = bool(due) if cooling else len(due) > MATCH_HASHES
+        if cooling:
+            due = []
+        due = due[:MATCH_HASHES]
+        if due:
+            self.reads += 1
+            rows, error = None, ""
+            try:
+                rows, _ = await self.api.matches([d[2] for d in due])
+            except Exception as failed:  # noqa: BLE001 — whatever the read failed with: booked at the limit, tried again
+                error = clean_error(failed) or type(failed).__name__
+            now = self.now()
+            for _, key, digest in due:
+                self.price_order(key, digest, rows, error, now)
+                if key in self.recs:
+                    self.save(self.recs[key])
+        self.tell_fills()
+        if not more:
+            self.tell_repriced()
+        # (priced — or given up on —, or its record gone: nothing left to do for it; a fill is kept from being told above only
+        # while its price is being read)
+        self.pricing = {(k, h) for k, h in self.pricing if (o := self.order_of(k, h)) is not None and price_wanted(o)}
+
+    def price_order(self, key: str, digest: str, rows: list | None, error: str, now: int) -> None:
+        """One order's fills priced from a read of the match events (``rows``; None: the read failed, with ``error``), the next
+        read set, a settled record's P&L worked out again. The order is one whose price is wanted (``executions``)."""
+        o = self.order_of(key, digest)
+        if o is None:
+            return
+        before, shares = order_avg(o), float(o.get("filled") or 0)
+        since = int(o.get("exec_since") or now)
+        tries = int(o.get("exec_tries") or 0) + 1
+        o["exec_since"] = since
+        o["exec_tries"] = tries
+        if rows is None:
+            o["exec_error"] = error
+            stated = False
+        else:
+            ex = order_execution(rows, digest)
+            o.pop("exec_error", None)
+            stated = book_execution(o, ex)
+            if not stated and not o.get("exec_error"):
+                o["exec_error"] = ("Predict 的成交记录里有一笔读不懂" if ex.unread > 0
+                                   else "Predict 的成交记录里还没有这张单" if ex.shares <= DUST
+                                   else "Predict 的成交记录还没有这张单的全部成交")
+        priced = (float(o.get("filled") or 0), float(o.get("avg") or 0), float(o.get("fee") or 0)) if stated else None
+        if stated:
+            o["exec_ms"] = 0
+        elif rows is not None and now - since >= EXEC_GIVE_UP_MS:
+            # (Predict answered, and a day after the first try its events are still short of the fills: they will not come —
+            # a read that failed says nothing of them, and is tried again however long it has been)
+            o["exec_gave_up"] = True
+            o["exec_ms"] = 0
+        else:
+            o["exec_ms"] = now + min(EXEC_RETRY_MS * (1 << max(0, min(tries - 1, 20))), EXEC_RETRY_MAX_MS)
+        after = order_avg(o)
+        fixed = None
+        if stated:
+            # told before at another price — by a version that booked every fill at the order's limit (it kept no count of
+            # what it told), or at the limit for want of the price: what that came to, and what it comes to now
+            soft = ((shares, shares * before) if o.get("told") is None
+                    else (float(o.get("told") or 0), float(o.get("told_cost") or 0)) if o.get("told_cost") is not None else None)
+            if o.get("told") is None:
+                o["told"] = shares
+            o.pop("told_cost", None)
+            if soft is not None and soft[0] > DUST and abs(soft[1] - soft[0] * after) > DUST:
+                fixed = (soft[1], soft[0] * after)
+        rec = self.recs.get(key)
+        if priced is not None and self.recorder is not None and rec is not None:
+            # (for the recording: what the fills really cost, the moment Predict's match events gave it)
+            self.recorder.order(str(rec.get("market_id") or ""), "price", int(time.time() * 1000), digest,
+                                {"filled": priced[0], "avg": priced[1], "fee": priced[2]})
+        if fixed is not None:
+            self.repriced["orders"] += 1
+            self.repriced["before"] += fixed[0]
+            self.repriced["after"] += fixed[1]
+        if (stated or after != before) and rec is not None:
+            # the record's P&L, when it is settled already, at the prices — and the fee — as they now stand
+            pay = pay_of(rec)
+            if pay is not None:
+                old, new = float(rec.get("pnl") or 0), round(net(rec) * pay - cost(rec), 6)
+                if new != old:
+                    rec["pnl"] = new
+                    self.repriced["pnl"] += new - old
+                    self.pnl_epoch += 1
+
+    def tell_fills(self) -> None:
+        """The fills not told yet, told: at the price Predict's match events gave — or, that price not read FILL_TELL_MS after
+        the fill was seen, at the order's limit, and said to be."""
+        now = self.now()
+        for key, digest in sorted(self.pricing):
+            rec = self.recs.get(key)
+            o = self.order_of(key, digest)
+            if rec is None or o is None:
+                continue
+            fresh = untold(o)
+            if fresh <= DUST:
+                continue
+            stated = o.get("avg_stated") is True
+            if not stated and now - int(o.get("filled_ms") or 0) < FILL_TELL_MS:
+                continue  # (its price is being read: told with it in a moment)
+            shares, total, limit, live, avg = (float(o.get("filled") or 0), float(o.get("shares") or 0), float(o.get("limit") or 0),
+                                               bool(o.get("live")), order_avg(o))
+            first = float(o.get("told") or 0) <= DUST
+            o["told"] = shares
+            if not stated:
+                # (what it is told to have cost, kept for the day its price is read: the correction is the difference)
+                o["told_cost"] = round(shares * avg, 6)
+            self.save(rec)
             rule = RULE_OF.get(rec.get("rule"))
-            self.notify(f"🎯 规则吃单{'·盘中' if order.get('live') else ''}成交：{rec['name']} 买{rule.word if rule else rec.get('side')} {avg * 100:.1f}¢ × {shares - before:g} 份"
-                        f"（累计 {shares:g}/{order['shares']:g}；{rule.name if rule else ''}{'盘中' if order.get('live') else ''} ≤{round(float(order.get('limit') or 0) * 100)}¢）")
+            name, word = str(rec.get("name") or ""), rule.word if rule else str(rec.get("side") or "")
+            bought = (f"{avg * 100:.1f}¢ × {fresh:g} 份（累计 {shares:g}/{total:g}" if first
+                      else f"再成交 {fresh:g} 份（这张单累计 {shares:g}/{total:g}，均价 {avg * 100:.1f}¢")
+            # (not stated: at the limit, and said to be — for now, or for good when its price was given up on before it was told)
+            note = ("" if stated else "；Predict 的成交记录里一直没有这张单的全部成交，按限价记" if o.get("exec_gave_up")
+                    else "；实际成交价还没从 Predict 读全，没读到的部分先按限价记，读到后更正")
+            self.notify(f"🎯 规则吃单{'·盘中' if live else ''}成交：{name} 买{word} {bought}；"
+                        f"{rule.name if rule else ''}{'盘中' if live else ''} ≤{round(limit * 100)}¢{note}）")
+
+    def tell_repriced(self) -> None:
+        """The fills told at one price and booked at another since (Predict's match events read later, or for the first time:
+        the records of a version that booked every fill at the order's limit), in one line."""
+        fixed, self.repriced = self.repriced, {"orders": 0, "before": 0.0, "after": 0.0, "pnl": 0.0}
+        if fixed["orders"] == 0 and fixed["pnl"] == 0:
+            return
+        if abs(fixed["before"] - fixed["after"]) < 0.005:
+            # (the prices came to what was told: the fee alone was another — a fill taken while the order rested pays none)
+            if abs(fixed["pnl"]) >= 0.005:
+                self.notify(f"🧾 规则吃单记账更正：手续费按 Predict 的成交记录改成了实际收的，已结算的盈亏相应改了 {money(fixed['pnl'])}")
+            return
+        self.notify(f"🧾 规则吃单记账更正：{fixed['orders']} 张单的成交价按 Predict 的成交记录改成了实际成交价（之前按限价记的），"
+                    f"成本 ${fixed['before']:,.2f} → ${fixed['after']:,.2f}"
+                    + (f"；已结算的盈亏相应改了 {money(fixed['pnl'])}" if abs(fixed["pnl"]) >= 0.005 else ""))
 
     # -- the results --
     async def settle(self) -> None:
@@ -2612,6 +2796,23 @@ class RuleTaker:
             no(f"记录：{error}（数据库写不进去时不开新单）")
         else:
             ok("记录：数据库正常" + ("，订单日志已打开" if self.journal_fd is not None else "（订单日志没打开：发单前改为等数据库写完，慢一点）"))
+        # the accounts: the fills booked at what Predict's match events say they cost — how many are, how many still wait
+        fills = [o for r in self.recs.values() for o in r.get("orders") or [] if not o.get("paper") and float(o.get("filled") or 0) > DUST]
+        stated = sum(1 for o in fills if o.get("avg_stated") is True)
+        gave_up = sum(1 for o in fills if o.get("avg_stated") is not True and o.get("exec_gave_up"))
+        waiting = [o for o in fills if o.get("avg_stated") is not True and not o.get("exec_gave_up")]
+        if not fills:
+            ok("记账：成交价按 Predict 的成交记录记（还没有成交的单）")
+        elif not waiting and not gave_up:
+            ok(f"记账：{len(fills)} 张有成交的单，成交价都按 Predict 的成交记录核对过")
+        else:
+            parts = [f"{len(fills)} 张有成交的单，{stated} 张的成交价按 Predict 的成交记录核对过"]
+            if waiting:
+                why = next((str(o["exec_error"]) for o in waiting if o.get("exec_error")), "")
+                parts.append(f"{len(waiting)} 张还没读到（先按限价记：成本只会多算不会少算；接着读{'——' + why if why else ''}）")
+            if gave_up:
+                parts.append(f"{gave_up} 张读了一天也没读全，按限价记")
+            warn("记账：" + "；".join(parts))
         # the books' recording (RULE_RECORD): on and how much it took this run — and what did not get to the disk: lines that
         # could not be written, lines dropped with the writer behind —, off, or its folder not to be had (no line for a state
         # kept in memory: nothing is recorded beside it)

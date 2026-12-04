@@ -11,8 +11,9 @@ process ("t": its own clock, wall ms):
   {"e":"seen","t","src","ts","ver"} — the same book again (another connection's copy, a read that found nothing new; "old":
     a version older than the one in hand, dropped): when each source had it;
   {"e":"order","t","hash","shares","limit",…} — an order's bytes handed to the network; {"e":"answer",…} — Predict's answer
-    to it; {"e":"status",…} — its record as Predict states it, when that changed (the fills); {"e":"cancel",…} — its rest
-    asked to be withdrawn.
+    to it; {"e":"status",…} — its record as Predict states it, when that changed (the fills); {"e":"price","filled","avg",
+    "fee"} — what those fills really cost, as Predict's match events state it; {"e":"cancel",…} — its rest asked to be
+    withdrawn.
 
 Nothing here is on an order's way: a line is put together after the taker was told of the book (its order is out by then)
 and written by a thread of this module's own, which looks for lines every WAKE_S and is never woken by one. A writer that
@@ -149,7 +150,7 @@ class Recorder:
         self.put(file, line)
 
     def order(self, market: str, event: str, at: int, digest: str, fields: dict) -> None:
-        """Something of an order of ours in this market: ``event`` "order" (its bytes out), "answer", "cancel"."""
+        """Something of an order of ours in this market: ``event`` "order" (its bytes out), "answer", "price", "cancel"."""
         file = self.names.get(market)
         if file is not None:
             self.put(file, {"e": event, "t": at, "hash": digest, **fields})

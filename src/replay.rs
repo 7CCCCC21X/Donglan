@@ -121,7 +121,7 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
     let limit = Decimal::from(limit_cents) / Decimal::from(100);
     let mut within: Vec<&Value> = lines.iter().filter(|l| from <= int(l, "t") && int(l, "t") <= to).collect();
     // (told in the order of this side's clock; within a millisecond: the book, who else had it, then what we did on it)
-    let rank = |l: &Value| ["window", "book", "seen", "order", "answer", "status", "cancel"].iter().position(|e| text(l, "e") == *e).unwrap_or(9);
+    let rank = |l: &Value| ["window", "book", "seen", "order", "answer", "status", "price", "cancel"].iter().position(|e| text(l, "e") == *e).unwrap_or(9);
     within.sort_by_key(|l| (int(l, "t"), rank(l)));
     let offers = |l: &Value| offered(&side_of(l, "bids"), &side_of(l, "asks"), side, limit);
     // the first offers within the price: everything is told from Predict's own time of that book
@@ -232,6 +232,15 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
                 ours += 1;
                 let avg = if num(l, "avg") > 0.0 { format!("，均价 {}¢", g(num(l, "avg") * 100.0)) } else { String::new() };
                 body.push(format!("{at}  我们  订单状态：{}，成交 {} 份{avg}", text(l, "status"), g(num(l, "filled"))));
+            }
+            "price" => {
+                ours += 1;
+                let fee = if num(l, "fee") > 0.0 { format!("，手续费 {} 份", g(num(l, "fee"))) } else { String::new() };
+                body.push(format!(
+                    "{at}  我们  成交价：均价 {}¢ × {} 份{fee}（Predict 的成交记录）",
+                    g(num(l, "avg") * 100.0),
+                    g(num(l, "filled"))
+                ));
             }
             "cancel" => {
                 ours += 1;

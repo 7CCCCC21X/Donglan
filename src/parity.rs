@@ -269,3 +269,84 @@ fn replay_matches_python() {
         assert_eq!(at_of(&case["head"], (c[0], c[1], c[2]), first, last), case["at"].as_i64().unwrap(), "{case}");
     }
 }
+
+/// Two JSON values the same to the last bit: every number the very f64, an object's keys in the same order.
+fn exact(a: &Value, b: &Value, path: &str) -> Result<(), String> {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+            if x == y { Ok(()) } else { Err(format!("{path}: {x:?} vs {y:?}")) }
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            let (kx, ky): (Vec<&String>, Vec<&String>) = (x.keys().collect(), y.keys().collect());
+            if kx != ky {
+                return Err(format!("{path}: keys {kx:?} vs {ky:?}"));
+            }
+            x.iter().try_for_each(|(k, v)| exact(v, &y[k], &format!("{path}.{k}")))
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            x.iter().zip(y).enumerate().try_for_each(|(i, (p, q))| exact(p, q, &format!("{path}[{i}]")))
+        }
+        _ if a == b => Ok(()),
+        _ => Err(format!("{path}: {a} vs {b}")),
+    }
+}
+
+/// The fills' real prices (tests/vectors/executions.json, made by the Python version): a wei amount, an order's execution
+/// out of match events and what its record takes from it — to the last bit; what the records then say of money.
+#[test]
+fn executions_match_python() {
+    use crate::predict::{Execution, order_execution, wei_units};
+    use crate::rules::{avg_price, book_execution, cost, course_part, filled, net, order_avg, order_net, pay_of, price_wanted, untold};
+    use crate::util::{jf, jopt_f};
+    use serde_json::json;
+    let v = vectors("executions.json");
+    for case in v["wei"].as_array().unwrap() {
+        assert_eq!(wei_units(Some(&case[0])), case[1].as_f64(), "{}", case[0]);
+    }
+    assert_eq!(wei_units(None), None);
+    let f = |x: &Value| x.as_f64().unwrap();
+    let count = |x: &Value| x.as_u64().unwrap() as usize;
+    let exec_of = |e: &Value| Execution {
+        shares: f(&e["shares"]),
+        value: f(&e["value"]),
+        fee_shares: f(&e["fee_shares"]),
+        fee_usdt: f(&e["fee_usdt"]),
+        fills: count(&e["fills"]),
+        unread: count(&e["unread"]),
+    };
+    let real = v["real"].as_array().unwrap();
+    for case in v["executions"].as_array().unwrap() {
+        // ("real": the events of the vector's own list, when it was made with one)
+        let rows = case["rows"].as_array().unwrap_or(real);
+        assert_eq!(order_execution(rows, case["hash"].as_str().unwrap()), exec_of(&case["out"]), "{}", case["name"]);
+    }
+    for case in v["books"].as_array().unwrap() {
+        let mut o = case["order"].as_object().unwrap().clone();
+        let stated = book_execution(&mut o, &exec_of(&case["exec"]));
+        assert_eq!(stated, case["stated"].as_bool().unwrap(), "{}", case["name"]);
+        if let Err(e) = exact(&Value::Object(o), &case["after"], "after") {
+            panic!("{}: {e}", case["name"]);
+        }
+    }
+    for case in v["orders"].as_array().unwrap() {
+        let o = case["order"].as_object().unwrap();
+        let got = json!({"net": jf(order_net(o)), "wanted": price_wanted(o), "untold": jf(untold(o)), "avg": jf(order_avg(o))});
+        let want = json!({"net": case["net"], "wanted": case["wanted"], "untold": case["untold"], "avg": case["avg"]});
+        if let Err(e) = exact(&got, &want, "order") {
+            panic!("{}: {e}", case["name"]);
+        }
+    }
+    for case in v["records"].as_array().unwrap() {
+        let rec = case["rec"].as_object().unwrap();
+        let (shares, spent, pnl) = course_part(rec);
+        let got = json!({"pay": jopt_f(pay_of(rec)), "net": jf(net(rec)), "cost": jf(cost(rec)), "filled": jf(filled(rec)),
+                         "avg": jf(avg_price(rec)), "course": [jf(shares), jf(spent), jopt_f(pnl)]});
+        let want = json!({"pay": case["pay"], "net": case["net"], "cost": case["cost"], "filled": case["filled"], "avg": case["avg"],
+                          "course": case["course"]});
+        // (sums of several orders: within a hair — Python's sum() carries its rounding along, a plain sum does not)
+        if let Err(e) = same(&got, &want, "record") {
+            panic!("{}: {e}", case["name"]);
+        }
+    }
+}

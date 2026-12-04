@@ -14,7 +14,7 @@ use futures_util::future::LocalBoxFuture;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::str::FromStr;
 use tokio::sync::{Mutex, Semaphore};
@@ -379,6 +379,12 @@ impl PredictApi {
         if let Some(b) = self.blocked.borrow_mut().get_mut(k) {
             *b = b.max(until);
         }
+    }
+
+    /// (the tests': every key's cooling over)
+    #[cfg(test)]
+    pub fn warm(&self) {
+        self.blocked.borrow_mut().iter_mut().for_each(|b| *b = 0.0);
     }
 
     /// One read through key ``k`` alone (a spare checked before it is needed): its round trip, ms — or why Predict refused it.
@@ -836,6 +842,33 @@ impl PredictApi {
             }
             _ => None,
         })
+    }
+
+    /// The match events some orders took part in (GET /orders/matches?orderHashes=…, public: the API key alone), newest
+    /// first: what each fill was really executed at. At most MATCH_HASHES hashes a read; the pages followed while Predict
+    /// names a next one, MATCH_PAGES at the most — the bool says whether more were left unread.
+    pub async fn matches(&self, hashes: &[String]) -> Res<(Vec<Value>, bool)> {
+        let named: Vec<String> = hashes.iter().filter(|h| !h.is_empty()).take(MATCH_HASHES).map(|h| quote(&h.to_lowercase())).collect();
+        if named.is_empty() {
+            return Ok((vec![], false));
+        }
+        let (mut rows, mut after) = (vec![], String::new());
+        for _ in 0..MATCH_PAGES {
+            let mut path = format!("/orders/matches?first=150&orderHashes={}", named.join(","));
+            if !after.is_empty() {
+                path += &format!("&after={}", quote(&after));
+            }
+            let answer = self.call("GET", &path, None, API_TIMEOUT, false, None).await?;
+            let Some(page) = answer.get("data").and_then(Value::as_array) else {
+                return Err(RemoteError::new("成交记录的应答里没有列表"));
+            };
+            rows.extend(page.iter().cloned());
+            after = answer.get("cursor").filter(|c| truthy(c)).map(py_str).unwrap_or_default();
+            if after.is_empty() || page.is_empty() {
+                return Ok((rows, false));
+            }
+        }
+        Ok((rows, true))
     }
 
     /// A window's market by its category (GET /categories/<slug>), then its details unless the category's own market object
@@ -1339,30 +1372,99 @@ pub fn order_final(row: &Obj, ordered_shares: f64) -> bool {
     ordered_shares > 0.0 && got >= ordered_shares - 1e-9
 }
 
-pub fn order_price(row: &Obj) -> Option<f64> {
-    for key in ["averagePrice", "avgPrice", "priceFilled", "filledPrice", "executedPrice", "averageFillPrice"] {
-        let Some(value) = row.get(key) else { continue };
-        match value {
-            Value::Null => continue,
-            Value::String(s) if s.is_empty() || s == "0" => continue,
-            Value::Number(n) if n.as_f64() == Some(0.0) => continue,
-            Value::Bool(false) => continue,
-            _ => {}
+/// How many pages of match events one read follows (150 events a page: an order's fills are a handful).
+pub const MATCH_PAGES: usize = 4;
+/// The order hashes one read of the match events may name (Predict's own limit).
+pub const MATCH_HASHES: usize = 25;
+
+/// What Predict's match events say of one order's fills.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Execution {
+    /// the shares the events account for (as bought: before the fee)
+    pub shares: f64,
+    /// what they cost in USDT: each fill at the price it was executed at
+    pub value: f64,
+    /// Predict's fee on them taken in shares (a buy's: out of the shares bought) …
+    pub fee_shares: f64,
+    /// … and taken in USDT (a sell's)
+    pub fee_usdt: f64,
+    /// the fills counted
+    pub fills: usize,
+    /// fills of the order that did not read (no amount, no price, a price outside 0..1): the sums are not the whole of it
+    pub unread: usize,
+}
+
+/// A wei amount — a string of digits, or a whole number written out in digits — in units (÷ 10^18); None for anything else
+/// (nothing, a fraction, a sign, an exponent: not an amount as Predict writes one).
+pub fn wei_units(v: Option<&Value>) -> Option<f64> {
+    let text = match v? {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    if text.is_empty() || text.len() > 38 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u128 = text.parse().ok()?;
+    Some(n as f64 / 1e18)
+}
+
+/// One order's execution out of match events (PredictApi::matches): its fills summed, as taker — each event's own
+/// ``taker`` amount at its price, which is the makers' prices as the taker pays them (a buy under its limit costs what the
+/// sellers asked) — and as maker (a resting order taken: at its own price, no fee). An event read twice counts once; the
+/// other orders' fills in the same events are not this order's.
+pub fn order_execution(rows: &[Value], hash: &str) -> Execution {
+    let want = hash.trim().to_lowercase();
+    let mut out = Execution::default();
+    if want.is_empty() {
+        return out;
+    }
+    let text = |v: Option<&Value>| v.map(py_str).unwrap_or_default();
+    let hash_of = |party: &Value| text(party.get("hash")).trim().to_lowercase();
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    for row in rows {
+        let Some(event) = row.as_object() else { continue };
+        let parties: Vec<&Value> =
+            event.get("taker").into_iter().chain(event.arr("makers").iter()).filter(|p| p.is_object() && hash_of(p) == want).collect();
+        if parties.is_empty() {
+            continue;
         }
-        let Some(mut price) = dec_of(value) else { continue };
-        if price > Decimal::ONE {
-            // a price over a dollar is one in wei — at 1e12 and up (a millionth of a dollar); between, it is in no unit read
-            // here (cents?): not taken, never shrunk into a price of almost nothing
-            if price < Decimal::from(1_000_000_000_000u64) {
+        // (the same event from two pages, or named twice by Predict: by its transaction, its time, its taker and its size)
+        let taker = event.get("taker");
+        let key = vec![
+            text(event.get("transactionHash")),
+            text(event.get("settlementId")),
+            text(event.get("executedAt")),
+            taker.map(hash_of).unwrap_or_default(),
+            text(event.get("amountFilled")),
+            text(event.get("priceExecuted")),
+        ];
+        if !seen.insert(key) {
+            continue;
+        }
+        for party in parties {
+            let (amount, price) = (wei_units(party.get("amount")), wei_units(party.get("price")));
+            let (Some(amount), Some(price)) = (amount, price) else {
+                out.unread += 1;
+                continue;
+            };
+            if amount <= 0.0 || price <= 0.0 || price > 1.0 {
+                out.unread += 1;
                 continue;
             }
-            price /= Decimal::from_str("1000000000000000000").unwrap_or(Decimal::ONE);
-        }
-        if price > Decimal::ZERO && price <= Decimal::ONE {
-            return price.to_string().parse().ok();
+            out.shares += amount;
+            out.value += amount * price;
+            out.fills += 1;
+            let fee = party.get("fee").filter(|f| f.is_object());
+            let paid = fee.and_then(|f| wei_units(f.get("amount"))).unwrap_or(0.0);
+            if fee.is_some_and(|f| text(f.get("type")).trim().to_uppercase() == "COLLATERAL") {
+                out.fee_usdt += paid;
+            } else {
+                out.fee_shares += paid;
+            }
         }
     }
-    None
+    out
 }
 
 // --- BNB chain (JSON-RPC): the balance, the allowance, the account's owner ---------------------------------------------------
@@ -1518,13 +1620,6 @@ mod tests {
         assert!(!order_final(&row, 50.0));
         let row: Obj = serde_json::from_value(json!({"status": "unknown", "amount": "50", "amountFilled": "50"})).unwrap();
         assert!(order_final(&row, 50.0));
-        let row: Obj = serde_json::from_value(json!({"averagePrice": "580000000000000000"})).unwrap();
-        assert_eq!(order_price(&row), Some(0.58));
-        // a price in no unit read here (58: cents?) is not taken, never 5.8e-17; the next field is
-        let row: Obj = serde_json::from_value(json!({"averagePrice": "58", "avgPrice": "0.57"})).unwrap();
-        assert_eq!(order_price(&row), Some(0.57));
-        let row: Obj = serde_json::from_value(json!({"averagePrice": 58})).unwrap();
-        assert_eq!(order_price(&row), None);
         // shares written with fractions: read as they are, from amountFilled or else filled
         let row: Obj = serde_json::from_value(json!({"status": "OPEN", "amount": "20.0", "filled": "12.5"})).unwrap();
         assert_eq!(order_fill(&row, 20.0).0, 12.5);

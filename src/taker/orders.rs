@@ -1,9 +1,11 @@
 //! The orders after their answer: followed to Predict's final word (their rest withdrawn, the late fills taken), withdrawn at a
 //! pause or a stop; and the windows settled on Predict's result.
 use super::*;
-use crate::predict::{DOWN_WORDS, Resolution, UP_WORDS, order_fill, order_final, order_price, predict_resolution, won_index_set};
-use crate::rules::{cost, filled, in_flight, net};
-use crate::util::{DUST, g, round_to};
+use crate::predict::{
+    DOWN_WORDS, MATCH_HASHES, Resolution, UP_WORDS, order_execution, order_fill, order_final, predict_resolution, won_index_set,
+};
+use crate::rules::{book_execution, cost, filled, in_flight, net, order_avg, pay_of, price_wanted, untold};
+use crate::util::{DUST, Res, g, round_to};
 
 /// The orders due a read, read (one by one: the answers are small, the key's budget is not).
 pub async fn follow(me: &Me) {
@@ -339,45 +341,263 @@ pub async fn withdraw_all(me: &Me, why: &str) -> String {
     format!("规则吃单：{}。", parts.join("；"))
 }
 
+/// What Predict's record of an order says it has filled, taken: the shares (their price is not in that record — it is read
+/// from the match events right after, orders::executions, and the fill told then).
 pub fn take_fills(t: &mut Taker, key: &str, hash: &str, row: &Obj) {
-    let (rule_key, name, side) = {
-        let Some(rec) = t.recs.get(key) else { return };
-        (rec.s("rule"), rec.s("name"), rec.s("side"))
-    };
     let now = t.now();
     if let (Some(recorder), Some(rec), Some(o)) = (&t.recorder, t.recs.get(key), t.order_of(key, hash)) {
-        // (for the recording: the order as Predict states it now — written when it changed)
+        // (for the recording: the order as Predict states it now — written when it changed; its average once the match
+        // events gave it)
         let (stated, status) = order_fill(row, o.f("shares"));
-        recorder.status(&rec.s("market_id"), crate::util::now_ms(), hash, &status, stated, order_price(row));
+        let avg = o.is_true("avg_stated").then(|| o.f("avg"));
+        recorder.status(&rec.s("market_id"), crate::util::now_ms(), hash, &status, stated, avg);
     }
     let Some(o) = t.order_mut(key, hash) else { return };
     let (shares, _) = order_fill(row, o.f("shares"));
-    if let Some(price) = order_price(row) {
-        o.insert("avg".into(), jf(price));
-        o.insert("avg_stated".into(), json!(true));
-    }
     let before = o.f("filled");
     if shares > before + DUST {
+        if o.none("told") {
+            // (what an earlier version told as it came — at the order's limit, so what that came to is kept beside it)
+            o.insert("told".into(), jf(before));
+            if before > DUST {
+                o.insert("told_cost".into(), jf(round_to(before * order_avg(o), 6)));
+            }
+        }
+        if o.f("avg") != 0.0 && before > DUST {
+            // more of an order whose earlier fills have their price: the new shares at the limit until theirs is read
+            let blended = (before * o.f("avg") + (shares - before) * o.f("limit")) / shares;
+            o.insert("avg".into(), jf(round_to(blended, 12)));
+        }
         o.insert("filled".into(), jf(shares));
         o.insert("filled_ms".into(), json!(now)); // (the balance read before this cannot have seen it)
-        let avg = if o.f("avg") != 0.0 { o.f("avg") } else { o.f("limit") };
-        let live = o.t("live");
-        let (total, limit) = (o.f("shares"), o.f("limit"));
+        o.insert("avg_stated".into(), json!(false));
+        for k in ["exec_gave_up", "exec_error"] {
+            o.shift_remove(k);
+        }
+        o.insert("exec_ms".into(), json!(now)); // (its price asked of the match events at once)
+        o.insert("exec_since".into(), json!(now));
+        o.insert("exec_tries".into(), json!(0));
         t.balance_ms = 0; // (the balance read again at once: the fill spent it)
+        t.pricing.insert((key.to_string(), hash.to_string()));
+    }
+}
+
+/// The fills' real prices. Predict's record of an order states the shares filled, not what they cost: that is in its match
+/// events, read here for every real order with fills they have not accounted for yet — the moment a fill is seen, then
+/// again while they are short of it (EXEC_RETRY_MS on, doubling) — MATCH_HASHES orders a read, the newest fills first, one
+/// read a turn. A record already settled has its P&L worked out again at the prices read; then the fills are told, and the
+/// ones told at another price before summed up in one line.
+pub async fn executions(me: &Me) {
+    let (api, due, more) = {
+        let mut t = me.borrow_mut();
+        if t.pricing.is_empty() {
+            tell_repriced(&mut t);
+            return;
+        }
+        let now = t.now();
+        let mut due: Vec<(i64, String, String)> = vec![];
+        for (key, hash) in &t.pricing {
+            let Some(o) = t.order_of(key, hash) else { continue };
+            if price_wanted(o) && (o.none("exec_ms") || now >= o.i("exec_ms")) {
+                due.push((o.i("filled_ms"), key.clone(), hash.clone()));
+            }
+        }
+        due.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (&a.1, &a.2).cmp(&(&b.1, &b.2))));
+        // (more due than this read takes — or none taken while the key cools: the correction is told once, not by halves)
+        let cooling = t.cooling() > 0.0;
+        let more = if cooling { !due.is_empty() } else { due.len() > MATCH_HASHES };
+        if cooling {
+            due.clear();
+        }
+        due.truncate(MATCH_HASHES);
+        if !due.is_empty() {
+            t.reads += 1;
+        }
+        (t.api.clone(), due, more)
+    };
+    if !due.is_empty() {
+        let hashes: Vec<String> = due.iter().map(|d| d.2.clone()).collect();
+        let read = api.matches(&hashes).await.map(|(rows, _)| rows);
+        let mut t = me.borrow_mut();
+        let now = t.now();
+        for (_, key, hash) in &due {
+            price_order(&mut t, key, hash, &read, now);
+            t.save_key(key);
+        }
+    }
+    let mut t = me.borrow_mut();
+    tell_fills(&mut t);
+    if !more {
+        tell_repriced(&mut t);
+    }
+    // (priced — or given up on —, or its record gone: nothing left to do for it; a fill is kept from being told above only
+    // while its price is being read)
+    let left = |o: Option<&Obj>| o.is_some_and(price_wanted);
+    let done: Vec<(String, String)> = t.pricing.iter().filter(|(key, hash)| !left(t.order_of(key, hash))).cloned().collect();
+    for entry in &done {
+        t.pricing.remove(entry);
+    }
+}
+
+/// One order's fills priced from a read of the match events (or the read's failure noted), the next read set, a settled
+/// record's P&L worked out again. The order is one whose price is wanted (`executions`).
+pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>, now: i64) {
+    let Some(o) = t.order_mut(key, hash) else { return };
+    let (before, filled_now) = (order_avg(o), o.f("filled"));
+    let since = if o.t("exec_since") { o.i("exec_since") } else { now };
+    let tries = o.i("exec_tries") + 1;
+    o.insert("exec_since".into(), json!(since));
+    o.insert("exec_tries".into(), json!(tries));
+    let stated = match read {
+        Err(error) => {
+            o.insert("exec_error".into(), json!(clean(error)));
+            false
+        }
+        Ok(rows) => {
+            let exec = order_execution(rows, hash);
+            o.shift_remove("exec_error");
+            let stated = book_execution(o, &exec);
+            if !stated && !o.t("exec_error") {
+                let why = if exec.unread > 0 {
+                    "Predict 的成交记录里有一笔读不懂"
+                } else if exec.shares <= DUST {
+                    "Predict 的成交记录里还没有这张单"
+                } else {
+                    "Predict 的成交记录还没有这张单的全部成交"
+                };
+                o.insert("exec_error".into(), json!(why));
+            }
+            stated
+        }
+    };
+    let priced = stated.then(|| (o.f("filled"), o.f("avg"), o.f("fee")));
+    if stated {
+        o.insert("exec_ms".into(), json!(0));
+    } else if read.is_ok() && now - since >= EXEC_GIVE_UP_MS {
+        // (Predict answered, and a day after the first try its events are still short of the fills: they will not come — a
+        // read that failed says nothing of them, and is tried again however long it has been)
+        o.insert("exec_gave_up".into(), json!(true));
+        o.insert("exec_ms".into(), json!(0));
+    } else {
+        let wait = EXEC_RETRY_MS.saturating_mul(1 << (tries - 1).clamp(0, 20)).min(EXEC_RETRY_MAX_MS);
+        o.insert("exec_ms".into(), json!(now + wait));
+    }
+    let after = order_avg(o);
+    let mut fixed = None;
+    if stated {
+        // told before at another price — by a version that booked every fill at the order's limit (it kept no count of what
+        // it told), or at the limit for want of the price: what that came to, and what it comes to now
+        let soft = if o.none("told") {
+            Some((filled_now, filled_now * before))
+        } else if !o.none("told_cost") {
+            Some((o.f("told"), o.f("told_cost")))
+        } else {
+            None
+        };
+        if o.none("told") {
+            o.insert("told".into(), jf(filled_now));
+        }
+        o.shift_remove("told_cost");
+        fixed = soft.filter(|(shares, was)| *shares > DUST && (was - shares * after).abs() > DUST).map(|(s, was)| (was, s * after));
+    }
+    if let (Some((shares, avg, fee)), Some(recorder), Some(rec)) = (priced, &t.recorder, t.recs.get(key)) {
+        // (for the recording: what the fills really cost, the moment Predict's match events gave it)
+        let fields = json!({"filled": shares, "avg": avg, "fee": fee});
+        recorder.order(&rec.s("market_id"), "price", crate::util::now_ms(), hash, fields);
+    }
+    if let Some((was, is)) = fixed {
+        t.repriced.orders += 1;
+        t.repriced.before += was;
+        t.repriced.after += is;
+    }
+    if stated || after != before {
+        // the record's P&L, when it is settled already, at the prices — and the fee — as they now stand
+        let Some(rec) = t.recs.get_mut(key) else { return };
+        if let Some(pay) = pay_of(rec) {
+            let (old, new) = (rec.f("pnl"), round_to(net(rec) * pay - cost(rec), 6));
+            if new != old {
+                rec.insert("pnl".into(), jf(new));
+                t.repriced.pnl += new - old;
+                t.pnl_epoch += 1;
+            }
+        }
+    }
+}
+
+/// The fills not told yet, told: at the price Predict's match events gave — or, that price not read FILL_TELL_MS after the
+/// fill was seen, at the order's limit, and said to be.
+pub fn tell_fills(t: &mut Taker) {
+    let now = t.now();
+    let waiting: Vec<(String, String)> = t.pricing.iter().cloned().collect();
+    for (key, hash) in waiting {
+        let Some(rec) = t.recs.get(&key) else { continue };
+        let (rule_key, name, side) = (rec.s("rule"), rec.s("name"), rec.s("side"));
+        let Some(o) = t.order_mut(&key, &hash) else { continue };
+        let fresh = untold(o);
+        if fresh <= DUST {
+            continue;
+        }
+        let stated = o.is_true("avg_stated");
+        if !stated && now - o.i("filled_ms") < FILL_TELL_MS {
+            continue; // (its price is being read: told with it in a moment)
+        }
+        let (shares, total, limit, live, avg) = (o.f("filled"), o.f("shares"), o.f("limit"), o.t("live"), order_avg(o));
+        // (not stated: at the limit, and said to be — for now, or for good when its price was given up on before it was told)
+        let note = if stated {
+            ""
+        } else if o.t("exec_gave_up") {
+            "；Predict 的成交记录里一直没有这张单的全部成交，按限价记"
+        } else {
+            "；实际成交价还没从 Predict 读全，没读到的部分先按限价记，读到后更正"
+        };
+        let first = o.f("told") <= DUST;
+        o.insert("told".into(), jf(shares));
+        if !stated {
+            // (what it is told to have cost, kept for the day its price is read: the correction is the difference)
+            o.insert("told_cost".into(), jf(round_to(shares * avg, 6)));
+        }
+        t.save_key(&key);
         let rule = rule_of(&rule_key);
+        let word = rule.map(|r| r.word().to_string()).unwrap_or(side);
+        let bought = if first {
+            format!("{:.1}¢ × {} 份（累计 {}/{}", avg * 100.0, g(fresh), g(shares), g(total))
+        } else {
+            format!("再成交 {} 份（这张单累计 {}/{}，均价 {:.1}¢", g(fresh), g(shares), g(total), avg * 100.0)
+        };
         t.notify(&format!(
-            "🎯 规则吃单{}成交：{name} 买{} {:.1}¢ × {} 份（累计 {}/{}；{}{} ≤{}¢）",
+            "🎯 规则吃单{}成交：{name} 买{word} {bought}；{}{} ≤{}¢{note}）",
             if live { "·盘中" } else { "" },
-            rule.map(|r| r.word().to_string()).unwrap_or(side),
-            avg * 100.0,
-            g(shares - before),
-            g(shares),
-            g(total),
             rule.map(|r| r.name).unwrap_or(""),
             if live { "盘中" } else { "" },
             (limit * 100.0).round() as i64
         ));
     }
+}
+
+/// The fills told at one price and booked at another since (Predict's match events read later, or for the first time: the
+/// records of a version that booked every fill at the order's limit), in one line.
+pub fn tell_repriced(t: &mut Taker) {
+    let fixed = std::mem::take(&mut t.repriced);
+    if fixed.orders == 0 && fixed.pnl == 0.0 {
+        return;
+    }
+    if (fixed.before - fixed.after).abs() < 0.005 {
+        // (the prices came to what was told: the fee alone was another — a fill taken while the order rested pays none)
+        if fixed.pnl.abs() >= 0.005 {
+            t.notify(&format!(
+                "🧾 规则吃单记账更正：手续费按 Predict 的成交记录改成了实际收的，已结算的盈亏相应改了 {}",
+                money(fixed.pnl)
+            ));
+        }
+        return;
+    }
+    t.notify(&format!(
+        "🧾 规则吃单记账更正：{} 张单的成交价按 Predict 的成交记录改成了实际成交价（之前按限价记的），成本 ${} → ${}{}",
+        fixed.orders,
+        crate::util::comma(fixed.before, 2),
+        crate::util::comma(fixed.after, 2),
+        if fixed.pnl.abs() >= 0.005 { format!("；已结算的盈亏相应改了 {}", money(fixed.pnl)) } else { String::new() }
+    ));
 }
 
 /// How often a window's settlement is read: every minute at first; still unsettled an hour past its end, every ten minutes;

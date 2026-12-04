@@ -93,6 +93,34 @@ pub struct FakePredict {
     pub chain_slip: RefCell<Option<Value>>,
     /// the sign-in refused with this (Predict's auth down a moment)
     pub auth_error: RefCell<Option<String>>,
+    /// GET /orders/matches: "" an event for each order named that has fills — the whole of them at ``exec_price``, the
+    /// taker's fee in shares at ``match_fee_bps``; "none" no event yet; "half" half of each order's fills; "error" the read
+    /// fails
+    pub match_mode: Cell<&'static str>,
+    /// the price (wei) the fills were executed at; 0: each order's own limit
+    pub exec_price: Cell<u128>,
+    pub match_fee_bps: Cell<u128>,
+    /// the events to answer with instead, as they stand
+    pub match_rows: RefCell<Option<Vec<Value>>>,
+    /// whole answers to give instead, page by page: the first to a request that names no cursor, then the one after the
+    /// page whose ``cursor`` the request names
+    pub match_pages: RefCell<Vec<Value>>,
+    /// each order's limit (its pricePerShare, wei) by its hash
+    pub limits: RefCell<HashMap<String, u128>>,
+}
+
+/// A match event as Predict states one: ``shares`` (wei) of the order ``hash`` bought as the taker at ``price`` (wei) from one
+/// maker, the taker's fee taken in shares at ``bps``.
+pub fn match_event(hash: &str, shares: u128, price: u128, bps: u128) -> Value {
+    // (rate × min(p, 1 − p) a share, taken in shares: ÷ p)
+    let fee = if price > 0 { (shares as f64 * bps as f64 / 10_000.0 * price.min(WEI - price) as f64 / price as f64) as u128 } else { 0 };
+    let party = |hash: &str, quote: &str, fee: u128| {
+        json!({"quoteType": quote, "amount": shares.to_string(), "price": price.to_string(), "signer": "0xsigner", "hash": hash,
+               "outcome": {"name": "Up", "indexSet": 1, "onChainId": TOKEN_UP}, "fee": {"amount": fee.to_string(), "type": "SHARES"}})
+    };
+    json!({"market": {"id": 77001}, "taker": party(hash, "Bid", fee), "makers": [party("0xmaker", "Ask", 0)],
+           "amountFilled": shares.to_string(), "priceExecuted": price.to_string(), "transactionHash": format!("0xtx{hash}{shares}"),
+           "settlementId": format!("s{hash}{shares}"), "executedAt": "2026-12-04T00:06:46.000Z"})
 }
 
 impl FakePredict {
@@ -101,6 +129,7 @@ impl FakePredict {
         *f.empty_order_answer.borrow_mut() = "HTTP 400: order is invalid".into();
         f.chain_usdt.set(1000 * crate::wallet::WEI);
         f.chain_allowed.set(u128::MAX);
+        f.match_fee_bps.set(200);
         Rc::new(f)
     }
 
@@ -181,6 +210,8 @@ impl FakePredict {
             let row = json!({"id": oid, "status": status, "amount": shares.to_string(),
                              "amountFilled": filled.to_string(), "order": {"hash": hash}});
             self.orders.borrow_mut().insert(hash.clone(), row.as_object().cloned().unwrap_or_default());
+            let limit: u128 = body["data"]["pricePerShare"].as_str().unwrap_or("0").parse().unwrap_or(0);
+            self.limits.borrow_mut().insert(hash.clone(), limit);
             return Self::ok(json!({"orderId": oid, "orderHash": hash}));
         }
         if path == "/orders/remove" {
@@ -206,6 +237,35 @@ impl FakePredict {
                 return Self::ok(json!({"removed": [], "noop": []}));
             }
             return Self::ok(json!({"removed": ids, "noop": []}));
+        }
+        if let (Some(query), "GET") = (path.strip_prefix("/orders/matches"), method) {
+            let mode = self.match_mode.get();
+            if mode == "error" {
+                return Err(RemoteError::new("HTTP 503: matches unavailable"));
+            }
+            let pages = self.match_pages.borrow();
+            if !pages.is_empty() {
+                let after = query.split(['?', '&']).find_map(|part| part.strip_prefix("after=")).unwrap_or("");
+                let named = |p: &Value| crate::predict::quote(&crate::util::py_str(&p["cursor"])) == after;
+                let at = if after.is_empty() { 0 } else { pages.iter().position(named).map(|i| i + 1).unwrap_or(pages.len()) };
+                return Ok(serde_json::to_vec(pages.get(at).unwrap_or(&json!({"success": true, "data": []}))).unwrap_or_default());
+            }
+            if let Some(rows) = self.match_rows.borrow().as_ref() {
+                return Self::ok(json!(rows));
+            }
+            let named = query.split(['?', '&']).find_map(|part| part.strip_prefix("orderHashes=")).unwrap_or("");
+            let mut rows = vec![];
+            for hash in named.split(',').map(str::to_lowercase) {
+                let filled: u128 = self.orders.borrow().get(&hash).map(|row| row.s("amountFilled").parse().unwrap_or(0)).unwrap_or(0);
+                let filled = if mode == "half" { filled / 2 } else { filled };
+                if filled == 0 || mode == "none" {
+                    continue;
+                }
+                let limit = self.limits.borrow().get(&hash).copied().unwrap_or(0);
+                let price = if self.exec_price.get() > 0 { self.exec_price.get() } else { limit };
+                rows.push(match_event(&hash, filled, price, self.match_fee_bps.get()));
+            }
+            return Self::ok(json!(rows));
         }
         if let Some(hash) = path.strip_prefix("/orders/") {
             match self.order_reads.borrow_mut().pop_front().unwrap_or("") {
@@ -3542,7 +3602,8 @@ fn the_books_and_our_orders_are_recorded_as_they_happen_never_on_an_order_s_way(
         let lines = crate::replay::read(&file);
         let statuses: Vec<&Value> = lines.iter().filter(|l| l["e"] == "status").collect();
         assert_eq!(statuses.len(), 1, "{statuses:?}");
-        assert!(statuses[0]["status"] == json!("OPEN") && statuses[0]["filled"] == json!(30.0) && statuses[0]["avg"] == json!(0.55));
+        // (the record's own word of a price is not taken: what the fills cost is in the match events — a line of its own)
+        assert!(statuses[0]["status"] == json!("OPEN") && statuses[0]["filled"] == json!(30.0) && statuses[0].get("avg").is_none());
         let heads: Vec<i64> = lines.iter().filter(|l| l["e"] == "window").map(|l| l["limit"].as_i64().unwrap()).collect();
         assert_eq!(heads, [58, 61]);
         // the self-check says it is on, and how much it took this run — and what did not get to the disk: a line that could
@@ -3574,19 +3635,28 @@ fn a_fill_and_a_withdrawal_are_recorded_and_a_window_over_is_recorded_no_more() 
         r.advance(taker::FILL_READ_MS);
         orders::follow(&r.me).await;
         assert_eq!((r.order(0).f("filled"), r.order(0).state()), (30.0, "cancelling"));
+        // what the fills cost — Predict's match events, read once the fill is seen (the sellers had asked 55¢): a line of its own
+        r.api.exec_price.set(55 * WEI / 100);
+        orders::executions(&r.me).await;
         let rec = r.me.borrow().recorder.clone().unwrap();
         assert!(rec.flush(5.0));
         let file = dir.join("books").join(format!("{}.jsonl", slug_of(start())));
         let lines = crate::replay::read(&file);
         let of = |e: &str| lines.iter().filter(|l| l["e"] == e).cloned().collect::<Vec<Value>>();
-        let (statuses, cancels) = (of("status"), of("cancel"));
-        assert_eq!((statuses.len(), cancels.len()), (1, 1), "{lines:?}");
+        let (statuses, cancels, prices) = (of("status"), of("cancel"), of("price"));
+        assert_eq!((statuses.len(), cancels.len(), prices.len()), (1, 1, 1), "{lines:?}");
         let hash = json!(r.order(0).s("hash"));
         assert!(statuses[0]["hash"] == hash && statuses[0]["filled"] == json!(30.0), "{}", statuses[0]);
         assert!(cancels[0]["hash"] == hash && cancels[0]["id"] == json!("id1"), "{}", cancels[0]);
         assert!(statuses[0]["t"].as_i64() <= cancels[0]["t"].as_i64(), "the fill read, then the withdrawal");
+        assert!(prices[0]["hash"] == hash && prices[0]["filled"] == json!(30.0) && prices[0]["avg"] == json!(0.55), "{}", prices[0]);
+        assert!((prices[0]["fee"].as_f64().unwrap() - 30.0 * 0.02 * 0.45 / 0.55).abs() < 1e-9, "{}", prices[0]);
+        assert!(cancels[0]["t"].as_i64() <= prices[0]["t"].as_i64(), "the price read after the fill was seen");
         let text = crate::replay::timeline(&lines, &crate::replay::Opts { all: true, ..Default::default() });
         assert!(text.contains("我们  订单状态：") && text.contains("成交 30 份") && text.contains("我们  撤单：第 1 次请求"), "{text}");
+        assert!(text.contains("我们  成交价：均价 55¢ × 30 份，手续费 0.490909 份（Predict 的成交记录）"), "{text}");
+        // (a price not stated yet writes no line: the line is Predict's word, never the limit's)
+        assert_eq!(text.matches("成交价").count(), 1, "{text}");
         // 15 seconds to its start the window is followed no more: what still comes of its market is not written down
         r.clock.set(start() - taker::STOP_MS + 1);
         {
@@ -3848,4 +3918,778 @@ fn replay_lists_the_recordings_and_prints_a_window_from_its_file() {
     std::fs::write(books.join("a-day-before.jsonl"), format!("{head}\n")).unwrap();
     let (_, list) = crate::replay::run(Some(&books), &[]);
     assert!(list.find(&slug_of(start())).unwrap() < list.find("a-day-before").unwrap(), "{list}");
+}
+
+// --- the fills' real prices: Predict's match events ---------------------------------------------------------------------
+/// A Telegram that keeps what the taker tells it.
+fn notices(r: &Rig) -> (Rc<FakeTelegram>, Rc<crate::telegram::Telegram>) {
+    let fake = FakeTelegram::new(|_| Ok(br#"{"ok":true,"result":true}"#.to_vec()));
+    let tg = Rc::new(crate::telegram::Telegram::new("111:notices", &[], 42, true, true, "222:x", fake.clone()));
+    r.me.borrow_mut().telegram = Some(tg.clone());
+    (fake, tg)
+}
+
+/// The notices told so far that have ``word`` in them.
+async fn told(fake: &FakeTelegram, tg: &crate::telegram::Telegram, word: &str) -> Vec<String> {
+    tg.drain(1.0).await;
+    let calls = fake.calls.borrow();
+    let texts = calls.iter().filter(|(m, _)| m == "sendMessage").map(|(_, b)| b["text"].as_str().unwrap_or("").to_string());
+    texts.filter(|t| t.contains(word)).collect()
+}
+
+fn match_reads(r: &Rig) -> usize {
+    r.api.calls.borrow().iter().filter(|c| c.starts_with("GET /orders/matches")).count()
+}
+
+/// An order filled ``shares`` as it lands (the offer at 55¢, the rule's limit 58¢), its fill read.
+async fn filled_rig(shares: f64, pairs: &[(&str, &str)]) -> (Rig, Rc<FakeTelegram>, Rc<crate::telegram::Telegram>) {
+    let r = rig(start() - 3_600_000, pairs);
+    let (fake, tg) = notices(&r);
+    r.found().await;
+    r.api.fill_on_create.set(shares);
+    r.push(MID, book(&[("0.55", "100")], &[]));
+    r.sends().await;
+    r.advance(taker::FILL_READ_MS);
+    orders::follow(&r.me).await;
+    (r, fake, tg)
+}
+
+#[test]
+fn a_fill_is_booked_and_told_at_the_price_it_was_executed_at() {
+    run(async {
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.exec_price.set(55 * WEI / 100); // the sellers asked 55¢: the order's 58¢ is only its limit
+        // the fill is seen, its price not yet: nothing told, and booked at the limit meanwhile
+        let o = r.order(0);
+        assert_eq!((o.f("filled"), o.is_true("avg_stated"), crate::rules::order_avg(&o), o.i("exec_ms")), (30.0, false, 0.58, r.clock.get()));
+        assert!(told(&fake, &tg, "成交").await.is_empty());
+        assert_eq!(match_reads(&r), 0);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!(r.api.calls.borrow().last().unwrap(), &format!("GET /orders/matches?first=150&orderHashes={}", o.s("hash")));
+        assert_eq!((o.f("avg"), o.is_true("avg_stated"), o.i("exec_ms"), o.i("exec_tries")), (0.55, true, 0, 1));
+        let fee = 30.0 * 0.02 * 0.45 / 0.55; // (2% of min(p, 1 − p) a share, taken in shares)
+        assert!((o.f("fee") - fee).abs() < 1e-9 && !o.has("exec_error") && o.f("told") == 30.0 && !o.has("told_cost"), "{o:?}");
+        let fills = told(&fake, &tg, "成交").await;
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert!(fills[0].contains("规则吃单成交：") && fills[0].contains("买涨 55.0¢ × 30 份（累计 30/50；黄金休市 4 档 ≤58¢）"), "{}", fills[0]);
+        // told once, read once: nothing left to do for it
+        orders::executions(&r.me).await;
+        assert_eq!((told(&fake, &tg, "成交").await.len(), match_reads(&r)), (1, 1));
+        assert!(r.me.borrow().pricing.is_empty() && told(&fake, &tg, "记账更正").await.is_empty());
+        {
+            let t = r.me.borrow();
+            let rec = t.record(&slug_of(start()), Some("on")).unwrap();
+            assert!((crate::rules::cost(rec) - 16.5).abs() < 1e-9 && (crate::rules::net(rec) - (30.0 - fee)).abs() < 1e-9);
+            assert!((crate::rules::avg_price(rec) - 0.55).abs() < 1e-12);
+        }
+        // the rest withdrawn, the order final: the money it took is what the fills cost — $16.50, not 30 × 58¢
+        r.advance(1_000);
+        orders::follow(&r.me).await;
+        r.advance(taker::LATE_FILL_MS);
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).state(), "final");
+        {
+            let t = r.me.borrow();
+            assert!((t.usd(None).unwrap() - (1000.0 - 16.5)).abs() < 1e-9, "{:?}", t.usd(None));
+            let spent = crate::rules::spent_on(t.recs.values(), &day_of(t.now()), "on");
+            assert!((spent - 16.5).abs() < 1e-9 && (crate::rules::open_cost(&t.recs) - 16.5).abs() < 1e-9, "{spent}");
+        }
+        // settled on Predict's result: the shares kept (the fee as Predict took it) less what they cost
+        r.api.markets.borrow_mut().get_mut(MID).unwrap()["outcomes"][0]["status"] = json!("WON");
+        r.clock.set(start() + 15 * 60_000 + taker::SETTLE_AFTER_MS);
+        orders::settle(&r.me).await;
+        let pnl = r.me.borrow().record(&slug_of(start()), Some("on")).unwrap().f("pnl");
+        assert!((pnl - (30.0 - fee - 16.5)).abs() < 1e-6, "{pnl}");
+        // the self-check: every fill's price is Predict's own
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("✅ 记账：1 张有成交的单，成交价都按 Predict 的成交记录核对过"), "{text}");
+    });
+}
+
+#[test]
+fn a_fill_whose_price_is_not_read_yet_is_booked_at_the_limit_and_corrected_when_it_is() {
+    run(async {
+        let (r, fake, tg) = filled_rig(50.0, &[]).await;
+        r.api.match_mode.set("none"); // Predict's match events lag its record of the order
+        let seen = r.clock.get();
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((match_reads(&r), o.is_true("avg_stated"), o.i("exec_tries"), o.i("exec_ms")), (1, false, 1, seen + taker::EXEC_RETRY_MS));
+        assert_eq!(o.s("exec_error"), "Predict 的成交记录里还没有这张单");
+        assert_eq!(crate::rules::order_avg(&o), 0.58);
+        assert!(told(&fake, &tg, "成交").await.is_empty(), "its price is being read: not told at a price that may be wrong");
+        // not asked again before its time; then again, each wait twice the last
+        r.advance(taker::EXEC_RETRY_MS - 1);
+        orders::executions(&r.me).await;
+        assert_eq!(match_reads(&r), 1);
+        r.advance(1);
+        orders::executions(&r.me).await;
+        assert_eq!((match_reads(&r), r.order(0).i("exec_ms")), (2, seen + 3 * taker::EXEC_RETRY_MS));
+        assert!(told(&fake, &tg, "成交").await.is_empty());
+        // FILL_TELL_MS after the fill was seen and still no price: told at the limit, and said to be
+        r.clock.set(seen + taker::FILL_TELL_MS - 1);
+        orders::executions(&r.me).await;
+        assert!(told(&fake, &tg, "成交").await.is_empty());
+        r.clock.set(seen + taker::FILL_TELL_MS);
+        orders::executions(&r.me).await;
+        let fills = told(&fake, &tg, "成交").await;
+        assert_eq!((fills.len(), match_reads(&r)), (1, 3), "{fills:?}");
+        assert!(fills[0].contains("买涨 58.0¢ × 50 份（累计 50/50；黄金休市 4 档 ≤58¢；实际成交价还没从 Predict 读全，没读到的部分先按限价记，读到后更正）"), "{}", fills[0]);
+        let o = r.order(0);
+        assert_eq!((o.f("told"), o.f("told_cost"), o.i("exec_ms")), (50.0, 29.0, seen + 7 * taker::EXEC_RETRY_MS));
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("⚠️ 记账：1 张有成交的单，0 张的成交价按 Predict 的成交记录核对过；1 张还没读到（先按限价记：成本只会多算不会少算；接着读——Predict 的成交记录里还没有这张单）"), "{text}");
+        // the window settles meanwhile: at the limit, the most it can have cost
+        r.advance(1_000);
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).state(), "final");
+        r.api.markets.borrow_mut().get_mut(MID).unwrap()["outcomes"][0]["status"] = json!("WON");
+        let settle_at = start() + 15 * 60_000 + taker::SETTLE_AFTER_MS;
+        r.clock.set(settle_at);
+        r.me.borrow_mut().order_mut(&slug_of(start()), &o.s("hash")).unwrap().insert("exec_ms".into(), json!(settle_at + 1));
+        orders::settle(&r.me).await;
+        let at_limit = 50.0 * (1.0 - 0.02 * 0.42 / 0.58) - 29.0;
+        assert!((r.me.borrow().record(&slug_of(start()), Some("on")).unwrap().f("pnl") - at_limit).abs() < 1e-6);
+        assert!((r.me.borrow().today_pnl() - at_limit).abs() < 1e-6);
+        // the events come — the sellers had asked 53¢: booked at it, the P&L worked out again, one line for the correction
+        r.api.match_mode.set("");
+        r.api.exec_price.set(53 * WEI / 100);
+        r.advance(1);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.f("avg"), o.is_true("avg_stated"), o.has("told_cost"), o.has("exec_error")), (0.53, true, false, false));
+        let fee = 50.0 * 0.02 * 0.47 / 0.53;
+        let pnl = r.me.borrow().record(&slug_of(start()), Some("on")).unwrap().f("pnl");
+        assert!((pnl - (50.0 - fee - 26.5)).abs() < 1e-6, "{pnl}");
+        let fixes = told(&fake, &tg, "记账更正").await;
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        let gain = crate::util::money(pnl - crate::util::round_to(at_limit, 6));
+        assert!(fixes[0].contains("🧾 规则吃单记账更正：1 张单的成交价按 Predict 的成交记录改成了实际成交价（之前按限价记的），成本 $29.00 → $26.50；已结算的盈亏相应改了 "), "{}", fixes[0]);
+        assert!(fixes[0].ends_with(&gain) && gain.starts_with("+$2."), "{} / {gain}", fixes[0]);
+        assert_eq!(told(&fake, &tg, "成交：").await.len(), 1, "the fill itself is not told again");
+        // (the day's P&L — the loss stop's — is the corrected one)
+        assert!((r.me.borrow().today_pnl() - pnl).abs() < 1e-9);
+        orders::executions(&r.me).await;
+        assert!(r.me.borrow().pricing.is_empty() && told(&fake, &tg, "记账更正").await.len() == 1);
+    });
+}
+
+#[test]
+fn events_for_part_of_the_fills_book_the_rest_at_the_limit() {
+    run(async {
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.match_mode.set("half"); // 15 of the 30 shares in the events so far
+        r.api.exec_price.set(55 * WEI / 100);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.is_true("avg_stated"), o.f("exec_shares"), o.s("exec_error").as_str()), (false, 15.0, "Predict 的成交记录还没有这张单的全部成交"));
+        assert!((o.f("avg") - (15.0 * 0.55 + 15.0 * 0.58) / 30.0).abs() < 1e-12, "{}", o.f("avg"));
+        // (no fee taken from events that are not the whole of it: the rate's, at the price booked)
+        let kept = crate::rules::net(r.me.borrow().record(&slug_of(start()), Some("on")).unwrap());
+        assert!((kept - 30.0 * (1.0 - 0.02 * 0.435 / 0.565)).abs() < 1e-9, "{kept}");
+        assert!(told(&fake, &tg, "成交").await.is_empty());
+        // the other half comes: the whole at its price
+        r.api.match_mode.set("");
+        r.advance(taker::EXEC_RETRY_MS);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.f("avg"), o.is_true("avg_stated"), o.f("exec_shares")), (0.55, true, 30.0));
+        let fills = told(&fake, &tg, "成交").await;
+        assert!(fills.len() == 1 && fills[0].contains("买涨 55.0¢ × 30 份（累计 30/50；") && !fills[0].contains("限价记"), "{fills:?}");
+        assert!(told(&fake, &tg, "记账更正").await.is_empty(), "nothing was told at another price");
+    });
+}
+
+#[test]
+fn a_read_of_the_match_events_that_fails_is_tried_again_and_given_up_after_a_day() {
+    run(async {
+        let (r, fake, tg) = filled_rig(50.0, &[]).await;
+        r.api.match_mode.set("error");
+        let seen = r.clock.get();
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert!(o.s("exec_error").contains("503") && !o.is_true("avg_stated") && o.f("avg") == 0.0, "{o:?}");
+        r.advance(taker::EXEC_RETRY_MS);
+        // each wait twice the last, EXEC_RETRY_MAX_MS at the most
+        let mut waits = vec![];
+        for _ in 0..12 {
+            orders::executions(&r.me).await;
+            let due = r.order(0).i("exec_ms");
+            waits.push(due - r.clock.get());
+            r.clock.set(due);
+        }
+        assert_eq!(waits[..4], [2_000, 4_000, 8_000, 16_000]);
+        assert_eq!(waits[9..], [taker::EXEC_RETRY_MAX_MS; 3]);
+        assert_eq!(match_reads(&r), 13);
+        assert_eq!(told(&fake, &tg, "成交").await.len(), 1, "told at the limit FILL_TELL_MS on");
+        // a day and more after the fill, the reads failing still: no answer is no word of its fills — tried on, not given up
+        r.clock.set(seen + taker::EXEC_GIVE_UP_MS + taker::EXEC_RETRY_MAX_MS);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((match_reads(&r), o.has("exec_gave_up"), o.i("exec_ms")), (14, false, r.clock.get() + taker::EXEC_RETRY_MAX_MS));
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("1 张还没读到") && !text.contains("读了一天"), "{text}");
+        // Predict answers again — and its events still have nothing of it: given up, booked at the limit for good, never asked
+        // again
+        r.api.match_mode.set("none");
+        r.clock.set(o.i("exec_ms"));
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert!(o.t("exec_gave_up") && o.i("exec_ms") == 0 && !o.is_true("avg_stated") && crate::rules::order_avg(&o) == 0.58, "{o:?}");
+        let reads = match_reads(&r);
+        assert_eq!(reads, 15);
+        r.advance(taker::EXEC_RETRY_MAX_MS);
+        orders::executions(&r.me).await;
+        assert_eq!(match_reads(&r), reads);
+        assert!(r.me.borrow().pricing.is_empty());
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("⚠️ 记账：1 张有成交的单，0 张的成交价按 Predict 的成交记录核对过；1 张读了一天也没读全，按限价记"), "{text}");
+        assert!(told(&fake, &tg, "记账更正").await.is_empty());
+    });
+}
+
+/// A record as a version before this one left it: its fills booked at the order's limit, no word of what was told.
+fn old_record(at: i64, hash: &str, shares: f64, settled: bool) -> Value {
+    let slug = slug_of(at);
+    let mut rec = json!({"slug": slug, "mode": "on", "rule": "gold_shut", "side": "up", "name": "黄金 15分涨跌", "market_id": MID,
+        "start_ms": at, "end_ms": at + 900_000, "index_set": 1,
+        "orders": [{"hash": hash, "id": "9", "state": "final", "shares": shares, "filled": shares, "limit": 0.58, "avg": null,
+                    "fee_bps": 200, "at": at - 60_000, "filled_ms": at - 58_000, "expires": at / 1000 - 5}]});
+    if settled {
+        rec["result"] = json!("up");
+        rec["pnl"] = json!(crate::util::round_to(shares * (1.0 - 0.02 * 0.42 / 0.58) - shares * 0.58, 6));
+        rec["settled_ms"] = json!(at + 1_000_000);
+        rec["settled_day"] = json!(day_of(at + 1_000_000));
+    }
+    rec
+}
+
+#[test]
+fn the_fills_an_earlier_version_booked_at_the_limit_are_priced_from_the_match_events() {
+    run(async {
+        // 30 orders of the last days, every one filled at 53¢ under its limit of 58¢; the newest window not settled yet
+        let dir = std::env::temp_dir().join(format!("ruletaker-reprice-{}-{}", std::process::id(), crate::util::now_ms()));
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let now = start() + 3_600_000;
+        let mut events = vec![];
+        for k in 0..30i64 {
+            let (at, hash) = (start() - k * 900_000, format!("0xold{k:02}"));
+            store.put(&format!("{}{}", crate::rules::PREFIX, slug_of(at)), &old_record(at, &hash, 10.0, k > 0));
+            // (the oldest was executed at its limit: read like the rest, and nothing of it to correct)
+            events.push(match_event(&hash, 10 * WEI, if k < 29 { 53 } else { 58 } * WEI / 100, 200));
+        }
+        assert!(store.flush(10.0));
+        drop(store);
+        let api = FakePredict::new();
+        *api.match_rows.borrow_mut() = Some(events);
+        let r = rig_with(now, Store::open(&path).unwrap(), api, &[("RULE_RECORD", "off")]);
+        let (fake, tg) = notices(&r);
+        assert_eq!(r.me.borrow().pricing.len(), 30);
+        let before = r.me.borrow().recs.values().map(|rec| rec.f("pnl")).sum::<f64>();
+        // MATCH_HASHES orders a read, the newest fills first; one line for the lot, once all are read
+        orders::executions(&r.me).await;
+        let first = r.api.calls.borrow().last().unwrap().clone();
+        let named: Vec<&str> = first.split("orderHashes=").nth(1).unwrap().split(',').collect();
+        assert_eq!((named.len(), named[0], named[24]), (crate::predict::MATCH_HASHES, "0xold00", "0xold24"));
+        assert!(told(&fake, &tg, "记账更正").await.is_empty(), "more to read: not told by halves");
+        // (the key cools meanwhile — a 429: nothing read, and the correction still waits for the rest)
+        let api = r.me.borrow().api.clone();
+        api.cool_key(0);
+        orders::executions(&r.me).await;
+        assert!(match_reads(&r) == 1 && told(&fake, &tg, "记账更正").await.is_empty() && r.me.borrow().repriced.orders == 25);
+        api.warm();
+        orders::executions(&r.me).await;
+        assert_eq!(match_reads(&r), 2);
+        let fixes = told(&fake, &tg, "记账更正").await;
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        {
+            let t = r.me.borrow();
+            let after = t.recs.values().map(|rec| rec.f("pnl")).sum::<f64>();
+            assert!(fixes[0].contains("29 张单的成交价") && fixes[0].contains("成本 $168.20 → $153.70"), "{}", fixes[0]);
+            assert!(fixes[0].ends_with(&format!("已结算的盈亏相应改了 {}", crate::util::money(after - before))), "{} / {}", fixes[0], after - before);
+            let fee = 10.0 * 0.02 * 0.47 / 0.53;
+            for rec in t.recs.values() {
+                let o = crate::rules::orders(rec).next().unwrap();
+                let at_limit = o.s("hash") == "0xold29";
+                assert_eq!((o.f("avg"), o.is_true("avg_stated"), o.f("told")), (if at_limit { 0.58 } else { 0.53 }, true, 10.0));
+                if at_limit {
+                    assert_eq!(rec.f("pnl"), old_record(0, "", 10.0, true)["pnl"].as_f64().unwrap(), "at its limit: as it was");
+                } else if !rec.none("pnl") {
+                    assert!((rec.f("pnl") - (10.0 - fee - 5.3)).abs() < 1e-6, "{}", rec.f("pnl"));
+                }
+            }
+            assert!(t.pricing.is_empty());
+        }
+        // the fills themselves were told when they came: not again
+        assert!(told(&fake, &tg, "成交：").await.is_empty());
+        orders::executions(&r.me).await;
+        assert_eq!((match_reads(&r), told(&fake, &tg, "记账更正").await.len()), (2, 1));
+        // (what was read is on the disk: a restart asks nothing again)
+        assert!(r.me.borrow().store.flush(10.0));
+        let again = rig_with(now, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        assert!(again.me.borrow().pricing.is_empty() && again.me.borrow().recs.len() == 30);
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn more_of_an_order_filled_later_is_told_as_more_and_priced_with_the_rest() {
+    run(async {
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.exec_price.set(55 * WEI / 100);
+        orders::executions(&r.me).await;
+        let hash = r.order(0).s("hash");
+        assert_eq!(told(&fake, &tg, "成交").await.len(), 1);
+        // 12 more of it taken while its rest was on the book (as the maker: at its own 58¢, no fee) — Predict's record first
+        r.api.orders.borrow_mut().get_mut(&hash).unwrap().insert("amountFilled".into(), json!((42 * WEI).to_string()));
+        let taken = match_event(&hash, 30 * WEI, 55 * WEI / 100, 200);
+        let mut resting = match_event("0xother", 12 * WEI, 58 * WEI / 100, 200);
+        resting["makers"][0]["hash"] = json!(hash.to_uppercase()); // (a hash in capitals is the same order)
+        resting["makers"][0]["quoteType"] = json!("Bid");
+        // (the same event read twice — two pages — counts once; one of another order alone is not ours)
+        *r.api.match_rows.borrow_mut() = Some(vec![resting.clone(), taken.clone(), resting, match_event("0xother", 5 * WEI, WEI / 2, 200)]);
+        r.advance(1_000);
+        orders::follow(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.f("filled"), o.is_true("avg_stated"), o.f("told")), (42.0, false, 30.0));
+        // (the new shares at the limit until their price is read)
+        assert!((o.f("avg") - (30.0 * 0.55 + 12.0 * 0.58) / 42.0).abs() < 1e-12, "{}", o.f("avg"));
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        let fee = 30.0 * 0.02 * 0.45 / 0.55;
+        assert!(o.is_true("avg_stated") && (o.f("avg") - (16.5 + 6.96) / 42.0).abs() < 1e-12 && (o.f("fee") - fee).abs() < 1e-9, "{o:?}");
+        let fills = told(&fake, &tg, "成交").await;
+        assert_eq!(fills.len(), 2, "{fills:?}");
+        assert!(fills[1].contains("买涨 再成交 12 份（这张单累计 42/50，均价 55.9¢；黄金休市 4 档 ≤58¢）"), "{}", fills[1]);
+        assert!(told(&fake, &tg, "记账更正").await.is_empty());
+    });
+}
+
+#[test]
+fn a_price_above_the_limit_is_never_taken_for_a_buy() {
+    run(async {
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.exec_price.set(61 * WEI / 100); // (not this order's: a buy at 58¢ pays 58¢ at the most)
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.is_true("avg_stated"), o.f("avg"), o.s("exec_error").as_str()), (false, 0.0, "成交记录里的价格高过这张单的限价：没有采用"));
+        assert!(told(&fake, &tg, "成交").await.is_empty());
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("1 张还没读到") && text.contains("——成交记录里的价格高过这张单的限价：没有采用"), "{text}");
+        // its next read is due — and the key cools (a 429): not asked while it does
+        r.advance(taker::EXEC_RETRY_MS);
+        let reads = match_reads(&r);
+        r.me.borrow().api.cool_key(0);
+        orders::executions(&r.me).await;
+        assert_eq!((match_reads(&r), r.order(0).i("exec_tries")), (reads, 1));
+    });
+}
+
+#[test]
+fn the_match_events_are_read_page_by_page_and_no_further_than_a_few() {
+    use crate::predict::{MATCH_HASHES, MATCH_PAGES};
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        let api = r.me.borrow().api.clone();
+        let asked = || r.api.calls.borrow().iter().filter(|c| c.starts_with("GET /orders/matches")).cloned().collect::<Vec<String>>();
+        let event = |k: u128| match_event("0xaa", k * WEI, WEI / 2, 200);
+        let hashes = |w: &[&str]| w.iter().map(|h| h.to_string()).collect::<Vec<String>>();
+        // no order named: nothing asked
+        assert_eq!(api.matches(&[]).await.unwrap(), (vec![], false));
+        assert_eq!(api.matches(&hashes(&["", ""])).await.unwrap(), (vec![], false));
+        assert!(asked().is_empty());
+        // one page and no cursor: the whole of it — the hashes in small letters, the most events a page takes
+        *r.api.match_pages.borrow_mut() = vec![json!({"success": true, "cursor": null, "data": [event(1), event(2)]})];
+        let (rows, more) = api.matches(&hashes(&["0xAA", "", "0xbb"])).await.unwrap();
+        assert_eq!((rows.len(), more), (2, false));
+        assert_eq!(asked(), ["GET /orders/matches?first=150&orderHashes=0xaa,0xbb"]);
+        // the pages a cursor names are followed — the cursor as Predict gave it, written safe for an address
+        r.api.calls.borrow_mut().clear();
+        *r.api.match_pages.borrow_mut() = vec![
+            json!({"success": true, "cursor": "a+b/c=", "data": [event(1)]}),
+            json!({"success": true, "cursor": 7, "data": [event(2)]}),
+            json!({"success": true, "cursor": "", "data": [event(3)]}),
+            json!({"success": true, "cursor": "never", "data": [event(4)]}),
+        ];
+        let (rows, more) = api.matches(&hashes(&["0xaa"])).await.unwrap();
+        let sizes: Vec<String> = rows.iter().map(|row| row["amountFilled"].as_str().unwrap().to_string()).collect();
+        assert_eq!((sizes, more), (vec![WEI.to_string(), (2 * WEI).to_string(), (3 * WEI).to_string()], false));
+        assert_eq!(
+            asked(),
+            [
+                "GET /orders/matches?first=150&orderHashes=0xaa",
+                "GET /orders/matches?first=150&orderHashes=0xaa&after=a%2Bb/c%3D",
+                "GET /orders/matches?first=150&orderHashes=0xaa&after=7"
+            ]
+        );
+        // a page with nothing in it ends the read, whatever cursor it names (never asked round and round)
+        r.api.calls.borrow_mut().clear();
+        *r.api.match_pages.borrow_mut() = vec![
+            json!({"success": true, "cursor": "x", "data": [event(1)]}),
+            json!({"success": true, "cursor": "y", "data": []}),
+            json!({"success": true, "cursor": "z", "data": [event(2)]}),
+        ];
+        assert_eq!((api.matches(&hashes(&["0xaa"])).await.unwrap().0.len(), asked().len()), (1, 2));
+        // MATCH_PAGES pages at the most: that more were left is said
+        r.api.calls.borrow_mut().clear();
+        *r.api.match_pages.borrow_mut() =
+            (0..MATCH_PAGES + 3).map(|k| json!({"success": true, "cursor": format!("c{k}"), "data": [event(k as u128 + 1)]})).collect();
+        let (rows, more) = api.matches(&hashes(&["0xaa"])).await.unwrap();
+        assert_eq!((rows.len(), more, asked().len()), (MATCH_PAGES, true, MATCH_PAGES));
+        // (the last page allowed, and it was the last there is: nothing left)
+        r.api.calls.borrow_mut().clear();
+        *r.api.match_pages.borrow_mut() = (0..MATCH_PAGES)
+            .map(|k| {
+                let cursor = if k < MATCH_PAGES - 1 { json!(format!("c{k}")) } else { Value::Null };
+                json!({"success": true, "cursor": cursor, "data": [event(k as u128 + 1)]})
+            })
+            .collect();
+        assert_eq!((api.matches(&hashes(&["0xaa"])).await.unwrap().1, asked().len()), (false, MATCH_PAGES));
+        // more orders than a read may name: the first MATCH_HASHES of them
+        r.api.calls.borrow_mut().clear();
+        r.api.match_pages.borrow_mut().clear();
+        let many: Vec<String> = (0..MATCH_HASHES + 5).map(|k| format!("0x{k:02x}")).collect();
+        api.matches(&many).await.unwrap();
+        let line = asked()[0].clone();
+        let named: Vec<&str> = line.split("orderHashes=").nth(1).unwrap().split(',').collect();
+        assert_eq!((named.len(), named[0], named[named.len() - 1]), (MATCH_HASHES, "0x00", format!("0x{:02x}", MATCH_HASHES - 1).as_str()));
+        // an answer with no list in it is no answer
+        for answer in [json!({"success": true}), json!({"success": true, "data": {"rows": []}}), json!({"success": true, "data": null})] {
+            *r.api.match_pages.borrow_mut() = vec![answer.clone()];
+            let failed = api.matches(&hashes(&["0xaa"])).await.unwrap_err();
+            assert!(failed.to_string().contains("成交记录的应答里没有列表"), "{answer}: {failed}");
+        }
+    });
+}
+
+
+#[test]
+fn more_of_an_order_an_earlier_version_left_open_is_told_as_more_and_what_that_version_told_is_corrected() {
+    run(async {
+        let (r, fake, tg) = filled_rig(20.0, &[]).await;
+        let hash = r.order(0).s("hash");
+        // the order as a version before this one left it: its 20 shares booked — and told — at its limit, no word of either
+        {
+            let mut t = r.me.borrow_mut();
+            let o = t.order_mut(&slug_of(start()), &hash).unwrap();
+            for k in ["told", "avg_stated", "exec_ms", "exec_since", "exec_tries"] {
+                o.shift_remove(k);
+            }
+            t.pricing.clear();
+        }
+        // 10 more of it taken since; the sellers of all 30 had asked 55¢
+        r.api.orders.borrow_mut().get_mut(&hash).unwrap().insert("amountFilled".into(), json!((30 * WEI).to_string()));
+        r.api.exec_price.set(55 * WEI / 100);
+        r.advance(1_000);
+        orders::follow(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.f("filled"), o.f("told"), o.f("told_cost")), (30.0, 20.0, 11.6));
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert!(o.is_true("avg_stated") && o.f("avg") == 0.55 && o.f("told") == 30.0 && !o.has("told_cost"), "{o:?}");
+        // the 10 new shares told as more of it; the 20 told at 58¢ before: one line for what they really cost
+        let fills = told(&fake, &tg, "成交：").await;
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert!(fills[0].contains("买涨 再成交 10 份（这张单累计 30/50，均价 55.0¢；黄金休市 4 档 ≤58¢）"), "{}", fills[0]);
+        let fixes = told(&fake, &tg, "记账更正").await;
+        assert!(fixes.len() == 1 && fixes[0].contains("1 张单的成交价") && fixes[0].ends_with("成本 $11.60 → $11.00"), "{fixes:?}");
+    });
+}
+
+#[test]
+fn a_fill_taken_while_the_order_rested_pays_no_fee_and_a_settled_p_l_follows_that() {
+    run(async {
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.match_mode.set("none"); // (the match events late: told, and settled, at the limit with the rate's fee)
+        let hash = r.order(0).s("hash");
+        r.advance(taker::FILL_TELL_MS);
+        orders::executions(&r.me).await;
+        assert_eq!((told(&fake, &tg, "成交：").await.len(), r.order(0).f("told_cost")), (1, 17.4));
+        orders::follow(&r.me).await;
+        r.advance(taker::LATE_FILL_MS);
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).state(), "final");
+        r.api.markets.borrow_mut().get_mut(MID).unwrap()["outcomes"][0]["status"] = json!("WON");
+        let settle_at = start() + 15 * 60_000 + taker::SETTLE_AFTER_MS;
+        r.clock.set(settle_at);
+        orders::settle(&r.me).await;
+        let pnl = || r.me.borrow().record(&slug_of(start()), Some("on")).unwrap().f("pnl");
+        let with_fee = 30.0 * (1.0 - 0.02 * 0.42 / 0.58) - 17.4;
+        assert!((pnl() - with_fee).abs() < 1e-6, "{}", pnl());
+        assert!((r.me.borrow().today_pnl() - with_fee).abs() < 1e-6);
+        // the events come: all 30 were taken while the order rested on the book — at its own 58¢, and a maker pays no fee
+        let mut rested = match_event("0xother", 30 * WEI, 58 * WEI / 100, 200);
+        rested["makers"][0]["hash"] = json!(hash);
+        *r.api.match_rows.borrow_mut() = Some(vec![rested]);
+        r.api.match_mode.set("");
+        r.clock.set(r.order(0).i("exec_ms"));
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.is_true("avg_stated"), o.f("avg"), o.f("fee"), o.has("told_cost")), (true, 0.58, 0.0, false));
+        // the price is the one told — the fee is not: the P&L settled with it worked out again, and said
+        assert!((pnl() - 12.6).abs() < 1e-6, "{}", pnl());
+        let fixes = told(&fake, &tg, "记账更正").await;
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        let gain = crate::util::money(12.6 - crate::util::round_to(with_fee, 6));
+        assert!(fixes[0].ends_with(&format!("🧾 规则吃单记账更正：手续费按 Predict 的成交记录改成了实际收的，已结算的盈亏相应改了 {gain}")), "{}", fixes[0]);
+        assert!(gain.starts_with("+$0.43") && !fixes[0].contains("张单"), "{gain}");
+        assert!((r.me.borrow().today_pnl() - 12.6).abs() < 1e-6);
+        // (nothing left of it: no second word)
+        orders::executions(&r.me).await;
+        assert!(r.me.borrow().pricing.is_empty() && told(&fake, &tg, "记账更正").await.len() == 1);
+    });
+}
+
+
+#[test]
+fn a_fill_in_the_match_events_that_does_not_read_keeps_the_order_at_its_limit() {
+    run(async {
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        let hash = r.order(0).s("hash");
+        // two events for the 30 shares — the second with a price that is none (two dollars a share): the sums are not the whole
+        let mut odd = match_event(&hash, 10 * WEI, 55 * WEI / 100, 200);
+        odd["taker"]["price"] = json!((2 * WEI).to_string());
+        odd["transactionHash"] = json!("0xodd");
+        *r.api.match_rows.borrow_mut() = Some(vec![match_event(&hash, 20 * WEI, 55 * WEI / 100, 200), odd]);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.is_true("avg_stated"), o.s("exec_error").as_str(), o.f("exec_shares")), (false, "Predict 的成交记录里有一笔读不懂", 20.0));
+        // (the 20 that read at their price, the 10 that did not at the limit)
+        assert!((o.f("avg") - (20.0 * 0.55 + 10.0 * 0.58) / 30.0).abs() < 1e-12, "{}", o.f("avg"));
+        assert!(told(&fake, &tg, "成交").await.is_empty());
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("1 张还没读到") && text.contains("——Predict 的成交记录里有一笔读不懂"), "{text}");
+    });
+}
+
+#[test]
+fn a_correction_under_half_a_cent_is_not_worth_a_line_and_one_left_over_is_told() {
+    run(async {
+        // (before any fill: the self-check says how fills are priced)
+        let r = rig(start() - 3_600_000, &[]);
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("✅ 记账：成交价按 Predict 的成交记录记（还没有成交的单）"), "{text}");
+        // told at the limit for want of the price — which comes to a hundredth of a cent a share less
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.match_mode.set("none");
+        r.advance(taker::FILL_TELL_MS);
+        orders::executions(&r.me).await;
+        assert_eq!(told(&fake, &tg, "成交：").await.len(), 1);
+        r.api.match_mode.set("");
+        r.api.exec_price.set(5_799 * WEI / 10_000);
+        r.clock.set(r.order(0).i("exec_ms"));
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert!(o.is_true("avg_stated") && o.f("avg") == 0.5799 && !o.has("told_cost"), "{o:?}");
+        assert!(told(&fake, &tg, "记账更正").await.is_empty(), "$17.40 → $17.397: nobody's time");
+        assert_eq!(r.me.borrow().repriced, taker::Repriced::default());
+        // a correction left untold with no order left waiting (its record gone meanwhile) is told all the same
+        r.me.borrow_mut().repriced = taker::Repriced { orders: 2, before: 30.0, after: 28.5, pnl: 0.0 };
+        assert!(r.me.borrow().pricing.is_empty());
+        orders::executions(&r.me).await;
+        let fixes = told(&fake, &tg, "记账更正").await;
+        assert!(fixes.len() == 1 && fixes[0].ends_with("2 张单的成交价按 Predict 的成交记录改成了实际成交价（之前按限价记的），成本 $30.00 → $28.50"), "{fixes:?}");
+    });
+}
+
+#[test]
+fn an_order_predict_s_events_never_name_is_given_up_a_day_after_its_fill_and_not_a_moment_before() {
+    run(async {
+        let (r, _fake, _tg) = filled_rig(50.0, &[]).await;
+        r.api.match_mode.set("none"); // (Predict answers each time: nothing of this order in its events)
+        let seen = r.clock.get();
+        r.clock.set(seen + taker::EXEC_GIVE_UP_MS - taker::EXEC_RETRY_MS);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.has("exec_gave_up"), o.i("exec_since"), o.i("exec_ms")), (false, seen, seen + taker::EXEC_GIVE_UP_MS));
+        r.clock.set(o.i("exec_ms"));
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.is_true("exec_gave_up"), o.i("exec_ms"), match_reads(&r)), (true, 0, 2));
+        assert!(r.me.borrow().pricing.is_empty());
+    });
+}
+
+#[test]
+fn a_fill_given_up_on_before_it_was_told_is_told_at_the_limit_for_good() {
+    run(async {
+        // the fill seen — and the service down for a day before its price was read or a word of it told
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.match_mode.set("none");
+        r.advance(taker::EXEC_GIVE_UP_MS);
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.is_true("exec_gave_up"), o.f("told"), o.f("told_cost")), (true, 30.0, 17.4));
+        assert!(r.me.borrow().pricing.is_empty());
+        let fills = told(&fake, &tg, "成交：").await;
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        // (no correction is to come: not said to)
+        let line = "买涨 58.0¢ × 30 份（累计 30/50；黄金休市 4 档 ≤58¢；Predict 的成交记录里一直没有这张单的全部成交，按限价记）";
+        assert!(fills[0].contains(line), "{}", fills[0]);
+    });
+}
+
+#[test]
+fn more_of_an_order_filled_while_its_price_is_being_tried_begins_the_waits_again() {
+    run(async {
+        let (r, _fake, _tg) = filled_rig(20.0, &[]).await;
+        r.api.match_mode.set("none");
+        let seen = r.clock.get();
+        for _ in 0..4 {
+            // (tried at once, then 1, 2 and 4 seconds on: the next wait would be 8)
+            orders::executions(&r.me).await;
+            r.clock.set(r.order(0).i("exec_ms"));
+        }
+        let o = r.order(0);
+        assert_eq!((o.i("exec_tries"), o.i("exec_since"), r.clock.get() - seen), (4, seen, 15 * taker::EXEC_RETRY_MS));
+        // 10 more of it are taken: their price asked at once — and the waits, and the day it is tried for, begin again
+        r.api.orders.borrow_mut().get_mut(&o.s("hash")).unwrap().insert("amountFilled".into(), json!((30 * WEI).to_string()));
+        orders::follow(&r.me).await;
+        let (o, now) = (r.order(0), r.clock.get());
+        assert_eq!((o.f("filled"), o.i("exec_tries"), o.i("exec_since"), o.i("exec_ms")), (30.0, 0, now, now));
+        orders::executions(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((match_reads(&r), o.i("exec_tries"), o.i("exec_ms")), (5, 1, now + taker::EXEC_RETRY_MS));
+    });
+}
+
+#[test]
+fn a_fill_priced_and_not_told_yet_when_the_service_stopped_is_told_when_it_starts_again() {
+    run(async {
+        let dir = std::env::temp_dir().join(format!("ruletaker-untold-{}-{}", std::process::id(), crate::util::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        r.found().await;
+        r.api.fill_on_create.set(30.0);
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        r.advance(taker::FILL_READ_MS);
+        orders::follow(&r.me).await;
+        r.api.exec_price.set(55 * WEI / 100);
+        // its price read and booked — and the service stops before the fill is told
+        let (key, hash) = (crate::rules::rid(&slug_of(start()), "on"), r.order(0).s("hash"));
+        let api = r.me.borrow().api.clone();
+        let read = api.matches(std::slice::from_ref(&hash)).await.map(|(rows, _)| rows);
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            orders::price_order(&mut t, &key, &hash, &read, now);
+            t.save_key(&key);
+            assert!(t.store.flush(10.0));
+        }
+        let again = rig_with(r.clock.get(), Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        let (fake2, tg2) = notices(&again);
+        let kept = again.order(0);
+        assert_eq!((kept.is_true("avg_stated"), kept.f("avg"), kept.f("told"), kept.none("told")), (true, 0.55, 0.0, false));
+        assert_eq!(again.me.borrow().pricing.iter().cloned().collect::<Vec<_>>(), vec![(key, hash)]);
+        // told as it starts again, at its price — and Predict asked nothing: the price is on the disk
+        orders::executions(&again.me).await;
+        let fills = told(&fake2, &tg2, "成交：").await;
+        assert!(fills.len() == 1 && fills[0].contains("买涨 55.0¢ × 30 份（累计 30/50；黄金休市 4 档 ≤58¢）"), "{fills:?}");
+        assert_eq!((match_reads(&again), again.me.borrow().pricing.len(), again.order(0).f("told")), (0, 0, 30.0));
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn the_self_check_counts_the_real_orders_with_fills_and_names_the_first_reason_there_is() {
+    run(async {
+        let none = "✅ 记账：成交价按 Predict 的成交记录记（还没有成交的单）";
+        // an order that took nothing has no fill to price
+        let (r, _fake, _tg) = filled_rig(0.0, &[]).await;
+        assert!(r.order(0).f("filled") == 0.0 && r.me.borrow().pricing.is_empty());
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains(none), "{text}");
+        // nor has a window only recorded (paper): none of its orders is on Predict — not when it is made, not after a restart
+        let dir = std::env::temp_dir().join(format!("ruletaker-paper-{}-{}", std::process::id(), crate::util::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let pairs = [("RULE_TAKER", "paper"), ("RULE_RECORD", "off")];
+        let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &pairs);
+        r.found().await;
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        {
+            let t = r.me.borrow();
+            let paper = crate::rules::orders(t.record(&slug_of(start()), Some("paper")).unwrap()).next().unwrap();
+            assert!(paper.is_true("paper") && paper.f("filled") == 50.0, "{paper:?}");
+            assert!(t.store.flush(10.0));
+        }
+        for it in [r.me.clone(), rig_with(r.clock.get(), Store::open(&path).unwrap(), FakePredict::new(), &pairs).me.clone()] {
+            assert!(it.borrow().recs.len() == 1 && it.borrow().pricing.is_empty());
+            let text = control::self_check(&it).await;
+            assert!(text.contains(none), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        // 26 orders an earlier version left, and Predict's events have nothing of them (but one above its limit for the
+        // newest): the 25 newest were tried — the oldest, the first of the records, waits its turn with no reason yet. The line
+        // names the first reason there is
+        let dir = std::env::temp_dir().join(format!("ruletaker-reason-{}-{}", std::process::id(), crate::util::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let mut store = Store::open(&path).unwrap();
+        for k in (0..26i64).rev() {
+            // (the oldest written first, as the days wrote them)
+            let at = start() - k * 900_000;
+            store.put(&format!("{}{}", crate::rules::PREFIX, slug_of(at)), &old_record(at, &format!("0xold{k:02}"), 10.0, true));
+        }
+        assert!(store.flush(10.0));
+        drop(store);
+        let r = rig_with(start() + 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        *r.api.match_rows.borrow_mut() = Some(vec![match_event("0xold00", 10 * WEI, 61 * WEI / 100, 200)]);
+        orders::executions(&r.me).await;
+        {
+            let t = r.me.borrow();
+            let kept: Vec<(String, String)> =
+                t.recs.values().map(|rec| crate::rules::orders(rec).next().unwrap()).map(|o| (o.s("hash"), o.s("exec_error"))).collect();
+            let named = |i: usize| (kept[i].0.as_str(), kept[i].1.as_str());
+            assert_eq!(
+                (named(0), named(1), named(25)),
+                (("0xold25", ""), ("0xold24", "Predict 的成交记录里还没有这张单"), ("0xold00", "成交记录里的价格高过这张单的限价：没有采用"))
+            );
+        }
+        assert_eq!(match_reads(&r), 1);
+        let text = control::self_check(&r.me).await;
+        let line = "⚠️ 记账：26 张有成交的单，0 张的成交价按 Predict 的成交记录核对过；26 张还没读到（先按限价记：成本只会多算不会少算；\
+                    接着读——Predict 的成交记录里还没有这张单）";
+        assert!(text.contains(line), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn what_was_told_of_a_fill_is_on_the_disk_and_a_restart_tells_nothing_again() {
+    run(async {
+        let dir = std::env::temp_dir().join(format!("ruletaker-told-{}-{}", std::process::id(), crate::util::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let now = start() - 3_600_000;
+        let r = rig_with(now, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        let (fake, tg) = notices(&r);
+        r.found().await;
+        r.api.fill_on_create.set(30.0);
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        r.advance(taker::FILL_READ_MS);
+        orders::follow(&r.me).await;
+        // its price not read: told at the limit FILL_TELL_MS on — and that it was told, and at what, is kept
+        r.api.match_mode.set("none");
+        r.advance(taker::FILL_TELL_MS);
+        orders::executions(&r.me).await;
+        assert_eq!(told(&fake, &tg, "成交：").await.len(), 1);
+        assert!(r.me.borrow().store.flush(10.0));
+        // the service starts again: the order's price is still wanted — its fill is not told a second time
+        let again = rig_with(r.clock.get(), Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        let (fake2, tg2) = notices(&again);
+        let kept = again.order(0);
+        assert_eq!((kept.f("told"), kept.f("told_cost"), again.me.borrow().pricing.len()), (30.0, 17.4, 1));
+        again.api.match_mode.set("none");
+        again.advance(taker::EXEC_RETRY_MAX_MS);
+        orders::executions(&again.me).await;
+        assert!(match_reads(&again) == 1 && told(&fake2, &tg2, "成交").await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    });
 }

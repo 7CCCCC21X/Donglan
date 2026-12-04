@@ -22,7 +22,7 @@ from .util import bj, bj_clock
 BEFORE_MS, AFTER_MS = 10_000, 120_000
 MAX_LINES = 300  # a timeline longer than this is cut (--all prints it whole)
 BEIJING_MS = 8 * 3_600_000
-RANKS = ("window", "book", "seen", "order", "answer", "status", "cancel")
+RANKS = ("window", "book", "seen", "order", "answer", "status", "price", "cancel")
 
 
 def int_of(v: Any, key: str) -> int:
@@ -198,6 +198,10 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
             ours += 1
             avg = f"，均价 {num_of(line, 'avg') * 100.0:g}¢" if num_of(line, "avg") > 0 else ""
             body.append(f"{at_text}  我们  订单状态：{text_of(line, 'status')}，成交 {num_of(line, 'filled'):g} 份{avg}")
+        elif event == "price":
+            ours += 1
+            fee = f"，手续费 {num_of(line, 'fee'):g} 份" if num_of(line, "fee") > 0 else ""
+            body.append(f"{at_text}  我们  成交价：均价 {num_of(line, 'avg') * 100.0:g}¢ × {num_of(line, 'filled'):g} 份{fee}（Predict 的成交记录）")
         elif event == "cancel":
             ours += 1
             body.append(f"{at_text}  我们  撤单：第 {max(int_of(line, 'removes'), 1)} 次请求")

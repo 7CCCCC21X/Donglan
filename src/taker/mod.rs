@@ -78,6 +78,17 @@ pub const LATE_FILL_MS: i64 = 60_000;
 pub const REST_MIN_S: f64 = 0.1;
 pub const REST_SOON_S: f64 = 0.005;
 pub const FOLLOW_EVERY_MS: i64 = 1_000;
+/// A fill's real price is in Predict's match events (its record of the order states the shares, not what they cost): read
+/// the moment the fill is seen, then again while they do not account for every share of it — EXEC_RETRY_MS on, doubling up
+/// to EXEC_RETRY_MAX_MS — and given up when Predict answers EXEC_GIVE_UP_MS after the fill and they still do not (the shares
+/// they never named stay booked at the order's limit: never under what they cost). A read that failed is no answer: tried
+/// again.
+pub const EXEC_RETRY_MS: i64 = 1_000;
+pub const EXEC_RETRY_MAX_MS: i64 = 600_000;
+pub const EXEC_GIVE_UP_MS: i64 = DAY_MS;
+/// A fill is told at the price it was executed at; that price not read this long after the fill was seen, it is told at the
+/// order's limit, and said to be.
+pub const FILL_TELL_MS: i64 = 3_000;
 pub const UNKNOWN_EVERY_MS: i64 = 10_000;
 /// A withdrawal Predict confirmed with its record still open this long on (its record may lag the cancel a moment): it did
 /// not take — the order is on the book, counted as open, and asked to be withdrawn again.
@@ -240,6 +251,16 @@ impl Win {
 pub type W = Rc<RefCell<Win>>;
 pub type Me = Rc<RefCell<Taker>>;
 
+/// What the fills told at one price and booked at another since came to: how many orders, their cost as told and as booked
+/// now, and what the settled P&L changed by.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Repriced {
+    pub orders: usize,
+    pub before: f64,
+    pub after: f64,
+    pub pnl: f64,
+}
+
 /// (hash, signature) of the orders signed beforehand, by what makes the order.
 pub type Signed = IndexMap<String, (String, String)>;
 
@@ -333,6 +354,11 @@ pub struct Taker {
     pub reads: u64,
     pub region: String,
     pub recs: Recs,
+    /// The real orders (record id, hash) with a fill whose price is still to be read from Predict's match events, or still
+    /// to be told (orders::executions).
+    pub pricing: std::collections::BTreeSet<(String, String)>,
+    /// The fills told at one price and booked at another since: gathered for one line.
+    pub repriced: Repriced,
     pub recent_keys: HashSet<String>,
     pub pnl_epoch: u64,
     pub pnl_held: RefCell<Option<((String, u64, usize), f64)>>,
@@ -525,6 +551,8 @@ impl Taker {
             reads: 0,
             region,
             recs,
+            pricing: Default::default(),
+            repriced: Repriced::default(),
             recent_keys: HashSet::new(),
             pnl_epoch: 0,
             pnl_held: RefCell::new(None),
@@ -537,6 +565,17 @@ impl Taker {
             cal_told: String::new(),
         };
         t.recover();
+        // the fills whose price is not Predict's own yet — those of a version that booked them at the order's limit among them
+        t.pricing = t
+            .recs
+            .iter()
+            .flat_map(|(k, r)| {
+                rec_orders(r)
+                    .filter(|o| crate::rules::price_wanted(o) || crate::rules::untold(o) > crate::util::DUST)
+                    .map(|o| (k.clone(), o.s("hash")))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let now = t.now();
         t.recent_keys = t.recs.iter().filter(|(_, r)| r.i("start_ms") >= now - RECENT_MS).map(|(k, _)| k.clone()).collect();
         Ok(t)

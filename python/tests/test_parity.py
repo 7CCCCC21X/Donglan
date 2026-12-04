@@ -95,7 +95,6 @@ class ParityTest(unittest.TestCase):
         row = {"status": "PARTIALLY_FILLED", "amount": str(50 * 10 ** 18), "amountFilled": str(20 * 10 ** 18), "averagePrice": "0.57"}
         self.assertEqual(live.order_fill(row, 50.0), predict.order_fill(row, 50.0))
         self.assertEqual(live.order_final(row, 50.0), predict.order_final(row, 50.0))
-        self.assertEqual(live.order_price(row), predict.order_price(row))
         spec = next(c for c in core.WINDOW_UPDOWN_MARKETS if c.key == "XAU-15M")
         start = 1_795_039_200_000
         for q in ("Gold 5:00PM-5:15PM ET", "Gold 5:15PM-5:30PM ET", "11:45-12:00PM ET", "none"):

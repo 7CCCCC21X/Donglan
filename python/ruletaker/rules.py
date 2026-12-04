@@ -175,9 +175,64 @@ def cost(rec: dict) -> float:
     return sum(float(o.get("filled") or 0) * order_avg(o) for o in rec.get("orders") or [])
 
 
+def order_net(o: dict) -> float:
+    """The shares the account holds of an order's fills: those bought less the fee Predict takes in shares — the fee its match
+    events state, once they account for every fill (``avg_stated``); until then the rate's, at the order's price."""
+    shares = float(o.get("filled") or 0)
+    if o.get("avg_stated") is True and o.get("fee") is not None:
+        return max(shares - float(o.get("fee") or 0), 0.0)
+    return shares * (1 - fee_share(order_avg(o), order_bps(o)))
+
+
 def net(rec: dict) -> float:
     """The shares the account holds of the fills: those bought less the fee Predict takes in shares."""
-    return sum(float(o.get("filled") or 0) * (1 - fee_share(order_avg(o), order_bps(o))) for o in rec.get("orders") or [])
+    return sum(order_net(o) for o in rec.get("orders") or [])
+
+
+def pay_of(rec: dict) -> float | None:
+    """What a share a settled record holds paid — by its result and the side it bought; None for a record not settled."""
+    up = {"up": 1.0, "down": 0.0, "split": 0.5}.get(str(rec.get("result") or ""))
+    if up is None or rec.get("pnl") is None:
+        return None
+    return up if rec.get("side") == "up" else 1 - up
+
+
+def price_wanted(o: dict) -> bool:
+    """A real order with fills whose price Predict's match events have yet to give: not stated, and not given up on."""
+    return not o.get("paper") and float(o.get("filled") or 0) > DUST and o.get("avg_stated") is not True and not o.get("exec_gave_up")
+
+
+def untold(o: dict) -> float:
+    """The shares of an order's fills not told to the operator yet (a record of an earlier version told each as it came: it has
+    no count, and nothing left to tell)."""
+    return 0.0 if o.get("told") is None else max(float(o.get("filled") or 0) - float(o.get("told") or 0), 0.0)
+
+
+def book_execution(o: dict, ex: Any) -> bool:
+    """What an order's record takes from its execution as Predict's match events state it (predict.order_execution): the
+    average its fills really cost and the fee kept of them, once the events account for every share filled — True then.
+    Events short of the fills: those they name at their price, the rest at the limit (never booked under what it cost),
+    and False. A price above the limit is not a buy's: nothing taken, False."""
+    shares, limit = float(o.get("filled") or 0), float(o.get("limit") or 0)
+    known = ex.shares
+    if shares <= DUST or known <= DUST:
+        return False
+    if ex.value / known > limit + 1e-9:
+        o["exec_error"] = "成交记录里的价格高过这张单的限价：没有采用"
+        return False
+    o["exec_shares"] = round(known, 6)
+    paid = ex.value + ex.fee_usdt
+    if ex.unread == 0 and known >= shares - (DUST + 1e-9 * shares):
+        # (events for more than the order's record shows — it lags them, or names one twice: the part that is the record's)
+        part = shares / known if known > shares + (DUST + 1e-9 * shares) else 1.0
+        o["avg"] = round(paid / known, 12)
+        o["fee"] = round(ex.fee_shares * part, 12)
+        o["avg_stated"] = True
+        o.pop("exec_error", None)
+        return True
+    covered = min(known, shares)
+    o["avg"] = round((paid * (covered / known) + (shares - covered) * limit) / shares, 12)
+    return False
 
 
 def avg_price(rec: dict) -> float:
@@ -411,11 +466,11 @@ def course_part(rec: dict) -> tuple[float, float, float | None]:
     orders = [o for o in rec.get("orders") or [] if o.get("live")]
     shares = sum(float(o.get("filled") or 0) for o in orders)
     spent = sum(float(o.get("filled") or 0) * order_avg(o) for o in orders)
-    up = {"up": 1.0, "down": 0.0, "split": 0.5}.get(str(rec.get("result") or ""))
-    if rec.get("pnl") is None or up is None:
+    pay = pay_of(rec)
+    if pay is None:
         return shares, spent, None
-    kept = sum(float(o.get("filled") or 0) * (1 - fee_share(order_avg(o), order_bps(o))) for o in orders)
-    return shares, spent, kept * (up if rec.get("side") == "up" else 1 - up) - spent
+    kept = sum(order_net(o) for o in orders)
+    return shares, spent, kept * pay - spent
 
 
 def course_stats(recs: dict[str, dict], rule: str, mode: str, since_ms: int = 0) -> dict:

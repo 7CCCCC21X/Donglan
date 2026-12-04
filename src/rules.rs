@@ -337,9 +337,74 @@ pub fn cost(rec: &Obj) -> f64 {
     orders(rec).map(|o| o.f("filled") * order_avg(o)).sum()
 }
 
+/// The shares the account holds of an order's fills: those bought less the fee Predict takes in shares — the fee its match
+/// events state, once they account for every fill (``avg_stated``); until then the rate's, at the order's price.
+pub fn order_net(o: &Obj) -> f64 {
+    let filled = o.f("filled");
+    if o.is_true("avg_stated") && !o.none("fee") {
+        return (filled - o.f("fee")).max(0.0);
+    }
+    filled * (1.0 - fee_share(order_avg(o), order_bps(o)))
+}
+
 /// The shares the account holds of the fills: those bought less the fee Predict takes in shares.
 pub fn net(rec: &Obj) -> f64 {
-    orders(rec).map(|o| o.f("filled") * (1.0 - fee_share(order_avg(o), order_bps(o)))).sum()
+    orders(rec).map(order_net).sum()
+}
+
+/// What a share a settled record holds paid — by its result and the side it bought; None for a record not settled.
+pub fn pay_of(rec: &Obj) -> Option<f64> {
+    let up = match rec.s("result").as_str() {
+        "up" => 1.0,
+        "down" => 0.0,
+        "split" => 0.5,
+        _ => return None,
+    };
+    if rec.none("pnl") {
+        return None;
+    }
+    Some(if rec.s("side") == "up" { up } else { 1.0 - up })
+}
+
+/// A real order with fills whose price Predict's match events have yet to give: not stated, and not given up on.
+pub fn price_wanted(o: &Obj) -> bool {
+    !o.t("paper") && o.f("filled") > DUST && !o.is_true("avg_stated") && !o.t("exec_gave_up")
+}
+
+/// The shares of an order's fills not told to the operator yet (a record of an earlier version told each as it came: it has
+/// no count, and nothing left to tell).
+pub fn untold(o: &Obj) -> f64 {
+    if o.none("told") { 0.0 } else { (o.f("filled") - o.f("told")).max(0.0) }
+}
+
+/// What an order's record takes from its execution as Predict's match events state it (predict::order_execution): the
+/// average its fills really cost and the fee kept of them, once the events account for every share filled — true then.
+/// Events short of the fills: those they name at their price, the rest at the limit (never booked under what it cost),
+/// and false. A price above the limit is not a buy's: nothing taken, false.
+pub fn book_execution(o: &mut Obj, exec: &crate::predict::Execution) -> bool {
+    let (filled, limit) = (o.f("filled"), o.f("limit"));
+    let known = exec.shares;
+    if filled <= DUST || known <= DUST {
+        return false;
+    }
+    if exec.value / known > limit + 1e-9 {
+        o.insert("exec_error".into(), json!("成交记录里的价格高过这张单的限价：没有采用"));
+        return false;
+    }
+    o.insert("exec_shares".into(), jf(round_to(known, 6)));
+    let paid = exec.value + exec.fee_usdt;
+    if exec.unread == 0 && known >= filled - (DUST + 1e-9 * filled) {
+        // (events for more than the order's record shows — it lags them, or names one twice: the part that is the record's)
+        let part = if known > filled + (DUST + 1e-9 * filled) { filled / known } else { 1.0 };
+        o.insert("avg".into(), jf(round_to(paid / known, 12)));
+        o.insert("fee".into(), jf(round_to(exec.fee_shares * part, 12)));
+        o.insert("avg_stated".into(), json!(true));
+        o.shift_remove("exec_error");
+        return true;
+    }
+    let covered = known.min(filled);
+    o.insert("avg".into(), jf(round_to((paid * (covered / known) + (filled - covered) * limit) / filled, 12)));
+    false
 }
 
 pub fn avg_price(rec: &Obj) -> f64 {
@@ -799,15 +864,9 @@ pub fn course_part(rec: &Obj) -> (f64, f64, Option<f64>) {
     let ords: Vec<&Obj> = orders(rec).filter(|o| o.t("live")).collect();
     let shares: f64 = ords.iter().map(|o| o.f("filled")).sum();
     let spent: f64 = ords.iter().map(|o| o.f("filled") * order_avg(o)).sum();
-    let up = match rec.s("result").as_str() {
-        "up" => Some(1.0),
-        "down" => Some(0.0),
-        "split" => Some(0.5),
-        _ => None,
-    };
-    let (Some(up), false) = (up, rec.none("pnl")) else { return (shares, spent, None) };
-    let kept: f64 = ords.iter().map(|o| o.f("filled") * (1.0 - fee_share(order_avg(o), order_bps(o)))).sum();
-    (shares, spent, Some(kept * if rec.s("side") == "up" { up } else { 1.0 - up } - spent))
+    let Some(pay) = pay_of(rec) else { return (shares, spent, None) };
+    let kept: f64 = ords.iter().map(|o| order_net(o)).sum();
+    (shares, spent, Some(kept * pay - spent))
 }
 
 pub fn course_stats(recs: &Recs, rule: &str, mode: &str, since_ms: i64) -> Obj {

@@ -874,6 +874,7 @@ pub async fn turn(me: &Me) {
         t.stream.want(&ids);
     }
     super::orders::follow(me).await;
+    super::orders::executions(me).await;
     super::orders::settle(me).await;
     tidy(me);
 }

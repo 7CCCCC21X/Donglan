@@ -494,13 +494,9 @@ class WithdrawTest(unittest.TestCase):
         run(go())
 
     def test_a_status_predict_does_not_name_is_open_unless_filled_whole(self) -> None:
-        from ruletaker.predict import order_fill, order_final, order_price
+        from ruletaker.predict import order_fill, order_final
         self.assertFalse(order_final({"status": "UNKNOWN", "amount": "50", "amountFilled": "10"}, 50))
         self.assertTrue(order_final({"status": "unknown", "amount": "50", "amountFilled": "50"}, 50))
-        # (as src/predict.rs reads them) a price in no unit read here (58: cents?) is not taken, never 5.8e-17; the next field is
-        self.assertEqual(order_price({"averagePrice": "580000000000000000"}), 0.58)
-        self.assertEqual(order_price({"averagePrice": "58", "avgPrice": "0.57"}), 0.57)
-        self.assertIsNone(order_price({"averagePrice": 58}))
         # shares written with fractions: read as they are, from amountFilled or else filled
         self.assertEqual(order_fill({"status": "OPEN", "amount": "20.0", "filled": "12.5"}, 20.0)[0], 12.5)
         self.assertEqual(order_fill({"status": "OPEN", "amount": "0.8", "amountFilled": "0.4"}, 10.0)[0], 5.0)

@@ -9,7 +9,7 @@ import time
 import unittest
 from decimal import Decimal as D
 
-from fakes import book, make_taker, run
+from fakes import WEI, book, make_taker, run
 from ruletaker import record, replay
 from ruletaker.store import Store
 from test_taker import MID, SLUG, START, found
@@ -115,7 +115,8 @@ class RecordTest(unittest.TestCase):
         self.assertTrue(answer["id"] and isinstance(answer["sent_wall"], int), answer)
         statuses = [line for line in later if line["e"] == "status"]
         self.assertEqual(len(statuses), 1, statuses)
-        self.assertEqual((statuses[0]["status"], statuses[0]["filled"], statuses[0]["avg"]), ("OPEN", 30.0, 0.55))
+        # (the record's own word of a price is not taken: what the fills cost is in the match events — a line of its own)
+        self.assertEqual((statuses[0]["status"], statuses[0]["filled"], "avg" in statuses[0]), ("OPEN", 30.0, False))
         self.assertEqual([line["limit"] for line in later if line["e"] == "window"], [58, 61])
 
     def test_a_fill_and_a_withdrawal_are_recorded_and_a_window_over_is_recorded_no_more(self) -> None:
@@ -132,6 +133,9 @@ class RecordTest(unittest.TestCase):
             api.clock.ms += T.FILL_READ_MS
             await taker.follow()
             self.assertEqual((order["filled"], order["state"]), (30, "cancelling"))
+            # what the fills cost — Predict's match events, read once the fill is seen (the sellers had asked 55¢): a line of its own
+            api.exec_price = 55 * WEI // 100
+            await taker.executions()
             rec = taker.recorder
             self.assertTrue(rec.flush(5.0))
             lines = lines_of(folder)
@@ -145,13 +149,20 @@ class RecordTest(unittest.TestCase):
         lines, order, before, after = run(go())
         statuses = [line for line in lines if line["e"] == "status"]
         cancels = [line for line in lines if line["e"] == "cancel"]
-        self.assertEqual((len(statuses), len(cancels)), (1, 1), lines)
+        prices = [line for line in lines if line["e"] == "price"]
+        self.assertEqual((len(statuses), len(cancels), len(prices)), (1, 1, 1), lines)
         self.assertEqual((statuses[0]["hash"], statuses[0]["filled"]), (order["hash"], 30.0))
         self.assertEqual((cancels[0]["hash"], cancels[0]["id"]), (order["hash"], "id1"))
         self.assertLessEqual(statuses[0]["t"], cancels[0]["t"], "the fill read, then the withdrawal")
+        self.assertEqual((prices[0]["hash"], prices[0]["filled"], prices[0]["avg"]), (order["hash"], 30.0, 0.55))
+        self.assertAlmostEqual(prices[0]["fee"], 30 * 0.02 * 0.45 / 0.55, places=9)
+        self.assertLessEqual(cancels[0]["t"], prices[0]["t"], "the price read after the fill was seen")
         text = replay.timeline(lines, True)
-        for part in ("我们  订单状态：", "成交 30 份", "我们  撤单：第 1 次请求"):
+        for part in ("我们  订单状态：", "成交 30 份", "我们  撤单：第 1 次请求",
+                     "我们  成交价：均价 55¢ × 30 份，手续费 0.490909 份（Predict 的成交记录）"):
             self.assertIn(part, text)
+        # (a price not stated yet writes no line: the line is Predict's word, never the limit's)
+        self.assertEqual(text.count("成交价"), 1, text)
         self.assertEqual(after, before, "a window over: its market's books recorded no more")
 
         # the other two ways an order's rest is withdrawn: everything at a pause; an order answered as the service stops

@@ -494,6 +494,30 @@ class PredictApi:
         data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
         return {"removed": [str(i) for i in (data.get("removed") or [])], "noop": [str(i) for i in (data.get("noop") or [])]}
 
+    async def matches(self, hashes: list[str]) -> tuple[list, bool]:
+        """The match events some orders took part in (GET /orders/matches?orderHashes=…, public: the API key alone), newest
+        first: what each fill was really executed at. At most MATCH_HASHES hashes a read; the pages followed while Predict
+        names a next one, MATCH_PAGES at the most — the bool says whether more were left unread."""
+        named = [urllib.parse.quote(str(h).lower()) for h in hashes if h][:MATCH_HASHES]
+        if not named:
+            return [], False
+        rows: list = []
+        after = ""
+        for _ in range(MATCH_PAGES):
+            path = "/orders/matches?first=150&orderHashes=" + ",".join(named)
+            if after:
+                path += "&after=" + urllib.parse.quote(after)
+            answer = await self.call("GET", path)
+            page = answer.get("data") if isinstance(answer, dict) else None
+            if not isinstance(page, list):
+                raise RemoteError("成交记录的应答里没有列表")
+            rows.extend(page)
+            cursor = answer.get("cursor")
+            after = str(cursor) if cursor else ""
+            if not after or not page:
+                return rows, False
+        return rows, True
+
     async def order(self, order_id: str, hash_: str = "") -> dict | None:
         """One order, open or closed, by its hash (GET /orders/{hash}); None when Predict knows nothing of it (404). An answer
         with no order in it (an empty body, ``{}``) is None only for an order Predict never gave an id to: one it did is there,
@@ -795,22 +819,90 @@ def order_final(row: dict, ordered_shares: float) -> bool:
     return ordered_shares > 0 and got >= ordered_shares - 1e-9
 
 
-def order_price(row: dict) -> float | None:
-    for key in ("averagePrice", "avgPrice", "priceFilled", "filledPrice", "executedPrice", "averageFillPrice"):
-        value = row.get(key)
-        if value in (None, "", 0, "0"):
+MATCH_PAGES = 4    # pages of match events one read follows (150 events a page: an order's fills are a handful)
+MATCH_HASHES = 25  # the order hashes one read of the match events may name (Predict's own limit)
+
+
+@dataclasses.dataclass
+class Execution:
+    """What Predict's match events say of one order's fills: the shares they account for (as bought: before the fee), what
+    they cost in USDT (each fill at the price it was executed at), Predict's fee on them taken in shares (a buy's: out of the
+    shares bought) and taken in USDT (a sell's), the fills counted — and those of the order that did not read (no amount, no
+    price, a price outside 0..1): the sums are not the whole of it."""
+    shares: float = 0.0
+    value: float = 0.0
+    fee_shares: float = 0.0
+    fee_usdt: float = 0.0
+    fills: int = 0
+    unread: int = 0
+
+
+def wei_units(value: Any) -> float | None:
+    """A wei amount — a string of digits, or a whole number written out in digits — in units (÷ 10^18); None for anything else
+    (nothing, a fraction, a sign, an exponent: not an amount as Predict writes one)."""
+    if isinstance(value, str):
+        text = value.strip()
+    elif isinstance(value, int):  # (True and False are written as their names: no digits)
+        text = str(value)
+    else:
+        return None
+    if len(text) > 38 or not (text.isascii() and text.isdigit()):  # (an empty text has no digits)
+        return None
+    return float(int(text)) / 1e18
+
+
+def order_execution(rows: Any, hash_: str) -> Execution:
+    """One order's execution out of match events (PredictApi.matches): its fills summed, as taker — each event's own ``taker``
+    amount at its price, which is the makers' prices as the taker pays them (a buy under its limit costs what the sellers
+    asked) — and as maker (a resting order taken: at its own price, no fee). An event read twice counts once; the other
+    orders' fills in the same events are not this order's."""
+    want = str(hash_).strip().lower()
+    out = Execution()
+    if not want:
+        return out
+
+    def text(v: Any) -> str:
+        return "" if v is _MISSING else str(v)
+
+    def hash_of(party: Any) -> str:
+        return text(party.get("hash", _MISSING)).strip().lower()
+
+    seen: set[tuple] = set()
+    for event in rows if isinstance(rows, list) else []:
+        if not isinstance(event, dict):
             continue
-        with contextlib.suppress(TypeError, ValueError, decimal.InvalidOperation):
-            price = D(str(value))
-            if price > 1:
-                # a price over a dollar is one in wei — at 1e12 and up (a millionth of a dollar); between, it is in no unit read
-                # here (cents?): not taken, never shrunk into a price of almost nothing
-                if price < 10 ** 12:
-                    continue
-                price = price / 10 ** 18
-            if 0 < price <= 1:
-                return float(price)
-    return None
+        taker = event.get("taker", _MISSING)
+        makers = event.get("makers")
+        parties = [p for p in ([] if taker is _MISSING else [taker]) + (makers if isinstance(makers, list) else [])
+                   if isinstance(p, dict) and hash_of(p) == want]
+        if not parties:
+            continue
+        # (the same event from two pages, or named twice by Predict: by its transaction, its time, its taker and its size)
+        key = (text(event.get("transactionHash", _MISSING)), text(event.get("settlementId", _MISSING)),
+               text(event.get("executedAt", _MISSING)), hash_of(taker) if isinstance(taker, dict) else "",
+               text(event.get("amountFilled", _MISSING)), text(event.get("priceExecuted", _MISSING)))
+        if key in seen:
+            continue
+        seen.add(key)
+        for party in parties:
+            amount, price = wei_units(party.get("amount")), wei_units(party.get("price"))
+            if amount is None or price is None or amount <= 0 or price <= 0 or price > 1:
+                out.unread += 1
+                continue
+            out.shares += amount
+            out.value += amount * price
+            out.fills += 1
+            fee = party.get("fee")
+            fee = fee if isinstance(fee, dict) else None
+            paid = (wei_units(fee.get("amount")) or 0.0) if fee is not None else 0.0
+            if fee is not None and text(fee.get("type", _MISSING)).strip().upper() == "COLLATERAL":
+                out.fee_usdt += paid
+            else:
+                out.fee_shares += paid
+    return out
+
+
+_MISSING: Any = object()
 
 
 # --- BNB chain (JSON-RPC): the balance, the allowance, the account's owner --------------------------------------------------------

@@ -11,8 +11,9 @@
 //!   {"e":"seen","t","src","ts","ver"} — the same book again (another connection's copy, a read that found nothing new;
 //!     "old": a version older than the one in hand, dropped): when each source had it;
 //!   {"e":"order","t","hash","shares","limit",…} — an order's bytes handed to the network; {"e":"answer",…} — Predict's
-//!     answer to it; {"e":"status",…} — its record as Predict states it, when that changed (the fills); {"e":"cancel",…} —
-//!     its rest asked to be withdrawn.
+//!     answer to it; {"e":"status",…} — its record as Predict states it, when that changed (the fills); {"e":"price",
+//!     "filled","avg","fee"} — what those fills really cost, as Predict's match events state it; {"e":"cancel",…} — its
+//!     rest asked to be withdrawn.
 //!
 //! Nothing here is on an order's way: a line is put together after the taker was told of the book (its order is out by
 //! then; a book's own line by the writer, its levels' digits being no work for the taker's thread) and written by a
@@ -226,7 +227,8 @@ impl Recorder {
         self.put(&file, &line);
     }
 
-    /// Something of an order of ours in this market: ``event`` "order" (its bytes out), "answer", "cancel" — with ``fields``.
+    /// Something of an order of ours in this market: ``event`` "order" (its bytes out), "answer", "price", "cancel" — with
+    /// ``fields``.
     pub fn order(&self, market: &str, event: &str, at: i64, hash: &str, fields: Value) {
         let Some(file) = self.file_of(market) else { return };
         let mut line = serde_json::Map::new();

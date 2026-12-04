@@ -736,6 +736,42 @@ pub async fn self_check(me: &Me) -> String {
             }
         ));
     }
+    // the accounts: the fills booked at what Predict's match events say they cost — how many are, how many still wait
+    {
+        let (mut fills, mut stated, mut waiting, mut gave_up, mut why) = (0, 0, 0, 0, String::new());
+        for rec in t.recs.values() {
+            for o in crate::rules::orders(rec).filter(|o| !o.t("paper") && o.f("filled") > crate::util::DUST) {
+                fills += 1;
+                if o.is_true("avg_stated") {
+                    stated += 1;
+                } else if o.t("exec_gave_up") {
+                    gave_up += 1;
+                } else {
+                    waiting += 1;
+                    if why.is_empty() {
+                        why = o.s("exec_error");
+                    }
+                }
+            }
+        }
+        if fills == 0 {
+            r.ok("记账：成交价按 Predict 的成交记录记（还没有成交的单）");
+        } else if waiting == 0 && gave_up == 0 {
+            r.ok(format!("记账：{fills} 张有成交的单，成交价都按 Predict 的成交记录核对过"));
+        } else {
+            let mut parts = vec![format!("{fills} 张有成交的单，{stated} 张的成交价按 Predict 的成交记录核对过")];
+            if waiting > 0 {
+                parts.push(format!(
+                    "{waiting} 张还没读到（先按限价记：成本只会多算不会少算；接着读{}）",
+                    if why.is_empty() { String::new() } else { format!("——{why}") }
+                ));
+            }
+            if gave_up > 0 {
+                parts.push(format!("{gave_up} 张读了一天也没读全，按限价记"));
+            }
+            r.warn(format!("记账：{}", parts.join("；")));
+        }
+    }
     // the books' recording (RULE_RECORD): on and how much it took this run, off, or its folder not to be had (no line for a
     // state kept in memory: nothing is recorded beside it)
     if let Some(recorder) = &t.recorder {
