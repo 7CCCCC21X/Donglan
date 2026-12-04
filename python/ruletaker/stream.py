@@ -14,15 +14,17 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import re
 import statistics
 import time
 from typing import Any, Callable
 
 from .predict import predict_levels
-from .util import LOG, clean_error, dumps, loads
+from .util import LOG, clean_error, dumps, loads, now_ms
 
 PREDICT_WS_URL = "wss://ws.predict.fun/ws"
 TOPIC = "predictOrderbook/"
+WALLET_TOPIC = "predictWalletEvents/"
 HEARTBEAT = "heartbeat"
 
 
@@ -221,6 +223,10 @@ class BookStream:
     def headers(self) -> dict[str, str]:
         return {"x-api-key": self.key} if self.key else {}
 
+    def wallet_feed(self, jwt: str) -> "WalletFeed":
+        """The events of the wallet's own orders, on a connection of their own until the feed is closed."""
+        return WalletFeed.open(self.connect, self.url, self.headers(), jwt)
+
     async def run(self) -> None:
         tasks = [asyncio.create_task(c.run(), name=f"predict-ws-{c.n}") for c in self.conns]
         try:
@@ -371,3 +377,118 @@ class _Conn:
                     if method == "subscribe":
                         self.subscribed.discard(mid)  # asked for again at the next sync
                     self.error = f"{method} {mid}：{msg.get('error') or '拒绝'}"
+
+
+# --- the wallet's own events -------------------------------------------------------------------------------------------------
+def wallet_frame(raw: Any, topic: str) -> tuple[str, Any]:
+    """One frame of the wallet events' connection read: ("subscribed", None) — the answer to the subscription (request 1);
+    ("refused", why); ("heartbeat", the text to send back); ("event", an event of one of the wallet's orders); ("other", None)
+    for anything else (another topic, another request's answer, no JSON)."""
+    try:
+        msg = loads(raw)
+    except (TypeError, ValueError):
+        return "other", None
+    if not isinstance(msg, dict):
+        return "other", None
+    kind = msg.get("type")
+    if kind == "R":
+        rid = msg.get("requestId")
+        if isinstance(rid, str):
+            rid = int(rid) if re.fullmatch(r"[+-]?[0-9]+", rid) else None
+        if isinstance(rid, bool) or not isinstance(rid, int) or rid != 1:
+            return "other", None
+        if msg.get("success") is True:
+            return "subscribed", None
+        error = msg.get("error")
+        if isinstance(error, dict):
+            said = "：".join(str(error[k]) for k in ("code", "message") if error.get(k))
+        else:
+            said = str(error) if error else ""
+        return "refused", said or "拒绝"
+    if kind == "M":
+        if msg.get("topic") == HEARTBEAT:
+            return "heartbeat", dumps({"method": "heartbeat", "data": msg.get("data")})
+        if msg.get("topic") == topic and isinstance(msg.get("data"), dict):
+            return "event", msg["data"]
+    return "other", None
+
+
+class WalletFeed:
+    """The events of the wallet's own orders (predictWalletEvents/<the sign-in's token>: an order taken or not, a market
+    order's plan, its settlements), each with the moment it arrived (wall ms) — on a connection of its own, until close();
+    nothing is sent again of what came while it was not open."""
+
+    def __init__(self, state: str = "") -> None:
+        self.events: list[tuple[int, dict]] = []
+        # "": still opening; "ok": subscribed; anything else: why there are no events (never with the token in it)
+        self.state = state
+        self.task: asyncio.Task | None = None
+
+    @classmethod
+    def detached(cls, state: str) -> "WalletFeed":
+        """A feed with no connection behind it: ``state`` as given (a test's, with "ok": its events put there by the test)."""
+        return cls(state)
+
+    @classmethod
+    def open(cls, connect: Any, url: str, headers: dict[str, str], jwt: str) -> "WalletFeed":
+        feed = cls()
+        feed.task = asyncio.create_task(feed.session(connect, url, headers, jwt), name="predict-wallet-events")
+        return feed
+
+    def ok(self) -> bool:
+        return self.state == "ok"
+
+    async def ready(self, seconds: float) -> bool:
+        """Subscribed within ``seconds``? (A feed that could not be opened says so in ``state`` at once.)"""
+        until = time.monotonic() + seconds
+        while not self.state and time.monotonic() < until:
+            await asyncio.sleep(0.02)
+        return self.ok()
+
+    def close(self) -> None:
+        task, self.task = self.task, None
+        if task is not None:
+            task.cancel()
+
+    async def session(self, connect: Any, url: str, headers: dict[str, str], jwt: str) -> None:
+        def hide(text: str) -> str:  # (whatever is said of this connection goes to the operator: the token is never in it)
+            return text.replace(jwt, "…") if jwt else text
+
+        def words(error: BaseException) -> str:
+            return clean_error(error) or type(error).__name__
+        try:
+            ws = await connect(url, headers)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.state = hide(f"没连上：{words(error)}")
+            return
+        topic, why = WALLET_TOPIC + jwt, ""
+        try:
+            try:
+                await ws.send(dumps({"method": "subscribe", "requestId": 1, "params": [topic]}))
+            except Exception as error:
+                why = hide(f"订阅没发出去：{words(error)}")
+            while not why:
+                try:
+                    raw = await ws.recv()
+                except Exception as error:
+                    # (closed by Predict in the ordinary way: said as that; anything else with what it was)
+                    why = "" if type(error).__name__ == "ConnectionClosedOK" else hide(f"连接断了：{words(error)}")
+                    break
+                kind, value = wallet_frame(raw, topic)
+                if kind == "subscribed":
+                    self.state = "ok"
+                elif kind == "refused":
+                    why = hide(f"订阅被拒绝：{clean_error(value)}")
+                elif kind == "heartbeat":
+                    try:
+                        await ws.send(value)
+                    except Exception as error:
+                        why = hide(f"连接断了：{words(error)}")
+                elif kind == "event":
+                    self.events.append((now_ms(), value))
+            self.state = why or "连接断了"
+        finally:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), 1.0)

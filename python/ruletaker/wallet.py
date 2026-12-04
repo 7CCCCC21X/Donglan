@@ -126,6 +126,24 @@ def build_order(wallet: "Wallet", token_id: str, maker_amount: int, taker_amount
             "nonce": "0", "feeRateBps": str(int(fee_bps)), "side": 0, "signatureType": 0}
 
 
+# The policy a MARKET order may name: Predict checks it against the balance on its own, not counting what the account's other
+# orders hold.
+SKIP_RESERVED = "SKIP_RESERVED_BALANCE_CHECKS"
+
+
+def market_body(order: dict, signature: str, digest: str, price_per_share: int, skip_reserved: bool = False) -> bytes:
+    """A MARKET order's request body: what of it is not bought once its wait at Predict is over is cancelled — it never rests on
+    the book. Its amounts are a LIMIT order's at the highest price it may pay (limit_amounts): the price signed is
+    ``pricePerShare`` itself, with no slippage on top (as the SDKs send a market order sized in shares). ``skip_reserved``:
+    SKIP_RESERVED asked for."""
+    from .util import dumps_bytes
+    data = {"order": {**order, "signature": signature, "hash": digest}, "strategy": "MARKET",
+            "pricePerShare": str(price_per_share), "slippageBps": "0", "isMinAmountOut": False}
+    if skip_reserved:
+        data["reservedBalancePolicy"] = SKIP_RESERVED
+    return dumps_bytes({"data": data})
+
+
 class Wallet:
     """The signing key, and the account the orders are made for: the key's own address, or a Predict account it controls."""
 

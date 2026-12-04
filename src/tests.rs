@@ -97,6 +97,8 @@ pub struct FakePredict {
     /// taker's fee in shares at ``match_fee_bps``; "none" no event yet; "half" half of each order's fills; "error" the read
     /// fails
     pub match_mode: Cell<&'static str>,
+    /// … one answer each in turn while there are any ("": as it stands), then ``match_mode``
+    pub match_script: RefCell<std::collections::VecDeque<&'static str>>,
     /// the price (wei) the fills were executed at; 0: each order's own limit
     pub exec_price: Cell<u128>,
     pub match_fee_bps: Cell<u128>,
@@ -107,6 +109,39 @@ pub struct FakePredict {
     pub match_pages: RefCell<Vec<Value>>,
     /// each order's limit (its pricePerShare, wei) by its hash
     pub limits: RefCell<HashMap<String, u128>>,
+    /// every request takes this long (ms): the taker's clock is moved on by it as the answer comes back
+    pub trip_ms: Cell<i64>,
+    /// MARKET orders: Predict holds one this long (the speed bump, ms), then matches it or cancels it …
+    pub bump_ms: Cell<i64>,
+    /// … matching it whole at this price (wei) when that is within the order's own; 0: nothing to match
+    pub market_ask: Cell<u128>,
+    /// … or never deciding: it stays open (what Predict says a market order never does)
+    pub market_rests: Cell<bool>,
+    /// … or refusing every one: its matching is not open
+    pub market_closed: Cell<bool>,
+    /// … and refusing one while another of the account's is held, unless it asks to skip the reserved-balance check
+    pub reserve: Cell<bool>,
+    /// the wallet's events of its MARKET orders go here, each stamped with the moment it arrives — and there from the first
+    /// request answered at that moment or after it (trip()): never ahead of its time
+    pub feed: RefCell<Option<Rc<crate::stream::WalletFeed>>>,
+    /// … those on their way
+    pub coming: RefCell<Vec<(i64, Value)>>,
+    /// GET /markets/{id}/orderbook, one answer each in turn while there are any: a book as it stands, or "error" (the read
+    /// fails)
+    pub book_script: RefCell<std::collections::VecDeque<Value>>,
+    /// the requests that fail (HTTP 503): "category", "market" (a market's details), "book", "list" (GET /orders?status=…),
+    /// "remove" (a cancel)
+    pub fail: RefCell<HashSet<&'static str>>,
+}
+
+/// The fake address in the wallet's events and in a refusal's text: never to be seen in what the operator is told.
+pub const FAKE_ADDRESS: &str = "0x8ba1f109551bD432803012645Ac136ddd64DBA72";
+
+/// A moment as Predict writes one ("2026-12-04T13:07:15.312Z").
+pub fn iso(ms: i64) -> String {
+    let (day, h, mi, sec, _) = crate::util::wall(ms, 0);
+    let (y, mo, d) = day.parts();
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{sec:02}.{:03}Z", ms.rem_euclid(1000))
 }
 
 /// A match event as Predict states one: ``shares`` (wei) of the order ``hash`` bought as the taker at ``price`` (wei) from one
@@ -130,7 +165,108 @@ impl FakePredict {
         f.chain_usdt.set(1000 * crate::wallet::WEI);
         f.chain_allowed.set(u128::MAX);
         f.match_fee_bps.set(200);
+        f.bump_ms.set(250);
         Rc::new(f)
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.borrow().as_ref().map(|c| c.get()).unwrap_or(0)
+    }
+
+    /// A request's answer on its way back: the taker's clock moved on — and the wallet's events that arrived meanwhile are in
+    /// its feed.
+    fn trip(&self) {
+        if let (Some(clock), true) = (self.clock.borrow().as_ref(), self.trip_ms.get() > 0) {
+            clock.set(clock.get() + self.trip_ms.get());
+        }
+        let now = self.now();
+        if let Some(feed) = self.feed.borrow().as_ref() {
+            let (mut due, later): (Vec<_>, Vec<_>) = self.coming.borrow_mut().drain(..).partition(|(at, _)| *at <= now);
+            *self.coming.borrow_mut() = later;
+            due.sort_by_key(|(at, _)| *at);
+            feed.events.borrow_mut().extend(due);
+        }
+    }
+
+    /// The MARKET orders whose speed bump is over, matched or cancelled.
+    fn settle(&self) {
+        if self.market_rests.get() {
+            return;
+        }
+        let (now, ask) = (self.now(), self.market_ask.get());
+        for (hash, row) in self.orders.borrow_mut().iter_mut() {
+            if row.sv("strategy") != "MARKET" || row.sv("status") != "OPEN" || now < row.i("placed") + self.bump_ms.get() {
+                continue;
+            }
+            let limit = self.limits.borrow().get(hash).copied().unwrap_or(0);
+            if ask > 0 && ask <= limit {
+                row.insert("status".into(), json!("FILLED"));
+                row.insert("amountFilled".into(), json!(row.s("amount")));
+            } else {
+                row.insert("status".into(), json!("CANCELLED"));
+            }
+        }
+    }
+
+    /// A MARKET order as Predict treats one: taken, held for the speed bump, then matched or cancelled (settle()); its
+    /// events to the wallet's feed.
+    fn market_order(&self, data: &Value) -> Res<Vec<u8>> {
+        self.settle();
+        if self.market_closed.get() {
+            return Err(RemoteError {
+                code: "create_order_market_orders_disabled".into(),
+                ..RemoteError::new("HTTP 400: Market orders are disabled")
+            });
+        }
+        let (now, order) = (self.now(), &data["order"]);
+        let held = self.orders.borrow().values().any(|row| row.sv("strategy") == "MARKET" && row.sv("status") == "OPEN");
+        if self.reserve.get() && held && data["reservedBalancePolicy"] != crate::wallet::SKIP_RESERVED {
+            return Err(RemoteError {
+                code: "create_order_insufficient_collateral_balance".into(),
+                ..RemoteError::new(format!("HTTP 400: Insufficient collateral for {FAKE_ADDRESS}"))
+            });
+        }
+        let oid = format!("id{}", self.created.borrow().len());
+        let hash = order["hash"].as_str().unwrap_or("").to_lowercase();
+        let shares: u128 = order["takerAmount"].as_str().unwrap_or("0").parse().unwrap_or(0);
+        let limit: u128 = data["pricePerShare"].as_str().unwrap_or("0").parse().unwrap_or(0);
+        let row = json!({"id": oid, "status": "OPEN", "strategy": "MARKET", "amount": shares.to_string(), "amountFilled": "0",
+                         "placed": now, "order": {"hash": hash, "salt": order["salt"]}});
+        self.orders.borrow_mut().insert(hash.clone(), row.as_object().cloned().unwrap_or_default());
+        self.limits.borrow_mut().insert(hash.clone(), limit);
+        if self.feed.borrow().is_some() {
+            let (bump, ask) = (self.bump_ms.get(), self.market_ask.get());
+            let event = |kind: &str, at: i64, more: Value| {
+                let mut data = json!({"type": kind, "orderId": oid, "orderHash": hash, "walletAddress": FAKE_ADDRESS, "timestamp": at,
+                                      "details": {"marketId": 77001, "quoteType": "BID", "strategyType": "MARKET"}});
+                for (k, v) in more.as_object().cloned().unwrap_or_default() {
+                    data[k] = v;
+                }
+                self.coming.borrow_mut().push((at + 8, data)); // (on its way 8 ms)
+            };
+            event("orderAccepted", now + 1, json!({}));
+            if self.market_rests.get() {
+            } else if ask > 0 && ask <= limit {
+                let fill = json!({"executedPriceWei": ask.to_string(), "executedSizeWei": shares.to_string(),
+                                  "executedValueWei": (ask * (shares / 10_000_000_000) / 100_000_000).to_string()});
+                event(
+                    "orderMarketMatchPlan",
+                    now + bump + 1,
+                    json!({"amount": shares.to_string(), "amountFilled": "0", "plannedFill": shares.to_string(),
+                           "remainderCancelled": "0", "settlementIds": ["s1"]}),
+                );
+                event("orderTransactionSubmitted", now + bump + 30, json!({"settlementId": "s1", "kind": "PURCHASE", "isMaker": false, "fill": fill}));
+                let fee = shares / 10_000 * self.match_fee_bps.get() * ask.min(WEI - ask) / ask;
+                event(
+                    "orderTransactionSuccess",
+                    now + bump + 2100,
+                    json!({"settlementId": "s1", "isMaker": false, "fill": fill, "fee": {"amountWei": fee.to_string(), "type": "SHARES"}}),
+                );
+            } else {
+                event("orderNotAccepted", now + bump + 1, json!({"reason": "noMarketMatch", "settlementId": null}));
+            }
+        }
+        Self::ok(json!({"orderId": oid, "orderHash": hash, "removalLockedUntil": iso(now + self.bump_ms.get())}))
     }
 
     pub fn list(&self, mid: &str, slug: &str, status: &str) {
@@ -156,6 +292,9 @@ impl FakePredict {
             return Self::ok(json!({"token": format!("h.{payload}.s")}));
         }
         if let Some(slug) = path.strip_prefix("/categories/") {
+            if self.fail.borrow().contains("category") {
+                return Err(RemoteError::new("HTTP 503: categories unavailable"));
+            }
             let Some(mid) = self.categories.borrow().get(slug).cloned() else { return not_found() };
             let market = self.markets.borrow().get(&mid).cloned().unwrap_or_default();
             return Self::ok(json!({"slug": slug, "markets": [market]}));
@@ -164,6 +303,14 @@ impl FakePredict {
             if let Some(mid) = rest.strip_suffix("/orderbook") {
                 if let Some(clock) = self.clock.borrow().as_ref() {
                     clock.set(clock.get() + self.book_ms.get()); // (the read took that long)
+                }
+                if self.fail.borrow().contains("book") {
+                    return Err(RemoteError::new("HTTP 503: orderbook unavailable"));
+                }
+                match self.book_script.borrow_mut().pop_front() {
+                    Some(Value::String(_)) => return Err(RemoteError::new("HTTP 503: orderbook unavailable")),
+                    Some(scripted) => return Self::ok(scripted),
+                    None => {}
                 }
                 if let Some(b) = self.books.borrow().get(mid) {
                     return Self::ok(b.clone());
@@ -175,6 +322,9 @@ impl FakePredict {
                     levels.iter().map(|(p, q)| json!([p.to_string(), q.to_string()])).collect()
                 };
                 return Self::ok(json!({"bids": rows(&bids), "asks": rows(&asks)}));
+            }
+            if self.fail.borrow().contains("market") {
+                return Err(RemoteError::new("HTTP 503: markets unavailable"));
             }
             let Some(m) = self.markets.borrow().get(rest).cloned() else { return not_found() };
             return Self::ok(Value::Object(m));
@@ -194,6 +344,9 @@ impl FakePredict {
                 if expiration * 1000 < clock.get() + 120_000 {
                     return Err(RemoteError::new("HTTP 400: expiry is too soon (minimum 2 minutes from now)"));
                 }
+            }
+            if body["data"]["strategy"] == "MARKET" {
+                return self.market_order(&body["data"]);
             }
             let shares: u128 = order["takerAmount"].as_str().unwrap_or("0").parse().unwrap_or(0);
             let filled = ((self.fill_on_create.get() * 1e18) as u128).min(shares);
@@ -215,6 +368,9 @@ impl FakePredict {
             return Self::ok(json!({"orderId": oid, "orderHash": hash}));
         }
         if path == "/orders/remove" {
+            if self.fail.borrow().contains("remove") {
+                return Err(RemoteError::new("HTTP 503: remove unavailable"));
+            }
             let body: Value = serde_json::from_slice(body.unwrap_or(b"{}")).unwrap_or_default();
             let ids: Vec<String> =
                 body["data"]["ids"].as_array().map(|a| a.iter().map(crate::util::py_str).collect()).unwrap_or_default();
@@ -239,7 +395,7 @@ impl FakePredict {
             return Self::ok(json!({"removed": ids, "noop": []}));
         }
         if let (Some(query), "GET") = (path.strip_prefix("/orders/matches"), method) {
-            let mode = self.match_mode.get();
+            let mode = self.match_script.borrow_mut().pop_front().unwrap_or(self.match_mode.get());
             if mode == "error" {
                 return Err(RemoteError::new("HTTP 503: matches unavailable"));
             }
@@ -267,10 +423,23 @@ impl FakePredict {
             }
             return Self::ok(json!(rows));
         }
+        if let (Some(query), "GET") = (path.strip_prefix("/orders?"), method) {
+            if self.fail.borrow().contains("list") {
+                return Err(RemoteError::new("HTTP 503: orders unavailable"));
+            }
+            self.settle();
+            let status = query.split('&').find_map(|part| part.strip_prefix("status=")).unwrap_or("OPEN");
+            let mut rows: Vec<Obj> = self.orders.borrow().values().filter(|row| row.sv("status") == status).cloned().collect();
+            // (the newest first)
+            rows.sort_by_key(|row| std::cmp::Reverse(row.s("id").trim_start_matches("id").parse::<i64>().unwrap_or(0)));
+            return Self::ok(json!(rows));
+        }
         if let Some(hash) = path.strip_prefix("/orders/") {
+            self.settle();
             match self.order_reads.borrow_mut().pop_front().unwrap_or("") {
                 "empty" => return Self::ok(json!({})),
                 "timeout" => return Err(RemoteError::new("网络错误 (TimeoutError: timed out)")),
+                "missing" => return not_found(),
                 _ => {}
             }
             let Some(row) = self.orders.borrow().get(&hash.to_lowercase()).cloned() else { return not_found() };
@@ -375,6 +544,7 @@ impl Transport for FakePredict {
                     }
                     if self.lose_answer.get() {
                         let _ = self.answer(method, &path, Some(raw));
+                        self.trip();
                         return Err(RemoteError::new("网络错误 (TimeoutError: timed out)"));
                     }
                 }
@@ -382,7 +552,9 @@ impl Transport for FakePredict {
             if method == "GET" && path.starts_with("/markets/") && !path.ends_with("/orderbook") && self.market_delay.get() > 0.0 {
                 crate::sync::sleep(self.market_delay.get()).await; // (answered as it stands once the wait is over)
             }
-            self.answer(method, &path, req.payload.as_deref().map(Vec::as_slice))
+            let answer = self.answer(method, &path, req.payload.as_deref().map(Vec::as_slice));
+            self.trip(); // (the answer on its way back)
+            answer
         })
     }
 }
@@ -2142,11 +2314,16 @@ fn the_kept_reviews_and_order_tests_never_pile_up() {
             let mut t = r.me.borrow_mut();
             t.store.put("test:0xold", &json!({"at": now - taker::KEEP_DAYS * crate::util::DAY_MS - 1, "hash": "0xold"}));
             t.store.put("test:0xnew", &json!({"at": now - crate::util::DAY_MS, "hash": "0xnew"}));
+            // … and a trial's
+            t.store.put("trial:1", &json!({"at": now - taker::KEEP_DAYS * crate::util::DAY_MS - 1, "steps": []}));
+            t.store.put("trial:2", &json!({"at": now - taker::KEEP_DAYS * crate::util::DAY_MS + 1, "steps": []}));
             t.plan(now);
         }
         let t = r.me.borrow();
         assert!(t.store.get("test:0xold").is_none());
         assert!(t.store.get("test:0xnew").is_some());
+        assert!(t.store.get("trial:1").is_none());
+        assert!(t.store.get("trial:2").is_some());
     });
 }
 
@@ -4691,5 +4868,1332 @@ fn what_was_told_of_a_fill_is_on_the_disk_and_a_restart_tells_nothing_again() {
         orders::executions(&again.me).await;
         assert!(match_reads(&again) == 1 && told(&fake2, &tg2, "成交").await.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+// -- the small live trial --
+
+/// A taker two minutes into a BTC quarter hour: that market listed with a speed bump, its book 48¢ / 50¢, every request 40 ms,
+/// the wallet's events on a test's feed.
+fn trial_rig(pairs: &[(&str, &str)]) -> Rig {
+    let r = rig(start() - 3_600_000 + 120_000, pairs);
+    r.api.list(MID, &format!("btc-updown-15m-{}", (start() - 3_600_000) / 1000), "OPEN");
+    if let Some(market) = r.api.markets.borrow_mut().get_mut(MID) {
+        market.insert("question".into(), json!("BTC Up or Down - 15 minute"));
+        market.insert("speedBump".into(), json!({"delayMs": 250, "isRemovalLocked": true}));
+    }
+    r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [["0.48", "10"]], "asks": [["0.50", "10"]]}));
+    r.api.trip_ms.set(40);
+    r.api.key_limits.borrow_mut().insert("k".into(), "ratelimit-limit: 500; ratelimit-remaining: 480".into());
+    let feed = crate::stream::WalletFeed::detached("ok");
+    *r.api.feed.borrow_mut() = Some(feed.clone());
+    *r.stream.fake_feed.borrow_mut() = Some(feed);
+    r
+}
+
+/// The trial's runs, by name: (the taker made ready for it, what is asked: "" or "buy").
+pub const TRIAL_RUNS: [&str; 28] = [
+    "plain",
+    "reserved_buy",
+    "refused",
+    "lost",
+    "lost_unread",
+    "lost_silent",
+    "rests",
+    "rests_noop",
+    "rests_silent",
+    "rests_remove_down",
+    "rests_unread",
+    "rests_flaky",
+    "burst_half_lost",
+    "burst_refused",
+    "cent_fill",
+    "bare",
+    "feed_late",
+    "paused_at_once",
+    "paused_midway",
+    "paused_at_the_end",
+    "buy_cancelled",
+    "buy_unread",
+    "buy_matches_down",
+    "buy_matches_late",
+    "buy_at_the_top",
+    "buy_rests",
+    "buy_no_book",
+    "buy_no_asks",
+];
+
+fn trial_run(name: &str) -> (Rig, &'static str) {
+    let r = trial_rig(&[]);
+    let api = r.me.borrow().api.clone();
+    let book = || json!({"bids": [["0.48", "10"]], "asks": [["0.50", "10"]]});
+    // ``then`` done (to the taker, to Predict) as the n-th order is about to leave
+    let as_it_leaves = |n: usize, then: fn(&Me, &FakePredict)| {
+        let (me, fake, left) = (Rc::downgrade(&r.me), Rc::downgrade(&r.api), Rc::new(Cell::new(0)));
+        *api.pre_send.borrow_mut() = Some(Rc::new(move || {
+            left.set(left.get() + 1);
+            if let (true, Some(me), Some(fake)) = (left.get() == n, me.upgrade(), fake.upgrade()) {
+                then(&me, &fake);
+            }
+        }));
+    };
+    // the operator pauses as the n-th order is about to leave
+    let pause_at = |n: usize| as_it_leaves(n, |me, _| me.borrow_mut().paused = "手动暂停".into());
+    let args = match name {
+        "plain" => "",
+        "reserved_buy" => {
+            // the balance held for an order on its way; the purchase matched at the ask, under its cap
+            r.api.reserve.set(true);
+            r.api.market_ask.set(WEI / 2);
+            r.api.exec_price.set(WEI / 2);
+            "buy"
+        }
+        "refused" => {
+            *r.api.create_error.borrow_mut() = Some(RemoteError {
+                code: "create_order_market_orders_disabled".into(),
+                ..RemoteError::new(format!("HTTP 400: Market orders are disabled (maker {FAKE_ADDRESS})"))
+            });
+            ""
+        }
+        "lost" => {
+            r.api.lose_answer.set(true);
+            ""
+        }
+        "lost_unread" | "lost_silent" => {
+            // … and no read of it answered: its events alone say what became of it — or, with none, nothing is known of it,
+            // not even the id to withdraw it by
+            r.api.lose_answer.set(true);
+            r.api.order_reads.borrow_mut().extend(["timeout"; 10]);
+            if name == "lost_silent" {
+                *r.api.feed.borrow_mut() = None;
+            }
+            ""
+        }
+        "rests" => {
+            r.api.market_rests.set(true);
+            ""
+        }
+        "rests_noop" | "rests_silent" | "rests_remove_down" => {
+            // the order left open, and its cancel answered as nothing to do, without naming it, not at all
+            r.api.market_rests.set(true);
+            match name {
+                "rests_noop" => r.api.remove_mode.set("noop"),
+                "rests_silent" => r.api.remove_mode.set("silent"),
+                _ => drop(r.api.fail.borrow_mut().insert("remove")),
+            }
+            ""
+        }
+        "rests_unread" => {
+            // the order left open and no read of it answered: withdrawn by the id its own answer gave
+            r.api.market_rests.set(true);
+            r.api.order_reads.borrow_mut().extend(["timeout"; 10]);
+            ""
+        }
+        "rests_flaky" => {
+            // the order left open: read once, then Predict knows nothing of it, then a read fails — its fields are those of
+            // the read that knew it, its last word the last one Predict gave
+            r.api.market_rests.set(true);
+            r.api.order_reads.borrow_mut().extend(["", "missing", "timeout"]);
+            r.api.order_reads.borrow_mut().extend(["missing"; 7]);
+            ""
+        }
+        "cent_fill" => {
+            r.api.market_ask.set(WEI / 100);
+            ""
+        }
+        "bare" => {
+            // no events, no bids, a market that names no speed bump, no rate-limit headers; Predict slow to show a new order,
+            // its lists unreadable
+            *r.stream.fake_feed.borrow_mut() = None;
+            *r.api.feed.borrow_mut() = None;
+            r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [], "asks": [["0.50", "10"]]}));
+            if let Some(market) = r.api.markets.borrow_mut().get_mut(MID) {
+                market.remove("speedBump");
+                market.insert("question".into(), json!(""));
+            }
+            r.api.key_limits.borrow_mut().clear();
+            r.api.order_reads.borrow_mut().push_back("missing");
+            r.api.fail.borrow_mut().insert("list");
+            ""
+        }
+        "feed_late" => {
+            // the events' subscription not answered within the wait (a test's: 50 ms)
+            let feed = crate::stream::WalletFeed::detached("");
+            *r.stream.fake_feed.borrow_mut() = Some(feed);
+            *r.api.feed.borrow_mut() = None;
+            r.me.borrow_mut().feed_wait_s = 0.05;
+            ""
+        }
+        "burst_half_lost" => {
+            // every order left open, a cancel answered as nothing to do: the steps go on. From the first burst's fifth order
+            // on the answers are lost and no read of those orders is answered: they have no id to withdraw them by
+            r.api.market_rests.set(true);
+            r.api.remove_mode.set("noop");
+            r.api.order_reads.borrow_mut().extend([""; 14]);
+            r.api.order_reads.borrow_mut().extend(["timeout"; 6]);
+            as_it_leaves(6, |_, fake| fake.lose_answer.set(true));
+            ""
+        }
+        "burst_refused" => {
+            // the market's matching closes after the first order: every order of the bursts is refused, and both are sent
+            as_it_leaves(2, |_, fake| fake.market_closed.set(true));
+            ""
+        }
+        "paused_at_once" => {
+            pause_at(1);
+            ""
+        }
+        "paused_midway" => {
+            pause_at(4);
+            ""
+        }
+        "paused_at_the_end" => {
+            // (in the last step: nothing is left undone)
+            pause_at(15);
+            ""
+        }
+        "buy_cancelled" => "buy", // (nothing to match within its cap)
+        "buy_unread" => {
+            // (an ask that is no whole number of cents as the machine counts: 0.57 × 100 = 56.99999999999999)
+            r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [["0.55", "10"]], "asks": [["0.57", "10"]]}));
+            r.api.market_ask.set(57 * WEI / 100);
+            r.api.match_mode.set("none");
+            "buy"
+        }
+        "buy_matches_down" => {
+            r.api.market_ask.set(WEI / 2);
+            r.api.match_mode.set("error");
+            "buy"
+        }
+        "buy_matches_late" => {
+            // the match records: a read that fails, one with nothing yet, then the fills — Predict matched it at its own cap,
+            // not at the 50¢ ask
+            r.api.market_ask.set(52 * WEI / 100);
+            r.api.match_script.borrow_mut().extend(["error", "none"]);
+            "buy"
+        }
+        "buy_rests" => {
+            // the purchase left open (the cent orders before it were not): withdrawn
+            as_it_leaves(22, |_, fake| fake.market_rests.set(true));
+            "buy"
+        }
+        "buy_at_the_top" => {
+            // an ask near the top: the cap is 99¢ and no higher
+            r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [["0.97", "10"]], "asks": [["0.98", "10"]]}));
+            r.api.market_ask.set(98 * WEI / 100);
+            r.api.exec_price.set(98 * WEI / 100);
+            "buy"
+        }
+        "buy_no_book" => {
+            r.api.book_script.borrow_mut().extend([book(), json!("error")]);
+            "buy"
+        }
+        "buy_no_asks" => {
+            r.api.book_script.borrow_mut().extend([book(), json!({"bids": [["0.48", "10"]], "asks": []})]);
+            "buy"
+        }
+        other => panic!("no such run: {other}"),
+    };
+    (r, args)
+}
+
+/// A run done: (what the operator is told, the record kept — without its copy of the lines).
+async fn trial_done(name: &str) -> (String, Value, Rig) {
+    let (r, args) = trial_run(name);
+    let text = taker::trial::trial(&r.me, args).await;
+    let kept: Vec<Value> = r.me.borrow().store.items("trial:").map(|(_, v)| v.clone()).collect();
+    assert_eq!(kept.len(), 1, "{name}: {text}");
+    let mut found = kept[0].clone();
+    let lines = found.as_object_mut().and_then(|o| o.remove("lines")).unwrap_or_default();
+    assert_eq!(lines, json!(text.split('\n').collect::<Vec<_>>()), "{name}: the lines kept are the lines told");
+    (text, found, r)
+}
+
+/// The trial's refusals, by name: what the operator is told when it does not start.
+pub const TRIAL_GATES: [&str; 26] = [
+    "usage",
+    "busy_now",
+    "busy_soon",
+    "stopping",
+    "cooling",
+    "testing",
+    "speeding",
+    "trialing",
+    "no_wallet",
+    "switch_off",
+    "paused",
+    "late",
+    "sign_in",
+    "no_market",
+    "market_error",
+    "details_error",
+    "not_open",
+    "no_up",
+    "book_error",
+    "no_asks",
+    "low_ask",
+    "no_balance",
+    "poor",
+    "poor_buy",
+    "test_while_trialing",
+    "speed_while_trialing",
+];
+
+async fn trial_gate(name: &str) -> String {
+    let r = if name == "switch_off" { trial_rig(&[("LIVE_TRADING_ALLOWED", "off")]) } else { trial_rig(&[]) };
+    let mut args = "";
+    match name {
+        "usage" => args = "sell",
+        "busy_now" => r.me.borrow_mut().fast = true,
+        "busy_soon" => {
+            // a window the taker follows comes up: its near stretch begins in 100 s
+            r.clock.set(start() - 3_600_000);
+            r.me.borrow_mut().plan(start() - 3_600_000);
+            r.clock.set(start() - taker::NEAR_MS - 100_000);
+        }
+        "stopping" => r.me.borrow().stop.set(),
+        "cooling" => r.me.borrow().api.cool_key(0),
+        "testing" => r.me.borrow_mut().testing = true,
+        "speeding" => r.me.borrow_mut().speeding = true,
+        "trialing" | "test_while_trialing" | "speed_while_trialing" => r.me.borrow_mut().trialing = true,
+        "no_wallet" => r.me.borrow_mut().wallet = None,
+        "switch_off" => {}
+        "paused" => r.me.borrow_mut().paused = "手动暂停".into(),
+        "late" => r.clock.set(start() - 3_600_000 + 900_000 - 179_999),
+        "sign_in" => *r.api.auth_error.borrow_mut() = Some("HTTP 401: invalid signature".into()),
+        "no_market" => r.api.categories.borrow_mut().clear(),
+        "market_error" => drop(r.api.fail.borrow_mut().insert("category")),
+        "details_error" => drop(r.api.fail.borrow_mut().insert("market")),
+        "not_open" => {
+            if let Some(market) = r.api.markets.borrow_mut().get_mut(MID) {
+                market.insert("tradingStatus".into(), json!("MATCHING_NOT_ENABLED"));
+            }
+        }
+        "no_up" => {
+            if let Some(market) = r.api.markets.borrow_mut().get_mut(MID) {
+                market.insert("outcomes".into(), json!([{"name": "Up", "indexSet": 1, "onChainId": TOKEN_UP}]));
+            }
+        }
+        "book_error" => drop(r.api.fail.borrow_mut().insert("book")),
+        "no_asks" => drop(r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [["0.48", "10"]], "asks": []}))),
+        "low_ask" => drop(r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [], "asks": [["0.09", "10"]]}))),
+        "no_balance" => r.me.borrow_mut().usdt = None,
+        "poor" => r.me.borrow_mut().usdt = Some(99 * WEI / 100),
+        "poor_buy" => {
+            r.me.borrow_mut().usdt = Some(101 * WEI / 100);
+            args = "buy";
+        }
+        other => panic!("no such gate: {other}"),
+    }
+    let text = match name {
+        "test_while_trialing" => control::order_test(&r.me).await,
+        "speed_while_trialing" => control::speed_test(&r.me, "").await,
+        _ => taker::trial::trial(&r.me, args).await,
+    };
+    assert!(r.created().is_empty(), "{name}: an order went out all the same");
+    assert_eq!(r.me.borrow().store.items("trial:").count(), 0, "{name}");
+    // (a trial that did not begin leaves no mark; one under way keeps its own)
+    let marked = matches!(name, "trialing" | "test_while_trialing" | "speed_while_trialing");
+    assert_eq!(r.me.borrow().trialing, marked, "{name}: the mark");
+    text
+}
+
+/// The last trial asked for again (/trial last), by name: what the operator is told.
+pub const TRIAL_LASTS: [&str; 7] =
+    ["none", "after_a_run", "newest_of_two", "same_moment", "cut_short", "trialing", "whatever_the_taker_does"];
+
+async fn trial_last(name: &str) -> String {
+    let told = |at: i64, word: &str| json!({"at": at, "steps": [], "lines": [format!("🧪 {word}"), "第二行"]});
+    let (r, ran) = match name {
+        "after_a_run" => {
+            let (text, _, r) = trial_done("plain").await;
+            (r, Some(text))
+        }
+        "whatever_the_taker_does" => (trial_rig(&[("LIVE_TRADING_ALLOWED", "off")]), None),
+        _ => (trial_rig(&[]), None),
+    };
+    match name {
+        "none" | "after_a_run" => {}
+        "newest_of_two" => {
+            // (the newest by the moment it began: not by its key's spelling, not the one written last)
+            let mut t = r.me.borrow_mut();
+            t.store.put("trial:1000", &told(1000, "后一次"));
+            t.store.put("trial:999", &told(999, "前一次"));
+        }
+        "same_moment" => {
+            // (records no trial writes — one moment under three keys: the greatest key's, the same in both versions)
+            let mut t = r.me.borrow_mut();
+            for key in ["trial:b", "trial:c", "trial:a"] {
+                t.store.put(key, &told(7, key));
+            }
+        }
+        "cut_short" => {
+            // the service stopped after the trial's first step: its record holds what was found by then, and no report
+            let (_, mut found, _) = trial_done("plain").await;
+            let first = found["steps"][0].clone();
+            found["steps"] = json!([first]);
+            r.me.borrow_mut().store.put("trial:1", &found);
+        }
+        "trialing" => {
+            let mut t = r.me.borrow_mut();
+            t.store.put("trial:1000", &told(1000, "上一次"));
+            t.trialing = true;
+        }
+        "whatever_the_taker_does" => {
+            // in a race, paused, stopping, the key cooling, a test and a measurement under way, the hard switch off
+            r.me.borrow().api.cool_key(0);
+            let mut t = r.me.borrow_mut();
+            t.store.put("trial:1000", &told(1000, "上一次"));
+            t.fast = true;
+            t.paused = "手动暂停".into();
+            t.testing = true;
+            t.speeding = true;
+            t.stop.set();
+        }
+        other => panic!("no such case: {other}"),
+    }
+    let (sent, kept) = (r.created().len(), r.me.borrow().store.items("trial:").count());
+    let text = taker::trial::trial(&r.me, " Last ").await;
+    if let Some(ran) = ran {
+        assert_eq!(text, ran, "{name}: the run's own words");
+    }
+    assert_eq!(r.created().len(), sent, "{name}: it sends nothing");
+    assert_eq!(r.me.borrow().store.items("trial:").count(), kept, "{name}: it keeps nothing new");
+    assert_eq!(r.me.borrow().trialing, name == "trialing", "{name}: the mark is as it was");
+    text
+}
+
+/// Reports of things no run here meets: a run's record, changed.
+fn trial_reports() -> Vec<(&'static str, Value)> {
+    let plain = crate::parity::vectors("trial.json")["runs"][0]["found"].clone();
+    let with = |edit: &dyn Fn(&mut Value)| {
+        let mut found = plain.clone();
+        edit(&mut found);
+        found
+    };
+    vec![
+        ("a_new_connection_and_a_lock_not_read", with(&|f| {
+            let o = &mut f["steps"][0]["orders"][0];
+            o["connect"] = json!(183);
+            o["queued"] = json!(12);
+            o["locked"] = Value::Null;
+            o["locked_raw"] = json!("soon");
+            o["limits"] = json!("");
+        })),
+        ("no_lock_named", with(&|f| f["steps"][0]["orders"][0]["locked"] = Value::Null)),
+        ("the_single_order_not_sent", with(&|f| {
+            let o = &mut f["steps"][0]["orders"][0];
+            o["result"] = json!("not_sent");
+            o["error"] = json!("已暂停（手动暂停）");
+            f["steps"] = json!([f["steps"][0]]);
+            f["stopped"] = json!("单张这一步的单没发出");
+        })),
+        ("refused_with_no_code", with(&|f| {
+            let o = &mut f["steps"][0]["orders"][0];
+            o["result"] = json!("refused");
+            o["error"] = json!("HTTP 400: bad request");
+            f["steps"] = json!([f["steps"][0]]);
+        })),
+        ("still_open_and_not_withdrawn", with(&|f| {
+            let step = &mut f["steps"][0];
+            step["orders"][0]["final"] = json!("");
+            step["orders"][0]["events"] = json!([]);
+            step["reads"] = json!([{"at": 80, "status": "失败", "filled": 0.0, "error": "HTTP 503: x"},
+                                   {"at": 240, "status": "查不到", "filled": 0.0, "error": ""}]);
+            step["lists"] = json!([{"at": 120, "status": "OPEN", "ms": 40, "found": false, "index": 0, "count": 3, "error": ""}]);
+            step["fields"] = json!("");
+            f["steps"] = json!([step.clone()]);
+        })),
+        ("a_final_word_with_no_event_and_no_read_of_it", with(&|f| {
+            let step = &mut f["steps"][0];
+            step["orders"][0]["events"] = json!([{"type": "orderAccepted", "note": "", "at": 9, "ts": null}]);
+            step["reads"] = json!([]);
+        })),
+        ("a_final_word_read_and_no_event", with(&|f| f["steps"][0]["orders"][0]["events"] = json!([]))),
+        ("over_by_its_events_and_never_read", with(&|f| {
+            let step = &mut f["steps"][0];
+            step["orders"][0]["final"] = json!("查不到");
+            step["reads"] = json!([{"at": 80, "status": "查不到", "filled": 0.0, "error": ""}]);
+            step["lists"] = json!([]);
+            step["fields"] = json!("");
+        })),
+        ("over_by_one_event_with_no_stamp_to_time_it_by", with(&|f| {
+            let step = &mut f["steps"][0];
+            step["orders"][0]["final"] = json!("OPEN");
+            step["orders"][0]["events"] = json!([{"type": "orderExpired", "note": "", "at": 400, "ts": null}]);
+            step["reads"] = json!([{"at": 80, "status": "OPEN", "filled": 0.0, "error": ""}]);
+        })),
+        ("a_burst_of_every_kind", with(&|f| {
+            let orders = f["steps"][1]["orders"].as_array_mut().unwrap();
+            orders[1]["result"] = json!("refused");
+            orders[1]["code"] = json!("create_order_duplicate_order");
+            orders[1]["error"] = json!("HTTP 400: duplicate");
+            orders[2]["result"] = json!("refused");
+            orders[2]["error"] = json!("HTTP 400: no code");
+            orders[3]["result"] = json!("not_sent");
+            orders[3]["error"] = json!("限流冷却中");
+            orders[4]["result"] = json!("lost");
+            orders[4]["error"] = json!("网络错误 (TimeoutError: timed out)");
+            orders[4]["final"] = json!("");
+            orders[5]["connect"] = json!(120);
+            orders[5]["queued"] = json!(31);
+            orders[5]["ms"] = json!(95);
+            orders[6]["final"] = json!("OPEN");
+            orders[6]["events"] = json!([]);
+            orders[7]["events"] = json!([{"type": "orderAccepted", "note": "", "at": 9, "ts": 1},
+                                         {"type": "orderNotAccepted", "note": "rejectedDuplicate", "at": 20, "ts": 12}]);
+            for o in orders.iter_mut().take(4).skip(1) {
+                o["events"] = json!([]);
+            }
+            f["steps"][1]["withdrawn"] = json!("1 张过了该取消的时间还没有结果：撤单失败，HTTP 503: x（没撤掉的签的是 300 秒后过期）");
+            f["steps"][1]["resting"] = json!(true);
+            f["steps"] = json!([f["steps"][0], f["steps"][1]]);
+            f["stopped"] = json!("有测试单可能还挂在盘口上");
+        })),
+        ("a_burst_nothing_was_taken_of", with(&|f| {
+            for o in f["steps"][1]["orders"].as_array_mut().unwrap() {
+                o["result"] = json!("refused");
+                o["code"] = json!("create_order_market_orders_disabled");
+                o["error"] = json!("HTTP 400: disabled");
+                o["limits"] = json!("");
+                o["events"] = json!([]);
+            }
+            f["steps"] = json!([f["steps"][0], f["steps"][1]]);
+        })),
+        ("subscribed_and_no_event", with(&|f| {
+            for step in f["steps"].as_array_mut().unwrap() {
+                for o in step["orders"].as_array_mut().unwrap() {
+                    o["events"] = json!([]);
+                }
+            }
+        })),
+        ("a_purchase_with_a_fee_in_usdt_and_shares", with(&|f| {
+            let step = json!({"kind": "buy", "skip": false, "error": "", "reads": [{"at": 80, "status": "FILLED", "filled": 0.0, "error": ""}],
+                              "lists": [], "fields": "id,status", "withdrawn": "", "cap": 99, "ask": 97, "shares": 1.02,
+                              "exec": {"shares": 1.02, "value": 1.0098, "fee_shares": 0.01, "fee_usdt": 0.002}, "exec_reads": 3,
+                              "exec_at": 4540,
+                              "orders": [{"sent": 9000, "ms": 40, "hash": "0xabc", "id": "id9", "queued": 0, "connect": null,
+                                          "code": "", "error": "", "locked": null, "locked_raw": "", "limits": "", "final": "FILLED",
+                                          "filled": 0.0, "events": [], "result": "ok"}]});
+            f["steps"].as_array_mut().unwrap().push(step);
+        })),
+        ("a_purchase_with_no_fee", with(&|f| {
+            let step = json!({"kind": "buy", "skip": false, "error": "", "reads": [], "lists": [], "fields": "", "withdrawn": "",
+                              "cap": 52, "ask": 50, "shares": 1.93, "exec_reads": 1, "exec_at": 1540,
+                              "exec": {"shares": 1.93, "value": 0.965, "fee_shares": 0.0, "fee_usdt": 0.0},
+                              "orders": [{"sent": 9000, "ms": 40, "hash": "0xabc", "id": "", "queued": 0, "connect": null,
+                                          "code": "", "error": "网络错误", "locked": null, "locked_raw": "", "limits": "", "final": "FILLED",
+                                          "filled": 1.93, "events": [], "result": "lost"}]});
+            f["steps"].as_array_mut().unwrap().push(step);
+        })),
+        ("a_purchase_known_by_its_events_alone", with(&|f| {
+            let seen = json!([{"type": "orderAccepted", "note": "", "at": 9, "ts": 1},
+                              {"type": "orderTransactionSubmitted", "note": "", "at": 288, "ts": 280},
+                              {"type": "orderTransactionSuccess", "note": "1.93 份 × 50¢，手续费 0.0386 份", "at": 2358, "ts": 2350}]);
+            let step = json!({"kind": "buy", "skip": false, "error": "", "reads": [], "lists": [], "fields": "", "withdrawn": "",
+                              "resting": false, "cap": 52, "ask": 50, "shares": 1.93, "exec": null, "exec_reads": 6,
+                              "exec_error": "HTTP 503: matches unavailable",
+                              "orders": [{"sent": 9000, "ms": 40, "hash": "0xabc", "id": "id9", "queued": 0, "connect": null,
+                                          "code": "", "error": "", "locked": null, "locked_raw": "", "limits": "", "final": "查不到",
+                                          "filled": 0.0, "events": seen, "result": "ok"}]});
+            f["steps"].as_array_mut().unwrap().push(step);
+        })),
+        ("a_purchase_refused", with(&|f| {
+            let order = |code: &str| json!({"sent": 9000, "ms": 40, "hash": "0xabc", "id": "", "queued": 0, "connect": null,
+                                            "code": code, "error": "HTTP 400: no", "locked": null, "locked_raw": "", "limits": "",
+                                            "final": "", "filled": 0.0, "events": [], "result": "refused"});
+            let step = json!({"kind": "buy", "skip": false, "error": "", "reads": [], "lists": [], "fields": "", "withdrawn": "",
+                              "cap": 52, "ask": 50, "shares": 1.93, "exec": null, "exec_reads": 0,
+                              "orders": [order("create_order_price_out_of_range")]});
+            f["steps"].as_array_mut().unwrap().push(step);
+        })),
+        ("a_purchase_refused_with_no_code", with(&|f| {
+            let step = json!({"kind": "buy", "skip": false, "error": "", "reads": [], "lists": [], "fields": "", "withdrawn": "",
+                              "cap": 52, "ask": 50, "shares": 1.93, "exec": null, "exec_reads": 0,
+                              "orders": [{"sent": 9000, "ms": 40, "hash": "0xabc", "id": "", "queued": 0, "connect": null,
+                                          "code": "", "error": "HTTP 400: no", "locked": null, "locked_raw": "", "limits": "",
+                                          "final": "", "filled": 0.0, "events": [], "result": "refused"}]});
+            f["steps"].as_array_mut().unwrap().push(step);
+        })),
+        ("only_the_default_burst", with(&|f| f["steps"] = json!([f["steps"][0], f["steps"][1]]))),
+        ("nothing_done", with(&|f| {
+            f["steps"] = json!([]);
+            f["stopped"] = json!("测试单做不出来（价格必须大于 0）");
+            f["feed"] = json!("没连上：网络错误");
+        })),
+    ]
+}
+
+/// The small parts' inputs: [what, input] — their outputs are in the vector.
+fn trial_units() -> Vec<(&'static str, Value)> {
+    let event = |kind: &str, more: Value| {
+        let mut data = json!({"type": kind, "orderId": "77", "orderHash": "0xAbC", "walletAddress": FAKE_ADDRESS, "timestamp": 1_000_250});
+        for (k, v) in more.as_object().cloned().unwrap_or_default() {
+            data[k] = v;
+        }
+        data
+    };
+    let fill = json!({"executedPriceWei": "500000000000000000", "executedSizeWei": "1930000000000000000", "executedValueWei": "965000000000000000"});
+    let mut out = vec![];
+    for text in [
+        "HTTP 400: maker 0x8ba1f109551bD432803012645Ac136ddd64DBA72 has no funds",
+        "0x1234567 stays, 0x12345678 goes, 0X00000000AB goes",
+        "hash 0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.",
+        "00x123456789 x0x1 0x 0",
+        "没有十六进制",
+        "",
+    ] {
+        out.push(("scrub", json!(text)));
+    }
+    for text in ["OPEN", "create_order_x9", "", "a b", "a-b", "订单", &"a".repeat(40), &"a".repeat(41)] {
+        out.push(("plain", json!(text)));
+    }
+    for text in [
+        "2026-12-04T13:07:15.312Z",
+        "2026-12-04T13:07:15Z",
+        "2026-12-04T13:07:15.3Z",
+        "2026-12-04T13:07:15.123456789Z",
+        "2026-12-04T13:07:15.1234567890Z",
+        "2026-12-04T21:07:15.312+08:00",
+        "2026-12-04T08:07:15-05:00",
+        "2026-12-04T13:07:15.312+0800",
+        "2026-12-04T13:07:15.312",
+        "2026-12-04 13:07:15.312Z",
+        "2026-12-04T13:07:15,312Z",
+        "2026-12-04T13:07:15.Z",
+        "2026-13-04T13:07:15Z",
+        "2026-12-32T13:07:15Z",
+        "2026-12-00T13:07:15Z",
+        "2026-00-04T13:07:15Z",
+        "2026-12-04T24:07:15Z",
+        "2026-12-04T13:60:15Z",
+        "2026-12-04T13:07:60Z",
+        "2026-12-04T23:59:59.999Z",
+        "1970-01-01T00:00:00Z",
+        "2026-12-04T13:07:1xZ",
+        "2026-12-04T13:07:15+0a:00",
+        "2026-12-04T13:07:15*08:00",
+        "2026-12-04T13:07:15+08-00",
+        "1796389635312",
+        "1796389635",
+        "99999999999",
+        "100000000000",
+        " 1796389635312 ",
+        "12345678901234567",
+        "",
+        "soon",
+        "２０２６-12-04T13:07:15Z",
+        "-1796389635312",
+    ] {
+        out.push(("stamp_ms", json!(text)));
+    }
+    for row in [
+        json!({"status": "OPEN", "id": "1", "order": {"salt": "1", "hash": "0x"}, "amount": "5", "a b": 1, "z": {}, "订": 2}),
+        json!({}),
+        json!({(&"k".repeat(200)): 1, "b": {(&"n".repeat(40)): 1, "c": 2, "d": 3}, "a": [1, 2], "e": {(&"m".repeat(40)): 1, (&"q".repeat(40)): 2, (&"r".repeat(40)): 2, (&"s".repeat(40)): 2, (&"t".repeat(40)): 2, (&"u".repeat(40)): 2, (&"v".repeat(40)): 2, (&"w".repeat(40)): 2}}),
+    ] {
+        out.push(("field_names", row));
+    }
+    for data in [
+        event("orderAccepted", json!({})),
+        event("orderNotAccepted", json!({"reason": "noMarketMatch", "settlementId": null})),
+        event("orderNotAccepted", json!({"reason": "no match!"})),
+        event("orderNotAccepted", json!({})),
+        event("orderCancelled", json!({"reason": "selfTradePrevention"})),
+        event("orderCancelled", json!({})),
+        event("orderExpired", json!({"reason": "late"})),
+        event("orderMarketMatchPlan", json!({"amount": "1930000000000000000", "amountFilled": "0", "plannedFill": "1500000000000000000", "remainderCancelled": "430000000000000000"})),
+        event("orderMarketMatchPlan", json!({"plannedFill": "1500000000000000000"})),
+        event("orderMarketMatchPlan", json!({"remainderCancelled": "1500000000000000000"})),
+        event("orderTransactionSubmitted", json!({"kind": "PURCHASE", "isMaker": false, "fill": fill})),
+        event("orderTransactionSuccess", json!({"fill": fill, "fee": {"amountWei": "38600000000000000", "type": "SHARES"}})),
+        event("orderTransactionSuccess", json!({"fill": fill, "fee": {"amountWei": "19300000000000000", "type": "COLLATERAL"}})),
+        event("orderTransactionSuccess", json!({"fee": {"amountWei": "19300000000000000", "type": "SHARES"}})),
+        event("orderTransactionFailed", json!({"fill": {"executedSizeWei": "1930000000000000000"}})),
+        event("orderTransactionFailed", json!({"fill": {"executedPriceWei": "500000000000000000"}})),
+        event("orderTransactionFailed", json!({})),
+        event("somethingNew", json!({"reason": "x", "fill": fill})),
+        json!({}),
+    ] {
+        out.push(("event_note", data));
+    }
+    // (the feed's events, the order's hash, its id, the moment it was handed over)
+    let feed = json!([
+        [1_000_259, event("orderAccepted", json!({"timestamp": 1_000_251}))],
+        [1_000_300, {"type": "orderAccepted", "orderId": "78", "orderHash": "0xother", "timestamp": 1_000_290}],
+        [1_000_509, event("orderNotAccepted", json!({"reason": "noMarketMatch", "timestamp": 1_000_501}))],
+        [1_000_600, {"type": "orderCancelled", "orderId": "77", "timestamp": 0}],
+        [1_000_700, {"type": "order cancelled", "orderHash": "0xABC", "timestamp": "1000690"}],
+        [1_000_800, {"type": "orderExpired", "orderHash": "", "orderId": ""}],
+    ]);
+    for (hash, id) in [("0xabc", "77"), ("0xabc", ""), ("", "77"), ("", ""), ("0xzzz", "zz")] {
+        out.push(("events_of", json!({"events": feed, "hash": hash, "id": id, "sent": 1_000_250})));
+    }
+    let seen = |kinds: &[(&str, Value)]| json!(kinds.iter().map(|(k, ts)| json!({"type": k, "note": "", "at": 0, "ts": ts})).collect::<Vec<_>>());
+    for events in [
+        seen(&[("orderAccepted", json!(1)), ("orderNotAccepted", json!(251))]),
+        seen(&[("orderNotAccepted", json!(251)), ("orderAccepted", json!(1))]),
+        seen(&[("orderAccepted", json!(1)), ("orderTransactionSuccess", json!(400)), ("orderMarketMatchPlan", json!(260)), ("orderCancelled", json!(300))]),
+        seen(&[("orderAccepted", json!(5)), ("orderCancelled", json!(300))]),
+        seen(&[("orderAccepted", json!(5)), ("orderTransactionSubmitted", json!(280))]),
+        seen(&[("orderAccepted", json!(5)), ("orderExpired", json!(300_005))]),
+        seen(&[("orderAccepted", json!(1))]),
+        seen(&[("orderNotAccepted", json!(251))]),
+        seen(&[("orderAccepted", Value::Null), ("orderNotAccepted", json!(251))]),
+        seen(&[("orderAccepted", json!(1)), ("orderNotAccepted", Value::Null)]),
+        seen(&[]),
+    ] {
+        out.push(("bump_of", events));
+    }
+    for xs in [json!([]), json!([7]), json!([3, 1]), json!([5, 1, 3]), json!([4, 1, 3, 2]), json!([9, 9, 1, 9, 1, 1])] {
+        out.push(("middle", xs));
+    }
+    // (an order as the record keeps one: its last word, its fills, its events)
+    let kept = |last: &str, filled: f64, kinds: &[&str]| {
+        json!({"final": last, "filled": filled, "events": kinds.iter().map(|k| json!({"type": k, "note": "", "at": 0, "ts": 0})).collect::<Vec<_>>()})
+    };
+    for order in [
+        kept("CANCELLED", 0.0, &["orderAccepted", "orderNotAccepted"]),
+        kept("FILLED", 0.0, &[]),
+        kept("filled", 0.0, &[]),
+        kept("OPEN", 0.01, &[]),
+        kept("", 0.0, &["orderAccepted", "orderMarketMatchPlan"]),
+        kept("", 0.0, &["orderTransactionSubmitted"]),
+        kept("", 0.0, &["orderTransactionFailed"]),
+        kept("", 0.0, &["theOrderTransaction", "orderMarketMatchPlanned", "orderCancelled", "orderExpired"]),
+        json!({}),
+    ] {
+        out.push(("matched", order));
+    }
+    for order in [
+        kept("CANCELLED", 0.0, &[]),
+        kept("FILLED", 0.5, &["orderAccepted"]),
+        kept("OPEN", 0.0, &["orderAccepted"]),
+        kept("查不到", 0.0, &["orderAccepted"]),
+        kept("", 0.0, &[]),
+        kept("", 0.0, &["orderAccepted", "orderNotAccepted"]),
+        kept("OPEN", 0.0, &["orderMarketMatchPlan"]),
+        kept("OPEN", 0.0, &["orderCancelled"]),
+        kept("OPEN", 0.0, &["orderTransactionSubmitted"]),
+        kept("查不到", 0.0, &["orderExpired"]),
+        kept("OPEN", 0.0, &["orderTransactionSuccess", "orderNotAcceptedYet", "somethingNew"]),
+        json!({}),
+    ] {
+        out.push(("over", order));
+    }
+    // (an order as the trial holds one — its last word, its fills, its id — and what a read of it says)
+    let held = |last: &str, filled: f64, id: &str| json!({"final": last, "filled": filled, "id": id});
+    let said = |status: &str, filled: f64, error: &str, id: &str| {
+        json!({"status": status, "filled": filled, "error": error, "fields": "id,status", "id": id})
+    };
+    for (order, word) in [
+        // a read that failed: nothing of it is written
+        (held("OPEN", 0.5, "7"), said("失败", 0.0, "网络错误 (TimeoutError: timed out)", "")),
+        // Predict knows nothing of the order: that is its last word, and nothing else is written
+        (held("OPEN", 0.5, "7"), said("查不到", 0.0, "", "")),
+        // Predict knows it: its word, its fills, its id — the id it has already is kept
+        (held("", 0.0, ""), said("CANCELLED", 0.0, "", "9")),
+        (held("OPEN", 0.0, "7"), said("FILLED", 1.93, "", "")),
+        (held("OPEN", 0.0, "7"), said("OPEN", 0.25, "", "9")),
+        (held("", 0.0, ""), said("OPEN", 0.0, "", "")),
+    ] {
+        out.push(("read_into", json!({"order": order, "word": word})));
+    }
+    out
+}
+
+fn trial_unit(what: &str, input: &Value) -> Value {
+    use taker::trial::{bump_of, event_note, events_of, field_names, matched, middle, over, plain, scrub};
+    let text = input.as_str().unwrap_or("");
+    match what {
+        "scrub" => json!(scrub(text)),
+        "plain" => json!(plain(text)),
+        "stamp_ms" => json!(crate::util::stamp_ms(text)),
+        "field_names" => json!(field_names(input.as_object().unwrap())),
+        "event_note" => json!(event_note(input)),
+        "events_of" => {
+            let events: Vec<(i64, Value)> = input.arr("events").iter().map(|e| (e[0].as_i64().unwrap(), e[1].clone())).collect();
+            json!(events_of(&events, input.sv("hash"), input.sv("id"), input.i("sent")))
+        }
+        "bump_of" => json!(bump_of(input.as_array().unwrap())),
+        "middle" => json!(middle(&input.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>())),
+        "matched" => json!(matched(input.as_object().unwrap())),
+        "over" => json!(over(input)),
+        "read_into" => {
+            let w = &input["word"];
+            let word = taker::trial::Word { status: w.s("status"), filled: w.f("filled"), error: w.s("error"), fields: w.s("fields"), id: w.s("id") };
+            let mut order = input["order"].as_object().cloned().unwrap();
+            let known = taker::trial::read_into(&mut order, &word);
+            json!({"order": order, "known": known})
+        }
+        other => panic!("no such part: {other}"),
+    }
+}
+
+#[test]
+fn the_wallet_s_events_come_over_a_connection_of_their_own() {
+    use crate::stream::WalletFeed;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    run(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // (what the feed sends, connection by connection; "gone" once a connection is let go)
+        let heard: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(vec![]));
+        let kept = heard.clone();
+        tokio::task::spawn_local(async move {
+            let send = |v: Value| Message::text(v.to_string());
+            let text = |frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>| -> Option<Value> {
+                match frame {
+                    Some(Ok(Message::Text(text))) => serde_json::from_str(text.as_str()).ok(),
+                    _ => None,
+                }
+            };
+            // the first connection: the subscription taken; a heartbeat, an event of the wallet's, one of another wallet's;
+            // closed once the heartbeat has come back
+            let (tcp, _) = listener.accept().await.unwrap();
+            let key = Rc::new(RefCell::new(String::new()));
+            let seen = key.clone();
+            // (the handshake's own callback type: its refusal is a whole HTTP response)
+            #[allow(clippy::result_large_err)]
+            let greeted = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                *seen.borrow_mut() = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                Ok(resp)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, greeted).await.unwrap();
+            kept.borrow_mut().push(json!({"key": *key.borrow()}));
+            let frame = text(ws.next().await);
+            kept.borrow_mut().extend(frame);
+            ws.send(send(json!({"type": "R", "requestId": 1, "success": true}))).await.unwrap();
+            ws.send(send(json!({"type": "M", "topic": "heartbeat", "data": 7}))).await.unwrap();
+            let event = |topic: &str, id: &str| json!({"type": "M", "topic": topic, "data": {"type": "orderAccepted", "orderId": id}});
+            ws.send(send(event("predictWalletEvents/tok.en", "5"))).await.unwrap();
+            ws.send(send(event("predictWalletEvents/another", "6"))).await.unwrap();
+            ws.send(Message::binary(event("predictWalletEvents/tok.en", "7").to_string().into_bytes())).await.unwrap();
+            let frame = text(ws.next().await);
+            kept.borrow_mut().extend(frame);
+            let _ = ws.close(None).await;
+            // the second: the subscription refused, in words that carry the token
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.next().await;
+            let no = json!({"code": "invalid_credentials", "message": "token tok.en is no good"});
+            ws.send(send(json!({"type": "R", "requestId": 1, "success": false, "error": no}))).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+            // the third: the subscription never answered; let go by the feed
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(frame)) = ws.next().await {
+                if frame.is_close() {
+                    break;
+                }
+            }
+            kept.borrow_mut().push(json!("gone"));
+        });
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let until = |done: Box<dyn Fn() -> bool>| async move {
+            let began = crate::util::mono();
+            while !done() && crate::util::mono() - began < 5.0 {
+                crate::sync::sleep(0.005).await;
+            }
+            done()
+        };
+        // subscribed: its events kept as they come, each with the moment it came; the heartbeat sent back; closed by Predict:
+        // said so, the events kept
+        let feed = WalletFeed::open(&url, vec![("x-api-key".into(), "k".into())], "tok.en");
+        assert!(feed.state.borrow().is_empty() && !feed.ok());
+        assert!(feed.ready(5.0).await && feed.ok());
+        let f = feed.clone();
+        assert!(until(Box::new(move || *f.state.borrow() != "ok")).await);
+        assert_eq!(*feed.state.borrow(), "连接断了");
+        let events = feed.events.borrow().clone();
+        let data: Vec<&Value> = events.iter().map(|(_, d)| d).collect();
+        assert_eq!(data, [&json!({"type": "orderAccepted", "orderId": "5"}), &json!({"type": "orderAccepted", "orderId": "7"})]);
+        assert!(events.iter().all(|(at, _)| (crate::util::now_ms() - at).abs() < 10_000));
+        let subscribe = json!({"method": "subscribe", "requestId": 1, "params": ["predictWalletEvents/tok.en"]});
+        assert_eq!(*heard.borrow(), [json!({"key": "k"}), subscribe, json!({"method": "heartbeat", "data": 7})]);
+        // refused: why, never with the token in it
+        let feed = WalletFeed::open(&url, vec![], "tok.en");
+        assert!(!feed.ready(5.0).await);
+        assert_eq!(*feed.state.borrow(), "订阅被拒绝：invalid_credentials：token … is no good");
+        feed.close();
+        // not answered within the wait: no word yet; let go, the connection is closed
+        let feed = WalletFeed::open(&url, vec![], "tok.en");
+        assert!(!feed.ready(0.2).await && feed.state.borrow().is_empty());
+        feed.close();
+        let h = heard.clone();
+        assert!(until(Box::new(move || h.borrow().last() == Some(&json!("gone")))).await);
+        feed.close(); // (again: nothing to do)
+        // nothing listening: said at once
+        let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = nobody.local_addr().unwrap().port();
+        drop(nobody);
+        let feed = WalletFeed::open(&format!("ws://127.0.0.1:{dead}/ws"), vec![], "tok.en");
+        assert!(!feed.ready(5.0).await);
+        assert!(feed.state.borrow().starts_with("没连上："), "{}", feed.state.borrow());
+    });
+}
+
+#[test]
+fn the_trial_does_what_its_vector_says() {
+    run(async {
+        let v = crate::parity::vectors("trial.json");
+        assert_eq!(v.arr("runs").iter().map(|c| c.sv("name")).collect::<Vec<_>>(), TRIAL_RUNS);
+        for case in v.arr("runs") {
+            let name = case.sv("name");
+            let (text, found, r) = trial_done(name).await;
+            assert_eq!(found, case["found"], "{name}: what is kept");
+            assert_eq!(json!(text.split('\n').collect::<Vec<_>>()), case["lines"], "{name}: what is told");
+            // (what is told is made of what is kept, and of nothing else)
+            assert_eq!(json!(taker::trial::trial_report(&case["found"])), case["lines"], "{name}");
+            // nothing of the account in what the operator is told: no hash, no address, no order id, no token
+            assert_eq!(taker::trial::scrub(&text), text, "{name}");
+            let jwt = r.me.borrow().api.jwt.borrow().clone();
+            assert!(!jwt.is_empty() && !text.contains(&jwt), "{name}");
+            // (an order of the run's is at Predict to look for — but in the runs where none got there)
+            assert!(!r.api.orders.borrow().is_empty() || matches!(name, "refused" | "paused_at_once"), "{name}");
+            for (hash, row) in r.api.orders.borrow().iter() {
+                assert!(!text.contains(hash.as_str()) && !text.contains(row.sv("id")), "{name}: {}", row.sv("id"));
+            }
+            // … and no address, no token in what is kept
+            let kept = found.to_string().to_lowercase();
+            let wallet = r.me.borrow().wallet.clone().unwrap();
+            for secret in [FAKE_ADDRESS, wallet.signer.as_str(), wallet.maker.as_str(), jwt.as_str()] {
+                assert!(!kept.contains(&secret.to_lowercase()), "{name}");
+            }
+            let t = r.me.borrow();
+            assert!(!t.trialing && !t.testing && !t.speeding, "{name}: the mark is off");
+        }
+    });
+}
+
+#[test]
+fn the_trial_s_refusals_are_the_vector_s() {
+    run(async {
+        let v = crate::parity::vectors("trial.json");
+        let gates = v["gates"].as_object().unwrap();
+        assert_eq!(gates.keys().map(String::as_str).collect::<Vec<_>>(), TRIAL_GATES);
+        for name in TRIAL_GATES {
+            assert_eq!(trial_gate(name).await, gates[name].as_str().unwrap(), "{name}");
+        }
+    });
+}
+
+#[test]
+fn the_last_trial_is_told_again_as_the_vector_says() {
+    run(async {
+        let v = crate::parity::vectors("trial.json");
+        let lasts = v["lasts"].as_object().unwrap();
+        assert_eq!(lasts.keys().map(String::as_str).collect::<Vec<_>>(), TRIAL_LASTS);
+        for name in TRIAL_LASTS {
+            assert_eq!(trial_last(name).await, lasts[name].as_str().unwrap(), "{name}");
+        }
+        // (the vector is this version's own work: what it must say is said here)
+        let plain: Vec<&str> = v["runs"][0].arr("lines").iter().filter_map(Value::as_str).collect();
+        assert_eq!(lasts["none"], "还没有做过小单实测（结果保留 90 天）：发 /trial 做一次");
+        assert_eq!(lasts["after_a_run"], plain.join("\n"));
+        assert_eq!(lasts["newest_of_two"], "🧪 后一次\n第二行");
+        assert_eq!(lasts["same_moment"], "🧪 trial:c\n第二行");
+        assert_eq!(lasts["trialing"], "⏳ 小单实测正在进行，等它的结果");
+        assert_eq!(lasts["whatever_the_taker_does"], "🧪 上一次\n第二行");
+        // cut short: the head and the first step as the whole run told them, then no other step, then that it was cut short
+        let cut: Vec<&str> = lasts["cut_short"].as_str().unwrap().split('\n').collect();
+        let b = plain.iter().position(|l| l.starts_with("【B】")).unwrap();
+        assert_eq!(cut[..b], plain[..b]);
+        assert!(!cut.iter().any(|l| l.starts_with("【B】") || l.starts_with("【C】")), "{cut:?}");
+        assert_eq!(cut.last(), Some(&"⚠️ 这一次没做完就中断了（服务中途停了或重启了）：上面是当时已经查到的部分"));
+        assert_eq!(cut.iter().filter(|l| l.starts_with("⚠️ 这一次没做完")).count(), 1);
+    });
+}
+
+#[test]
+fn the_trial_s_reports_and_small_parts_are_the_vector_s() {
+    let v = crate::parity::vectors("trial.json");
+    let reports = trial_reports();
+    assert_eq!(reports.len(), v.arr("reports").len());
+    for ((name, found), case) in reports.iter().zip(v.arr("reports")) {
+        assert_eq!((*name, found), (case.sv("name"), &case["found"]), "the vector's records are these");
+        assert_eq!(json!(taker::trial::trial_report(found)), case["lines"], "{name}");
+    }
+    let units = trial_units();
+    assert_eq!(units.len(), v.arr("units").len());
+    for ((what, input), case) in units.iter().zip(v.arr("units")) {
+        assert_eq!((&json!(what), input), (&case[0], &case[1]), "the vector's inputs are these");
+        assert_eq!(trial_unit(what, input), case[2], "{what}: {input}");
+    }
+}
+
+#[test]
+fn the_trial_s_orders_and_requests() {
+    use crate::wallet::{MAX_SALT, SKIP_RESERVED, keccak};
+    run(async {
+        let (_, found, r) = trial_done("reserved_buy").await;
+        let bodies = r.created();
+        let orders: Vec<&Value> = found.arr("steps").iter().flat_map(|s| s.arr("orders").iter()).collect();
+        assert_eq!((bodies.len(), orders.len()), (22, 22));
+        let mut salts = HashSet::new();
+        for (n, (body, kept)) in bodies.iter().zip(&orders).enumerate() {
+            let (data, order) = (&body["data"], &body["data"]["order"]);
+            // a MARKET buy of Up that may pay its price and no more, the whole of it or nothing held back
+            assert_eq!((data.sv("strategy"), data.sv("slippageBps"), &data["isMinAmountOut"]), ("MARKET", "0", &json!(false)), "{n}");
+            assert_eq!((&order["side"], order.sv("tokenId")), (&json!(0), TOKEN_UP), "{n}");
+            // a dollar at a cent a share; the purchase (the last one) capped 2¢ above the 50¢ ask, the fewest shares that cost a dollar
+            let (price, pays, shares) =
+                if n < 21 { (WEI / 100, WEI, 100 * WEI) } else { (52 * WEI / 100, 10_036 * WEI / 10_000, 193 * WEI / 100) };
+            let wei = |v: &Value| v.as_str().unwrap().parse::<u128>().unwrap();
+            assert_eq!((wei(&data["pricePerShare"]), wei(&order["makerAmount"]), wei(&order["takerAmount"])), (price, pays, shares), "{n}");
+            // the balance held for the orders on their way is skipped in step C alone
+            let policy = data.get("reservedBalancePolicy").and_then(Value::as_str);
+            assert_eq!(policy, if (11..21).contains(&n) { Some(SKIP_RESERVED) } else { None }, "{n}");
+            // signed to expire five minutes after it is handed over; a salt of its own, the same on every run of this moment
+            assert_eq!(order.sv("expiration"), ((found.i("at") + kept.i("sent")) / 1000 + 300).to_string(), "{n}");
+            let seed = keccak(format!("trial|{}|{n}", found.i("at")).as_bytes());
+            let salt = u64::from_be_bytes(seed[..8].try_into().unwrap()) % MAX_SALT;
+            assert_eq!(order.sv("salt"), salt.to_string(), "{n}");
+            assert!(salts.insert(salt), "{n}");
+            assert_eq!(order.sv("hash").to_lowercase(), kept.sv("hash"), "{n}");
+        }
+        // what is asked of Predict, in its order: the sign-in, the market, its book; A — the order, its word by its hash until it
+        // is final, its lists; B and C — ten orders, then the word of each one taken; D — the book, the order, its word, its fills
+        let calls: Vec<String> = r
+            .api
+            .calls
+            .borrow()
+            .iter()
+            .map(|call| match call.as_str() {
+                "GET /auth/message" | "POST /auth" => "a".into(),
+                "POST /orders" => "P".into(),
+                "GET /markets/77001" => "m".into(),
+                "GET /markets/77001/orderbook" => "b".into(),
+                c if c.starts_with("GET /categories/btc-updown-15m-") => "c".into(),
+                c if c.starts_with("GET /orders/matches?") => "x".into(),
+                c if c.starts_with("GET /orders?first=150&status=") => format!("[{}]", c.rsplit('=').next().unwrap()),
+                c if c.starts_with("GET /orders/0x") => "r".into(),
+                other => format!("<{other}>"),
+            })
+            .collect();
+        let want = ["aacmb", "Pr[OPEN]rr[CANCELLED]", "PPPPPPPPPPrr", "PPPPPPPPPPrrrrrrrrrr", "bPrrrx"];
+        assert_eq!(calls.concat(), want.concat());
+    });
+}
+
+#[test]
+fn the_trial_is_asked_for_from_the_console_the_script_and_telegram() {
+    run(async {
+        let r = trial_rig(&[]);
+        // "sell" is no trial: how to ask, by every way in
+        let usage = taker::trial::TRIAL_USAGE;
+        assert_eq!(control::control(&r.me, "trial", "sell").await, usage);
+        assert_eq!(control::command(&r.me, "/trial", "sell").await, usage);
+        let (q, mut h) = (HashMap::new(), HashMap::new());
+        h.insert("x-rt".to_string(), "1".to_string());
+        let said = crate::server::route(&r.me, "", "POST", "/api/control", &q, &h, br#"{"action":"trial","arg":"sell"}"#).await;
+        assert!(said.status == 200 && said.body.contains("用法：/trial"), "{}", said.body);
+        assert!(control::command(&r.me, "/help", "").await.contains("/trial 小单实测"));
+        assert!(r.created().is_empty());
+        // asked for with nothing more: the 21 cent orders; with "buy" (in any case): the purchase too
+        let said = crate::server::route(&r.me, "", "POST", "/api/control", &q, &h, br#"{"action":"trial"}"#).await;
+        assert!(said.body.contains("🧪 小单实测") && !said.body.contains("【D】"), "{}", said.body);
+        assert_eq!(r.created().len(), 21);
+        let r = trial_rig(&[]);
+        let said = control::command(&r.me, "/trial", " BUY ").await;
+        assert!(said.starts_with("🧪 小单实测") && said.contains("【D】真实买入"), "{said}");
+        assert_eq!(r.created().len(), 22);
+        let r = trial_rig(&[]);
+        let told = control::control(&r.me, "trial", "buy").await;
+        assert!(told.contains("【D】真实买入"));
+        // "last": that one's result again, by every way in — and nothing more is sent
+        let sent = r.created().len();
+        assert_eq!(control::control(&r.me, "trial", "last").await, told);
+        assert_eq!(control::command(&r.me, "/trial", "LAST").await, told);
+        let said = crate::server::route(&r.me, "", "POST", "/api/control", &q, &h, br#"{"action":"trial","arg":"last"}"#).await;
+        assert_eq!(serde_json::from_str::<Value>(&said.body).unwrap(), json!({"ok": true, "message": told}));
+        assert_eq!(r.created().len(), sent);
+        // Telegram: a trial that sends orders says at once that it is under way; one asked for the last result, or mistyped,
+        // is answered and no more
+        let fake = FakeTelegram::new(|_| Ok(br#"{"ok":true,"result":true}"#.to_vec()));
+        let tg = Rc::new(crate::telegram::Telegram::new("", &[], 42, true, true, "222:commands", fake.clone()));
+        *tg.handler.borrow_mut() = Some(Rc::new(|c: String, a: String| Box::pin(async move { format!("答复 {c}[{a}]") })));
+        for (n, text) in ["/trial last", "/trial", "/trial  Buy ", "/trial sell"].iter().enumerate() {
+            tg.on_update(&json!({"update_id": n + 1, "message": {"text": text, "chat": {"id": 42}, "from": {"id": 42}}}));
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            tg.drain(2.0).await;
+        }
+        let texts: Vec<String> =
+            fake.calls.borrow().iter().filter(|(m, _)| m == "sendMessage").map(|(_, b)| b.s("text")).collect();
+        let under_way = "🧪 小单实测中（约 21 张 $1 的市价买单，每张最高 1¢，不会成交；/trial buy 另外真实买入约 $1），约半分钟后发来结果…";
+        assert_eq!(
+            texts,
+            ["答复 /trial[last]", under_way, "答复 /trial[]", under_way, "答复 /trial[Buy]", "答复 /trial[sell]"],
+            "{texts:?}"
+        );
+    });
+}
+
+#[test]
+fn one_trial_at_a_time_and_a_burst_s_orders_are_out_together() {
+    run(async {
+        let r = trial_rig(&[]);
+        // every order's request really waits: a new connection's handshake, then Predict's answer
+        r.api.connect_delay.set(0.01);
+        r.api.create_delay.set(0.02);
+        let me = r.me.clone();
+        let first = tokio::task::spawn_local(async move { taker::trial::trial(&me, "").await });
+        while r.api.created.borrow().is_empty() {
+            crate::sync::sleep(0.001).await;
+        }
+        assert!(r.me.borrow().trialing);
+        // asked again meanwhile: told to wait, and the one under way keeps its mark; no order test, no speed test beside it
+        let again = taker::trial::trial(&r.me, "").await;
+        assert!(again.contains("小单实测正在进行，等它的结果"), "{again}");
+        assert!(r.me.borrow().trialing);
+        assert!(control::order_test(&r.me).await.contains("小单实测正在进行"));
+        assert!(control::speed_test(&r.me, "").await.contains("小单实测正在进行"));
+        assert!(!r.me.borrow().testing && !r.me.borrow().speeding);
+        let text = first.await.unwrap();
+        assert!(!r.me.borrow().trialing, "{text}");
+        let found: Vec<Value> = r.me.borrow().store.items("trial:").map(|(_, v)| v.clone()).collect();
+        let steps = found[0].arr("steps");
+        assert_eq!((found.len(), steps.len(), r.created().len()), (1, 3, 21));
+        for step in &steps[1..] {
+            let orders = step.arr("orders");
+            let sent: Vec<i64> = orders.iter().map(|o| o.i("sent")).collect();
+            assert_eq!(sent, (0..10).map(|k| sent[0] + 50 * k).collect::<Vec<_>>(), "one every 50 ms");
+            for (k, o) in orders.iter().enumerate() {
+                assert_eq!((o.sv("result"), o.sv("final"), o.i("connect")), ("ok", "CANCELLED", 10), "{k}: {o}");
+                // (its answer came after the last of them was handed over: none waited for another's)
+                assert!(o.i("sent") + o.i("ms") > sent[9], "{k}: {o}");
+            }
+            // six requests at a time: the last four waited for one of the first to come back, and say so
+            assert!(orders[..6].iter().all(|o| o.i("queued") < 10) && orders[6..].iter().all(|o| o.i("queued") >= 10), "{orders:?}");
+        }
+        assert!(text.contains("新建连接 10 次") && text.contains("新建连接 10 ms"), "{text}");
+    });
+}
+
+#[test]
+fn what_a_trial_has_found_is_kept_before_its_next_step() {
+    run(async {
+        let (r, args) = trial_run("buy_cancelled");
+        let api = r.me.borrow().api.clone();
+        // as each order is about to leave: the steps kept so far (-1: nothing kept yet), and whether the report is with them
+        let seen: Rc<RefCell<Vec<(i64, bool)>>> = Rc::default();
+        let (me, kept) = (Rc::downgrade(&r.me), seen.clone());
+        *api.pre_send.borrow_mut() = Some(Rc::new(move || {
+            let Some(me) = me.upgrade() else { return };
+            let t = me.borrow();
+            let found: Vec<&Value> = t.store.items("trial:").map(|(_, v)| v).collect();
+            assert!(found.len() <= 1);
+            kept.borrow_mut().push(found.first().map(|f| (f.arr("steps").len() as i64, f.has("lines"))).unwrap_or((-1, false)));
+        }));
+        let text = taker::trial::trial(&r.me, args).await;
+        // nothing before the first order; step A before the first burst, both before the second, all three before the purchase
+        let mut want = vec![(-1, false)];
+        want.extend([(1, false); 10]);
+        want.extend([(2, false); 10]);
+        want.push((3, false));
+        assert_eq!(*seen.borrow(), want);
+        // … and at the end the purchase too, with what was told
+        let t = r.me.borrow();
+        let found: Vec<&Value> = t.store.items("trial:").map(|(_, v)| v).collect();
+        assert_eq!((found.len(), found[0].arr("steps").len()), (1, 4));
+        assert_eq!(found[0]["lines"], json!(text.split('\n').collect::<Vec<_>>()));
+    });
+}
+
+#[test]
+fn the_trial_waits_for_the_wallet_s_events_and_lets_go_of_them_however_it_ends() {
+    use crate::stream::WalletFeed;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    run(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://127.0.0.1:{}/ws", listener.local_addr().unwrap().port());
+        // Predict's side: a connection's subscription taken after a moment (`silent`: never), the connection kept until the
+        // feed lets go of it
+        let (gone, asked, silent) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+        let (counted, heard, mute) = (gone.clone(), asked.clone(), silent.clone());
+        tokio::task::spawn_local(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (counted, heard, mute) = (counted.clone(), heard.clone(), mute.clone());
+                tokio::task::spawn_local(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let _ = ws.next().await;
+                    heard.set(heard.get() + 1);
+                    if !mute.get() {
+                        crate::sync::sleep(0.05).await;
+                        let _ = ws.send(Message::text(json!({"type": "R", "requestId": 1, "success": true}).to_string())).await;
+                    }
+                    while let Some(Ok(frame)) = ws.next().await {
+                        if frame.is_close() {
+                            break;
+                        }
+                    }
+                    counted.set(counted.get() + 1);
+                });
+            }
+        });
+        let v = crate::parity::vectors("trial.json");
+        let told = |name: &str| v.arr("runs").iter().find(|c| c.sv("name") == name).map(|c| c["lines"].clone()).unwrap();
+        // done to its end; stopped by a pause after its first step; let go of (the service stopping) in the middle of an
+        // order's request, and while the subscription is still waited for
+        for (n, name) in ["plain", "paused_midway", "cut", "cut_early"].into_iter().enumerate() {
+            let cut = name.starts_with("cut");
+            let (r, args) = trial_run(if cut { "plain" } else { name });
+            silent.set(name == "cut_early");
+            let feed = WalletFeed::open(&url, vec![], "tok.en");
+            *r.stream.fake_feed.borrow_mut() = Some(feed.clone());
+            *r.api.feed.borrow_mut() = Some(feed.clone());
+            if cut {
+                r.api.create_delay.set(30.0);
+                r.me.borrow_mut().feed_wait_s = 30.0;
+                let me = r.me.clone();
+                let task = tokio::task::spawn_local(async move { taker::trial::trial(&me, "").await });
+                let began = crate::util::mono();
+                if name == "cut" {
+                    while r.api.created.borrow().is_empty() && crate::util::mono() - began < 5.0 {
+                        crate::sync::sleep(0.005).await;
+                    }
+                    assert!(r.me.borrow().trialing && feed.ok() && gone.get() == n);
+                } else {
+                    // (the subscription asked for, and the trial past its last read before the feed: waiting for the answer)
+                    let read = || r.api.calls.borrow().iter().any(|c| c.ends_with("/orderbook"));
+                    while (asked.get() != n + 1 || !read()) && crate::util::mono() - began < 5.0 {
+                        crate::sync::sleep(0.005).await;
+                    }
+                    crate::sync::sleep(0.1).await;
+                    assert!(asked.get() == n + 1 && read() && !task.is_finished());
+                    assert!(r.me.borrow().trialing && feed.state.borrow().is_empty() && gone.get() == n);
+                }
+                task.abort();
+                assert!(task.await.is_err());
+                assert!(!r.me.borrow().trialing);
+                assert_eq!(r.api.created.borrow().len(), usize::from(name == "cut"), "{name}");
+            } else {
+                // (subscribed a moment after it was asked for: waited for — the run is the one made with the events at hand)
+                let text = taker::trial::trial(&r.me, args).await;
+                assert_eq!(json!(text.split('\n').collect::<Vec<_>>()), told(name), "{name}");
+            }
+            let began = crate::util::mono();
+            while gone.get() != n + 1 && crate::util::mono() - began < 5.0 {
+                crate::sync::sleep(0.005).await;
+            }
+            assert_eq!(gone.get(), n + 1, "{name}: the connection is let go of");
+        }
+    });
+}
+
+#[test]
+fn an_order_s_word_as_predict_gives_it() {
+    run(async {
+        let r = trial_rig(&[]);
+        let api = r.me.borrow().api.clone();
+        // its status in capitals however Predict writes it, its fills in shares, its id as text
+        let row = json!({"id": 7, "status": "cancelled", "amountFilled": "1500000000000000000", "order": {"hash": "0xabc"}});
+        r.api.orders.borrow_mut().insert("0xabc".into(), row.as_object().cloned().unwrap());
+        let w = taker::trial::word(&api, "0xabc").await;
+        assert_eq!((w.status.as_str(), w.filled, w.id.as_str(), w.error.as_str()), ("CANCELLED", 1.5, "7", ""));
+        assert_eq!(w.fields, taker::trial::field_names(row.as_object().unwrap()));
+        // an order Predict knows nothing of; a read that fails
+        let w = taker::trial::word(&api, "0xnone").await;
+        assert_eq!((w.status.as_str(), w.filled, w.id.as_str(), w.error.as_str(), w.fields.as_str()), ("查不到", 0.0, "", "", ""));
+        r.api.order_reads.borrow_mut().push_back("timeout");
+        let w = taker::trial::word(&api, "0xabc").await;
+        assert_eq!((w.status.as_str(), w.filled, w.id.as_str(), w.fields.as_str()), ("失败", 0.0, "", ""));
+        assert_eq!(w.error, "网络错误 (TimeoutError: timed out)");
+    });
+}
+
+#[test]
+fn a_step_waits_for_the_key_s_budget_and_no_longer_than_it_may() {
+    use crate::predict::Pacer;
+    use crate::util::mono;
+    run(async {
+        let wallet = Rc::new(Wallet::new(KEY, 56, "").unwrap());
+        let paced = |per_min: f64| {
+            let transport: Rc<dyn Transport> = FakePredict::new();
+            PredictApi::new("https://api.predict.fun/v1", "k", Some(wallet.clone()), per_min, transport)
+        };
+        // no pace kept (nothing in hand, and nothing to wait for); a full burst in hand: off at once
+        let (unpaced, full) = (paced(0.0), paced(6000.0));
+        full.pacer.borrow_mut().tokens = Pacer::BURST;
+        let began = mono();
+        taker::trial::budget_wait(&unpaced, 5.0).await;
+        taker::trial::budget_wait(&full, 5.0).await;
+        assert!(mono() - began < 1.0);
+        // an empty one filled at 100 a second: the 80 ms a burst takes
+        let api = paced(6000.0);
+        assert_eq!(api.pacer.borrow().tokens, 0.0);
+        let began = mono();
+        taker::trial::budget_wait(&api, 5.0).await;
+        let took = mono() - began;
+        assert!((0.06..2.0).contains(&took), "{took}");
+        assert!(api.pacer.borrow().tokens >= Pacer::BURST - 0.02);
+        // one that would take 80 s: the step goes on after what it may wait
+        let api = paced(6.0);
+        let began = mono();
+        taker::trial::budget_wait(&api, 0.05).await;
+        let took = mono() - began;
+        assert!((0.04..2.0).contains(&took), "{took}");
+        assert!(api.pacer.borrow().tokens < 1.0);
+    });
+}
+
+#[test]
+fn the_trial_s_clock() {
+    use taker::trial::Pace;
+    run(async {
+        // a test's: the taker's own, moved on by a wait and never back
+        let clock = Rc::new(Cell::new(5_000));
+        let pace = Pace::new(Some(clock.clone()));
+        assert_eq!((pace.ms(), pace.wall(7)), (0, 5_007));
+        pace.until(40).await;
+        assert_eq!((pace.ms(), clock.get()), (40, 5_040));
+        pace.until(10).await;
+        assert_eq!((pace.ms(), clock.get()), (40, 5_040));
+        // the real one: ms since it began, a wait really waited
+        let pace = Pace::new(None);
+        assert!((pace.wall(0) - crate::util::now_ms()).abs() < 1000 && pace.wall(250) == pace.wall(0) + 250);
+        assert!((0..1000).contains(&pace.ms()));
+        pace.until(30).await;
+        let at = pace.ms();
+        assert!((29..1500).contains(&at), "{at}");
+        pace.until(10).await; // (a moment gone by: no wait)
+        assert!(pace.ms() - at < 1000);
+    });
+}
+
+/// tests/vectors/trial.json written anew from what this version does (the Python version is held to the same file):
+/// `cargo test write_the_trial_s_vector -- --ignored`, then read the difference.
+#[test]
+#[ignore]
+fn write_the_trial_s_vector() {
+    run(async {
+        let path = format!("{}/tests/vectors/trial.json", env!("CARGO_MANIFEST_DIR"));
+        let mut runs = vec![];
+        for name in TRIAL_RUNS {
+            let (text, found, _) = trial_done(name).await;
+            runs.push(json!({"name": name, "found": found, "lines": text.split('\n').collect::<Vec<_>>()}));
+        }
+        let mut gates = serde_json::Map::new();
+        for name in TRIAL_GATES {
+            gates.insert(name.into(), json!(trial_gate(name).await));
+        }
+        let mut lasts = serde_json::Map::new();
+        for name in TRIAL_LASTS {
+            lasts.insert(name.into(), json!(trial_last(name).await));
+        }
+        // (the reports are made from the first run's record: the file holds it before they are)
+        let mut all = json!({"runs": runs, "gates": gates, "lasts": lasts, "reports": [], "units": []});
+        std::fs::write(&path, serde_json::to_string(&all).unwrap()).unwrap();
+        let reports: Vec<Value> = trial_reports()
+            .into_iter()
+            .map(|(name, found)| json!({"name": name, "lines": taker::trial::trial_report(&found), "found": found}))
+            .collect();
+        let units: Vec<Value> = trial_units().into_iter().map(|(what, input)| json!([what, input, trial_unit(what, &input)])).collect();
+        all["reports"] = json!(reports);
+        all["units"] = json!(units);
+        std::fs::write(&path, serde_json::to_string(&all).unwrap() + "\n").unwrap();
     });
 }

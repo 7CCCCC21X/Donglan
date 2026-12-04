@@ -486,7 +486,17 @@ class PredictApi:
         timing = {"queued_ms": round((trace["started"] - trace["entered"]) * 1000, 1)} if "started" in trace else {}
         timing.update({k: round(trace[k], 1) for k in ("connect_ms",) if k in trace})
         timing.update({k: trace[k] for k in ("wrote_wall",) if k in trace})
-        return {"order_id": order_id, "hash": str(data.get("orderHash") or data.get("hash") or ""), **timing}
+        # Predict's ``removalLockedUntil`` as it stands (a market with a speed bump: the order waits until then, and cannot be
+        # withdrawn before; "" when the answer has none), and the answer's own rate-limit headers ("" when it had none)
+        return {"order_id": order_id, "hash": str(data.get("orderHash") or data.get("hash") or ""), **timing,
+                "removal_locked": str(data.get("removalLockedUntil") or ""), "limits": str(trace.get("limits") or "")}
+
+    async def orders_list(self, status: str) -> list[dict]:
+        """The account's orders of one status (GET /orders?status=…: "OPEN", "FILLED", "CANCELLED" …), the first page of
+        ORDERS_PAGE as Predict gives it."""
+        answer = await self.authed("GET", f"/orders?first={ORDERS_PAGE}&status={urllib.parse.quote(str(status))}")
+        rows = answer.get("data") if isinstance(answer, dict) else None
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
     async def remove_orders(self, ids: list[str]) -> dict:
         answer = await self.authed("POST", "/orders/remove", {"data": {"ids": [str(i) for i in ids]}}, priority=True)
@@ -819,6 +829,7 @@ def order_final(row: dict, ordered_shares: float) -> bool:
     return ordered_shares > 0 and got >= ordered_shares - 1e-9
 
 
+ORDERS_PAGE = 150  # the orders one read of the account's orders asks for (Predict's largest page)
 MATCH_PAGES = 4    # pages of match events one read follows (150 events a page: an order's fills are a handful)
 MATCH_HASHES = 25  # the order hashes one read of the match events may name (Predict's own limit)
 

@@ -8,10 +8,13 @@
 #   bash -s -- get /status | /status.json
 #   bash -s -- post /pause | /resume | /mode?to=off|paper|on
 #   bash -s -- control check | test          the self-check / the order test (the command line's check when the service is down)
+#   bash -s -- control trial [buy | last]    the small live trial (with "buy": its real purchase too; "last": the last one's
+#                                            result again) — waited for longer: it takes about half a minute
 #   bash -s -- probe-keys                    what a probe machine needs (the API key, the chain) — never the private key
 #
 # Nothing here reads its own stdin (the script itself comes that way). For a test elsewhere: RT_ENV stands in for the VM's
-# settings file, RT_SSTORE for its encrypted secrets, RT_CREDS for systemd-creds, RT_RUN for the command line of the version in use.
+# settings file, RT_SSTORE for its encrypted secrets, RT_CREDS for systemd-creds, RT_RUN for the command line of the version in
+# use, RT_WAIT for the seconds a control call's answer is waited for.
 set -uo pipefail
 F="${RT_ENV:-/etc/ruletaker/ruletaker.env}"
 SSTORE="${RT_SSTORE:-/etc/credstore.encrypted/ruletaker_secrets}"
@@ -66,7 +69,9 @@ run_cli() {  # the command line of the version in use
 
 BODY=""
 CODE=""
-call() {  # call METHOD PATH [JSON] [SECONDS]: the answer in BODY, the HTTP status in CODE ("000": no connection)
+LATE=""
+call() {  # call METHOD PATH [JSON] [SECONDS]: the answer in BODY, the HTTP status in CODE ("000": no connection, or — LATE
+  # holding the seconds waited — no answer in time)
   local key out
   key="$(secret STATUS_KEY)"
   key="${key//\\/\\\\}"
@@ -75,6 +80,8 @@ call() {  # call METHOD PATH [JSON] [SECONDS]: the answer in BODY, the HTTP stat
   local args=(-sS -m "${4:-15}" -o "$out" -w '%{http_code}' -X "$1" -H 'X-RT: 1' -K -)
   [ -z "${3:-}" ] || args+=(-H 'Content-Type: application/json' --data-binary "$3")
   CODE="$(printf 'header = "X-Status-Key: %s"\n' "$key" | curl "${args[@]}" "http://127.0.0.1:${port}$2" 2>/dev/null)"
+  # (curl's own word, 28: connected, and the time ran out before the answer)
+  if [ $? -eq 28 ]; then LATE="${4:-15}"; else LATE=""; fi
   BODY="$(cat "$out" 2>/dev/null)"
   rm -f "$out"
 }
@@ -82,8 +89,10 @@ call() {  # call METHOD PATH [JSON] [SECONDS]: the answer in BODY, the HTTP stat
 said() {  # what went wrong, in words (never silent)
   case "$CODE" in
     000|"")
+      if [ -n "$LATE" ]; then
+        echo "❌ 等了 ${LATE} 秒，服务还没有答复（服务在运行：这件事它还没做完，或者正忙）"
       # (243: systemd could not open the key kept encrypted — the service never got as far as starting)
-      if [ "$(systemctl show -p ExecMainStatus --value ruletaker 2>/dev/null)" = 243 ]; then
+      elif [ "$(systemctl show -p ExecMainStatus --value ruletaker 2>/dev/null)" = 243 ]; then
         echo "❌ 服务起不来：systemd 解不开加密保存的私钥或 Key、令牌（换了虚拟机、或这台机器的虚拟 TPM 重置过）。重新设定：私钥 bash deploy/gcp/rt.sh key，Key、令牌 bash deploy/gcp/rt.sh set 名字"
       else
         echo "❌ 连不上服务的控制台（127.0.0.1:${port}）：服务没在运行，或 STATUS_PORT 设成了 0。看原因：sudo systemctl status ruletaker"
@@ -126,11 +135,29 @@ case "${1:-}" in
     if [ "$CODE" = 200 ]; then printf '%s\n' "$BODY"; else said; exit 1; fi
     ;;
   control)
-    case "${2:-}" in check|test) ;; *) echo "❌ 不认识的操作：${2:-}"; exit 2 ;; esac
-    call POST /api/control "{\"action\":\"$2\"}" 90
+    # (the words are these and no others: what goes into the request is never the caller's own text)
+    payload="{\"action\":\"${2:-}\"}"
+    seconds="${RT_WAIT:-90}"
+    case "${2:-} ${3:-}" in
+      "check "|"test ") ;;
+      "trial "|"trial buy"|"trial last")
+        [ -z "${3:-}" ] || payload="{\"action\":\"trial\",\"arg\":\"$3\"}"
+        seconds="${RT_WAIT:-240}"
+        ;;
+      *) echo "❌ 不认识的操作：${2:-}${3:+ $3}"; exit 2 ;;
+    esac
+    [ $# -le 3 ] || { echo "❌ 不认识的操作：${*:2}"; exit 2; }
+    call POST /api/control "$payload" "$seconds"
     if [ "$CODE" = 200 ]; then
       message
-    elif [ "$2" = check ] && [ "$CODE" = 000 ]; then
+    elif [ "$2" = trial ] && [ "$CODE" = 400 ]; then
+      # (a service from before the trial does not know the word)
+      echo "❌ 虚拟机上的版本还没有小单实测：先运行 bash deploy/gcp/rt.sh update"
+      exit 1
+    elif [ "$2" = trial ] && [ -n "$LATE" ]; then
+      echo "❌ 等了 ${LATE} 秒还没等到小单实测的结果：它可能还在做。过一两分钟运行 bash deploy/gcp/rt.sh trial last 再看结果（只是再看一遍，不会重新发单）"
+      exit 1
+    elif [ "$2" = check ] && [ "$CODE" = 000 ] && [ -z "$LATE" ]; then
       echo "（服务没在运行：改用命令行自检）"
       if [ -n "${RT_RUN:-}" ]; then
         $RT_RUN check --env "$F" < /dev/null
@@ -144,11 +171,12 @@ case "${1:-}" in
     else
       said
       [ "$2" = test ] && echo "   挂单测试要服务在运行：先把上面的问题解决，再运行 bash deploy/gcp/rt.sh test"
+      [ "$2" = trial ] && echo "   小单实测要服务在运行：先把上面的问题解决，再运行 bash deploy/gcp/rt.sh trial"
       exit 1
     fi
     ;;
   *)
-    echo "用法：bash vm-call.sh port | get PATH | post PATH | control check|test | probe-keys"
+    echo "用法：bash vm-call.sh port | get PATH | post PATH | control check|test|trial [buy|last] | probe-keys"
     exit 2
     ;;
 esac

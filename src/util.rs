@@ -52,6 +52,55 @@ pub fn weekday(days: i64) -> u32 {
     ((days + 3).rem_euclid(7)) as u32
 }
 
+/// The moment (ms since 1970) a text of Predict's names: an RFC 3339 time — "2026-12-04T13:07:15.312Z", the fraction any
+/// length up to nine digits or none, "Z" or an offset ("+08:00") after it — or a number of ms (of seconds when it is under
+/// 10^11). None for anything else.
+pub fn stamp_ms(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if digits(t) && t.len() <= 16 {
+        let n: i64 = t.parse().ok()?;
+        return Some(if n < 100_000_000_000 { n * 1000 } else { n });
+    }
+    if !t.is_ascii() || t.len() < 20 {
+        return None;
+    }
+    let num = |part: &str| -> Option<i64> { if digits(part) { part.parse().ok() } else { None } };
+    // (the zone: "Z", or ±HH:MM east of UTC)
+    let (body, east) = match t.strip_suffix('Z') {
+        Some(body) => (body, 0),
+        None => {
+            let (body, zone) = t.split_at(t.len() - 6);
+            let z = zone.as_bytes();
+            if (z[0] != b'+' && z[0] != b'-') || z[3] != b':' {
+                return None;
+            }
+            let minutes = num(&zone[1..3])? * 60 + num(&zone[4..6])?;
+            (body, if z[0] == b'-' { -minutes } else { minutes })
+        }
+    };
+    let b = body.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (y, mo, d) = (num(&body[0..4])?, num(&body[5..7])?, num(&body[8..10])?);
+    let (h, mi, sec) = (num(&body[11..13])?, num(&body[14..16])?, num(&body[17..19])?);
+    let ms = match &body[19..] {
+        "" => 0,
+        fraction => {
+            let part = fraction.strip_prefix('.')?;
+            if !digits(part) || part.len() > 9 {
+                return None;
+            }
+            format!("{part:0<3}")[..3].parse::<i64>().ok()?
+        }
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    Some((days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + sec - east * 60) * 1000 + ms)
+}
+
 /// A date as a day number since 1970-01-01, with its ISO text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Date(pub i64);
@@ -183,26 +232,28 @@ pub enum Kind {
     NotSent,
 }
 
-/// A request that failed: the HTTP status in its text, the server's own retry-after when it gave one.
+/// A request that failed: the HTTP status in its text, the server's own retry-after when it gave one, and the name the
+/// server gives the refusal when its answer has one (Predict's ``error``: "create_order_min_order_value_not_met"; "" for none).
 #[derive(Clone, Debug)]
 pub struct RemoteError {
     pub msg: String,
     pub retry_after: u64,
     pub kind: Kind,
+    pub code: String,
 }
 
 impl RemoteError {
     pub fn new(msg: impl Into<String>) -> RemoteError {
-        RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::Remote }
+        RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::Remote, code: String::new() }
     }
     pub fn retry(msg: impl Into<String>, retry_after: u64) -> RemoteError {
-        RemoteError { msg: msg.into(), retry_after, kind: Kind::Remote }
+        RemoteError { msg: msg.into(), retry_after, kind: Kind::Remote, code: String::new() }
     }
     pub fn not_sent(msg: impl Into<String>) -> RemoteError {
-        RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::NotSent }
+        RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::NotSent, code: String::new() }
     }
     pub fn rejected(msg: impl Into<String>) -> RemoteError {
-        RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::Rejected }
+        RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::Rejected, code: String::new() }
     }
     /// The HTTP status a "HTTP 4xx: …" error names, 0 for none.
     pub fn status(&self) -> u16 {
@@ -352,6 +403,18 @@ pub fn brief_error(text: &str, limit: usize) -> String {
         let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+/// The name an API gives a refusal (the ``error`` of its body, when that is one word of letters, digits and "_.-", 80 at the
+/// most: Predict's "create_order_insufficient_collateral_balance"); "" when the body has none — a sentence there is a reason
+/// (http_error_text), not a name.
+pub fn http_error_code(body: &Value) -> String {
+    match body.get("error").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() && name.len() <= 80 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) => {
+            name.to_string()
+        }
+        _ => String::new(),
     }
 }
 

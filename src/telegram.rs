@@ -113,12 +113,15 @@ fn button_command(cmd: &str) -> bool {
     matches!(cmd, "/status" | "/check" | "/speed" | "/pause" | "/mode off" | "/mode paper") || needs_yes(cmd)
 }
 
-/// What is said at once for a command that takes a while (its answer comes later); "" for the others.
-fn under_way(command: &str) -> &'static str {
+/// What is said at once for a command that takes a while (its answer comes later); "" for the others — and for a /trial that
+/// sends nothing (the last one's result asked for again, a word it does not know): its answer is there at once.
+fn under_way(command: &str, args: &str) -> &'static str {
     match command {
         "/check" => "🔎 自检中，结果几秒后发来…",
         "/test" => "🧪 挂单测试中（约 $1 的低价单，挂上就撤），结果几秒后发来…",
         "/speed" => "📶 测速中（只读，不下单，约 1 分钟），结果稍后发来…",
+        "/trial" if !matches!(args.trim().to_lowercase().as_str(), "" | "buy") => "",
+        "/trial" => "🧪 小单实测中（约 21 张 $1 的市价买单，每张最高 1¢，不会成交；/trial buy 另外真实买入约 $1），约半分钟后发来结果…",
         _ => "",
     }
 }
@@ -650,7 +653,7 @@ impl Telegram {
         let me = self.clone();
         let args = args.trim().to_string();
         spawn(async move {
-            let first = under_way(&command);
+            let first = under_way(&command, &args);
             if !first.is_empty() {
                 me.reply(first, (chat, thread));
             }
@@ -780,7 +783,7 @@ impl Telegram {
                 // the card's ✅ gone before the command runs (the menu back in its place; refreshed again when it is done)
                 me.edit_card(chat, message_id, me.menu_card()).await;
             }
-            let first = under_way(command);
+            let first = under_way(command, args);
             if !first.is_empty() {
                 me.reply(first, (chat, thread));
             }
@@ -806,5 +809,22 @@ mod tests {
         assert_eq!(chunks(&text, 22), vec!["a".repeat(10) + "\n" + &"b".repeat(10), "c".repeat(22), "c".repeat(3)]);
         assert_eq!(chunks("", 10), vec![String::new()]);
         assert_eq!(chunks("x\ny", 10), vec!["x\ny".to_string()]);
+    }
+
+    #[test]
+    fn the_trial_is_typed_and_says_at_once_that_it_is_under_way() {
+        // (it sends real orders: never a button of the menu — typed, as the usage says)
+        for args in ["", "buy", " BUY "] {
+            assert!(under_way("/trial", args).starts_with("🧪 小单实测中"), "{args}");
+        }
+        // (nothing is under way when it only shows the last one's result again, or does not know the word)
+        for args in ["last", " Last ", "sell", "buy now"] {
+            assert_eq!(under_way("/trial", args), "", "{args}");
+        }
+        assert!(!button_command("/trial") && !button_command("/trial buy") && !needs_yes("/trial"));
+        // (the others say so whatever comes after them)
+        assert!(under_way("/check", "x").starts_with("🔎") && under_way("/test", "last").starts_with("🧪 挂单测试中"));
+        assert!(under_way("/speed", "last").starts_with("📶"));
+        assert_eq!(under_way("/pause", ""), "");
     }
 }

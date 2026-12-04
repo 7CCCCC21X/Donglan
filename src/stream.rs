@@ -117,6 +117,8 @@ pub struct BookStream {
     pub stopping: Event,
     /// the tests' stand-in for a live connection
     pub fake_alive: Cell<Option<bool>>,
+    /// the tests' stand-in for the wallet's events (wallet_feed)
+    pub fake_feed: RefCell<Option<Rc<WalletFeed>>>,
     /// the books written down as they arrive, for looking at a race afterwards (RULE_RECORD); None: not recorded
     pub recorder: RefCell<Option<Rc<crate::record::Recorder>>>,
 }
@@ -156,6 +158,7 @@ impl BookStream {
                 .collect(),
             stopping: Event::new(),
             fake_alive: Cell::new(None),
+            fake_feed: RefCell::new(None),
             recorder: RefCell::new(None),
         }
     }
@@ -402,6 +405,18 @@ impl BookStream {
         if self.key.is_empty() { vec![] } else { vec![("x-api-key".to_string(), self.key.clone())] }
     }
 
+    /// The events of the wallet's own orders, on a connection of their own for as long as the feed is held (a test's stream:
+    /// the feed it was given, else one with nothing behind it — never a connection).
+    pub fn wallet_feed(&self, jwt: &str) -> Rc<WalletFeed> {
+        if let Some(feed) = self.fake_feed.borrow().clone() {
+            return feed;
+        }
+        if self.fake_alive.get().is_some() {
+            return WalletFeed::detached("没有推送连接");
+        }
+        WalletFeed::open(&self.url, self.headers(), jwt)
+    }
+
     pub fn stop(&self) {
         self.stopping.set();
     }
@@ -621,9 +636,202 @@ impl BookStream {
     }
 }
 
+// --- the wallet's own events ------------------------------------------------------------------------------------------------
+pub const WALLET_TOPIC: &str = "predictWalletEvents/";
+
+/// What one frame of the wallet events' connection says.
+#[derive(Debug, PartialEq)]
+pub enum WalletFrame {
+    /// the subscription taken
+    Subscribed,
+    /// the subscription refused: why
+    Refused(String),
+    /// the server's heartbeat: the text to send back
+    Heartbeat(String),
+    /// an event of one of the wallet's orders
+    Event(Value),
+    Other,
+}
+
+/// One frame read: the answer to the subscription (request 1), a heartbeat to echo, an event of the wallet's — anything else
+/// (another topic, another request's answer, no JSON) is nothing.
+pub fn wallet_frame(raw: &str, topic: &str) -> WalletFrame {
+    let Ok(msg) = serde_json::from_str::<Value>(raw) else { return WalletFrame::Other };
+    let Some(obj) = msg.as_object() else { return WalletFrame::Other };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("R") => {
+            let id = obj.get("requestId").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+            if id != Some(1) {
+                return WalletFrame::Other;
+            }
+            if obj.get("success") == Some(&Value::Bool(true)) {
+                return WalletFrame::Subscribed;
+            }
+            let error = obj.get("error").cloned().unwrap_or(Value::Null);
+            let said = match &error {
+                Value::Object(e) => {
+                    let part = |k: &str| e.get(k).filter(|v| crate::util::truthy(v)).map(crate::util::py_str).unwrap_or_default();
+                    [part("code"), part("message")].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("：")
+                }
+                e if crate::util::truthy(e) => crate::util::py_str(e),
+                _ => String::new(),
+            };
+            WalletFrame::Refused(if said.is_empty() { "拒绝".into() } else { said })
+        }
+        Some("M") => match obj.get("topic").and_then(Value::as_str) {
+            Some(HEARTBEAT) => WalletFrame::Heartbeat(
+                json!({"method": "heartbeat", "data": obj.get("data").cloned().unwrap_or(Value::Null)}).to_string(),
+            ),
+            Some(t) if t == topic => match obj.get("data") {
+                Some(data) if data.is_object() => WalletFrame::Event(data.clone()),
+                _ => WalletFrame::Other,
+            },
+            _ => WalletFrame::Other,
+        },
+        _ => WalletFrame::Other,
+    }
+}
+
+/// The events of the wallet's own orders (predictWalletEvents/<the sign-in's token>: an order taken or not, a market order's
+/// plan, its settlements), each with the moment it arrived (wall ms) — on a connection of its own, until close(); nothing is
+/// sent again of what came while it was not open.
+pub struct WalletFeed {
+    pub events: RefCell<Vec<(i64, Value)>>,
+    /// "": still opening; "ok": subscribed; anything else: why there are no events (never with the token in it)
+    pub state: RefCell<String>,
+    task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl WalletFeed {
+    /// A feed with no connection behind it: ``state`` as given (a test's, with "ok": its events put there by the test).
+    pub fn detached(state: &str) -> Rc<WalletFeed> {
+        Rc::new(WalletFeed { events: RefCell::new(vec![]), state: RefCell::new(state.to_string()), task: RefCell::new(None) })
+    }
+
+    pub fn open(url: &str, headers: Vec<(String, String)>, jwt: &str) -> Rc<WalletFeed> {
+        let feed = WalletFeed::detached("");
+        let task = tokio::task::spawn_local(WalletFeed::session(feed.clone(), url.to_string(), headers, jwt.to_string()));
+        *feed.task.borrow_mut() = Some(task);
+        feed
+    }
+
+    pub fn ok(&self) -> bool {
+        *self.state.borrow() == "ok"
+    }
+
+    /// Subscribed within ``seconds``? (A feed that could not be opened says so in ``state`` at once.)
+    pub async fn ready(&self, seconds: f64) -> bool {
+        let until = mono() + seconds;
+        while self.state.borrow().is_empty() && mono() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.ok()
+    }
+
+    pub fn close(&self) {
+        if let Some(task) = self.task.borrow_mut().take() {
+            task.abort();
+        }
+    }
+
+    async fn session(feed: Rc<WalletFeed>, url: String, headers: Vec<(String, String)>, jwt: String) {
+        // (whatever is said of this connection goes to the operator: the token is never in it)
+        let hide = |text: String| if jwt.is_empty() { text } else { text.replace(&jwt, "…") };
+        let ws = match ws_connect(&url, &headers).await {
+            Ok(ws) => ws,
+            Err(error) => {
+                *feed.state.borrow_mut() = hide(format!("没连上：{}", clean_error(&error)));
+                return;
+            }
+        };
+        let (mut sink, mut source): (SplitSink<Ws, Message>, SplitStream<Ws>) = ws.split();
+        let topic = format!("{WALLET_TOPIC}{jwt}");
+        let ask = json!({"method": "subscribe", "requestId": 1, "params": [topic]}).to_string();
+        let mut why = match sink.send(Message::text(ask)).await {
+            Ok(()) => String::new(),
+            Err(e) => hide(format!("订阅没发出去：{}", clean_error(e.to_string()))),
+        };
+        while why.is_empty() {
+            let text = match source.next().await {
+                Some(Ok(Message::Text(text))) => text.as_str().to_string(),
+                Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => {
+                    why = hide(format!("连接断了：{}", clean_error(e.to_string())));
+                    break;
+                }
+            };
+            match wallet_frame(&text, &topic) {
+                WalletFrame::Subscribed => *feed.state.borrow_mut() = "ok".into(),
+                WalletFrame::Refused(said) => why = hide(format!("订阅被拒绝：{}", clean_error(&said))),
+                WalletFrame::Heartbeat(echo) => {
+                    if let Err(e) = sink.send(Message::text(echo)).await {
+                        why = hide(format!("连接断了：{}", clean_error(e.to_string())));
+                    }
+                }
+                WalletFrame::Event(data) => feed.events.borrow_mut().push((now_ms(), data)),
+                WalletFrame::Other => {}
+            }
+        }
+        *feed.state.borrow_mut() = if why.is_empty() { "连接断了".into() } else { why };
+        let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wallet_s_frames() {
+        let topic = "predictWalletEvents/tok";
+        let frame = |raw: &str| wallet_frame(raw, topic);
+        assert_eq!(frame(r#"{"type":"R","requestId":1,"success":true}"#), WalletFrame::Subscribed);
+        assert_eq!(frame(r#"{"type":"R","requestId":"1","success":true}"#), WalletFrame::Subscribed);
+        // (another request's answer is not the subscription's)
+        assert_eq!(frame(r#"{"type":"R","requestId":2,"success":true}"#), WalletFrame::Other);
+        assert_eq!(frame(r#"{"type":"R","success":true}"#), WalletFrame::Other);
+        assert_eq!(
+            frame(r#"{"type":"R","requestId":1,"success":false,"error":{"code":"invalid_credentials","message":"jwt expired"}}"#),
+            WalletFrame::Refused("invalid_credentials：jwt expired".into())
+        );
+        assert_eq!(
+            frame(r#"{"type":"R","requestId":1,"success":false,"error":{"message":"jwt expired"}}"#),
+            WalletFrame::Refused("jwt expired".into())
+        );
+        assert_eq!(frame(r#"{"type":"R","requestId":1,"success":false,"error":"no"}"#), WalletFrame::Refused("no".into()));
+        assert_eq!(frame(r#"{"type":"R","requestId":1,"success":false}"#), WalletFrame::Refused("拒绝".into()));
+        // (an answer that does not say it was taken was not)
+        assert_eq!(frame(r#"{"type":"R","requestId":1}"#), WalletFrame::Refused("拒绝".into()));
+        assert_eq!(frame(r#"{"type":"R","requestId":1,"success":"true"}"#), WalletFrame::Refused("拒绝".into()));
+        assert_eq!(
+            frame(r#"{"type":"M","topic":"heartbeat","data":1700000000000}"#),
+            WalletFrame::Heartbeat(r#"{"method":"heartbeat","data":1700000000000}"#.into())
+        );
+        assert_eq!(frame(r#"{"type":"M","topic":"heartbeat"}"#), WalletFrame::Heartbeat(r#"{"method":"heartbeat","data":null}"#.into()));
+        let event = r#"{"type":"M","topic":"predictWalletEvents/tok","data":{"type":"orderNotAccepted","reason":"noMarketMatch"}}"#;
+        assert_eq!(frame(event), WalletFrame::Event(json!({"type": "orderNotAccepted", "reason": "noMarketMatch"})));
+        // (another wallet's topic, a book, an event with no content, what is no JSON object: nothing)
+        assert_eq!(frame(&event.replace("/tok", "/other")), WalletFrame::Other);
+        assert_eq!(frame(r#"{"type":"M","topic":"predictOrderbook/7","data":{"asks":[]}}"#), WalletFrame::Other);
+        assert_eq!(frame(r#"{"type":"M","topic":"predictWalletEvents/tok","data":"x"}"#), WalletFrame::Other);
+        assert_eq!(frame(r#"{"type":"M","topic":"predictWalletEvents/tok"}"#), WalletFrame::Other);
+        assert_eq!(frame(r#"{"type":"X","topic":"heartbeat"}"#), WalletFrame::Other);
+        assert_eq!(frame("[1]"), WalletFrame::Other);
+        assert_eq!(frame("not json"), WalletFrame::Other);
+    }
+
+    #[test]
+    fn a_test_s_stream_never_opens_a_connection_for_the_wallet_s_events() {
+        let s = BookStream::new("k", 1);
+        s.fake_alive.set(Some(true));
+        let feed = s.wallet_feed("tok");
+        assert_eq!((feed.state.borrow().as_str(), feed.ok(), feed.events.borrow().len()), ("没有推送连接", false, 0));
+        let given = WalletFeed::detached("ok");
+        *s.fake_feed.borrow_mut() = Some(given.clone());
+        assert!(Rc::ptr_eq(&s.wallet_feed("tok"), &given) && given.ok());
+    }
 
     #[test]
     fn pushes() {

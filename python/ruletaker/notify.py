@@ -57,7 +57,16 @@ UNDER_WAY = {  # what is said at once for a command that takes a while (its answ
     "/check": "🔎 自检中，结果几秒后发来…",
     "/test": "🧪 挂单测试中（约 $1 的低价单，挂上就撤），结果几秒后发来…",
     "/speed": "📶 测速中（只读，不下单，约 1 分钟），结果稍后发来…",
+    "/trial": "🧪 小单实测中（约 21 张 $1 的市价买单，每张最高 1¢，不会成交；/trial buy 另外真实买入约 $1），约半分钟后发来结果…",
 }
+
+
+def under_way(command: str, args: str) -> str:
+    """What is said at once for a command that takes a while; "" for the others — and for a /trial that sends nothing (the
+    last one's result asked for again, a word it does not know): its answer is there at once."""
+    if command == "/trial" and args.strip().lower() not in ("", "buy"):
+        return ""
+    return UNDER_WAY.get(command, "")
 
 
 def confirm_card(cmd: str, now_s: int) -> tuple[str, dict]:
@@ -451,8 +460,9 @@ class Telegram:
         await self.edit_card(chat, message_id, self.menu_card())
 
     async def answer(self, command: str, args: str, chat: tuple) -> None:
-        if command in UNDER_WAY:
-            self.reply(UNDER_WAY[command], chat)
+        first = under_way(command, args)
+        if first:
+            self.reply(first, chat)
         try:
             reply = await self.handler(command, args)
         except Exception as error:

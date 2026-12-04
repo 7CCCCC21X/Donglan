@@ -21,6 +21,10 @@
 #   bash deploy/gcp/rt.sh logs            看实时日志（Ctrl+C 退出）
 #   bash deploy/gcp/rt.sh check           自检：登录、账户、余额、授权、下单接口、推送、记录（和 Telegram /check 一样）
 #   bash deploy/gcp/rt.sh test            挂单测试：挂一张约 $1 的低价单、查到、撤掉（和 Telegram /test 一样）
+#   bash deploy/gcp/rt.sh trial [buy|last]  小单实测（和 Telegram /trial 一样）：在正在进行的 BTC 15 分钟市场上发约 21 张 $1 的市价
+#                                         买单，每张最高 1¢——卖价远高于它，不会成交，一分钱不花——看 Predict 怎么对待“抢在卖单出现前
+#                                         发出的单”（收不收、多久取消、连发收下几张），约半分钟；buy：另外真实买入约 $1 的涨；
+#                                         last：再看一遍上一次的结果（中途断线时用，不会重新发单）。把输出整段发回来
 #   bash deploy/gcp/rt.sh latency [速率]  量这台机器到 Predict 的延迟（只读）；速率＝这次测量用的每分钟请求数（例 4000：REST 每 60 ms
 #                                         读一次，和推送比谁先到），不写就按设置文件的 PREDICT_RATE_PER_MIN；只给这次用，服务不动
 #   bash deploy/gcp/rt.sh replay [场次]   复盘：录下的盘口（RULE_RECORD，默认开）。不写场次列出所有录制；写开场时间（例：rt.sh replay 12-04
@@ -470,6 +474,21 @@ case "$cmd" in
   logs) remote "sudo journalctl -u ruletaker -f -n 200 --no-hostname -o cat" ;;
   check|test)  # the running service's own self-check (or order test); the command-line check when the service is not running
     vm_call control "$cmd"
+    ;;
+  trial)
+    # The small live trial, by the running service (Telegram's /trial): market buys of a dollar at a cent a share that find
+    # nothing to match — what Predict does with orders sent ahead of the makers; "buy": one real purchase of about a dollar as
+    # well; "last": the last one's result again. The word is one of these, judged here before any connection is made. A
+    # connection cut on the way stops nothing: the service does the trial to its end and keeps what it found.
+    usage='用法：rt.sh trial（约 21 张 $1 的市价买单，每张最高 1¢，不会成交）｜rt.sh trial buy（另外真实买入约 $1 的涨）｜rt.sh trial last（再看一遍上一次的结果）'
+    [ $# -le 1 ] || die "$usage"
+    case "${1:-}" in
+      '') echo "小单实测：约半分钟出结果，请等它做完（中途断线不要紧——服务会把它做完，之后运行 bash deploy/gcp/rt.sh trial last 再看结果）…" ;;
+      buy) echo "小单实测（含真实买入约 \$1）：约一分钟出结果，请等它做完（中途断线不要紧——服务会把它做完，之后运行 bash deploy/gcp/rt.sh trial last 再看结果）…" ;;
+      last) ;;
+      *) die "$usage" ;;
+    esac
+    vm_call control trial ${1:+"$1"}
     ;;
   latency)
     # (RULE_TAKER=off: a measurement needs no private key, and is not handed one — the API keys kept encrypted are opened for

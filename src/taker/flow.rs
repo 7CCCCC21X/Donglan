@@ -433,15 +433,17 @@ impl Taker {
                 self.recs.shift_remove(&k);
             }
         }
-        // the order tests' records (test:<hash>) go the same way, KEEP_DAYS after the test
-        let tests: Vec<String> = self
-            .store
-            .items("test:")
-            .filter(|(_, v)| v.get("at").and_then(Value::as_i64).is_some_and(|at| at > 0 && at < now - KEEP_DAYS * DAY_MS))
-            .map(|(k, _)| k.clone())
-            .collect();
-        if !tests.is_empty() {
-            self.store.delete_keys(&tests);
+        // the order tests' records (test:<hash>) and the trials' (trial:<at>) go the same way, KEEP_DAYS after the test
+        for prefix in ["test:", "trial:"] {
+            let tests: Vec<String> = self
+                .store
+                .items(prefix)
+                .filter(|(_, v)| v.get("at").and_then(Value::as_i64).is_some_and(|at| at > 0 && at < now - KEEP_DAYS * DAY_MS))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !tests.is_empty() {
+                self.store.delete_keys(&tests);
+            }
         }
     }
 }

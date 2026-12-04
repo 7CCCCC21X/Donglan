@@ -302,8 +302,10 @@ fn net_error(error: &io::Error) -> RemoteError {
 pub fn remote_error(host: &str, code: u16, retry_after: &str, raw: &[u8]) -> RemoteError {
     let mut retry: u64 = retry_after.trim().parse().unwrap_or(0);
     let mut description = String::new();
+    let mut name = String::new();
     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(raw) {
         description = http_error_text(&body);
+        name = crate::util::http_error_code(&body);
         if let Some(p) = body.get("parameters").and_then(|p| p.get("retry_after")).and_then(|r| r.as_u64()) {
             retry = retry.max(p);
         }
@@ -326,7 +328,7 @@ pub fn remote_error(host: &str, code: u16, retry_after: &str, raw: &[u8]) -> Rem
             description
         })
     };
-    RemoteError::retry(clean_error(format!("HTTP {code}: {text}")), retry)
+    RemoteError { code: name, ..RemoteError::retry(clean_error(format!("HTTP {code}: {text}")), retry) }
 }
 
 struct Head {
@@ -1157,7 +1159,17 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
     #[test]
     fn errors_and_urls() {
         let e = remote_error("api.predict.fun", 400, "", br#"{"success":false,"message":"Order value too small"}"#);
-        assert_eq!(e.msg, "HTTP 400: Order value too small");
+        assert_eq!((e.msg.as_str(), e.code.as_str()), ("HTTP 400: Order value too small", ""));
+        // the name Predict gives a refusal is kept beside its reason; a sentence there is a reason, not a name
+        let named = br#"{"success":false,"code":400,"error":"create_order_min_order_value_not_met","message":"Order value too small"}"#;
+        let e = remote_error("api.predict.fun", 400, "", named);
+        assert_eq!((e.msg.as_str(), e.code.as_str()), ("HTTP 400: Order value too small", "create_order_min_order_value_not_met"));
+        let e = remote_error("api.predict.fun", 400, "", br#"{"error":"Order value too small"}"#);
+        assert_eq!((e.msg.as_str(), e.code.as_str()), ("HTTP 400: Order value too small", ""));
+        let of = |name: &str| remote_error("api.predict.fun", 400, "", format!(r#"{{"error":"{name}"}}"#).as_bytes()).code;
+        assert_eq!((of(&"a".repeat(80)), of(&"a".repeat(81)), of("")), ("a".repeat(80), String::new(), String::new()));
+        assert_eq!((of("not_found"), of("a.b-c_9"), of("a/b")), ("not_found".to_string(), "a.b-c_9".to_string(), String::new()));
+        assert_eq!(remote_error("api.predict.fun", 400, "", br#"{"error":{"message":"x"}}"#).code, "");
         let e = remote_error("api.predict.fun", 403, "", b"");
         assert!(e.msg.starts_with("HTTP 403: 访问被拒绝；请核对权限与服务地区（Predict 不向受限地区开放交易"));
         let e = remote_error("fapi.binance.com", 429, "", b"");

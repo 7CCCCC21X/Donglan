@@ -22,7 +22,7 @@ import zlib
 from typing import Any, Callable
 
 from . import VERSION
-from .util import NotSent, RemoteError, clean_error, http_error_text
+from .util import NotSent, RemoteError, clean_error, http_error_code, http_error_text
 
 USER_AGENT = f"RuleTaker/{VERSION}"
 MAX_BODY = 8_000_000
@@ -218,10 +218,11 @@ def _remote_error(host: str, code: int, retry_after: Any, raw: bytes, encoding: 
     retry = 0
     with contextlib.suppress(ValueError, TypeError):
         retry = max(0, int(retry_after or "0"))
-    description = ""
+    description = name = ""
     try:
         body = json.loads(_inflate(raw, encoding or ""))
         description = http_error_text(body)
+        name = http_error_code(body)
         if isinstance(body, dict) and isinstance(body.get("parameters"), dict):
             retry = max(retry, int(body["parameters"].get("retry_after", 0)))
     except (ValueError, TypeError, AttributeError, RemoteError):
@@ -236,7 +237,7 @@ def _remote_error(host: str, code: int, retry_after: Any, raw: bytes, encoding: 
         if "binance" in host and code in {418, 429}:
             retry = max(retry, 120 if code == 418 else 30)
         text = HTTP_HINTS.get(code) or description or "接口请求失败"
-    return RemoteError(clean_error(f"HTTP {code}: {text}"), retry)
+    return RemoteError(clean_error(f"HTTP {code}: {text}"), retry, name)
 
 
 def _read_body(response: Any, timeout: float) -> bytes:

@@ -23,6 +23,7 @@ pub async fn control(me: &Me, what: &str, arg: &str) -> String {
     match what {
         "check" => self_check(me).await,
         "test" => order_test(me).await,
+        "trial" => super::trial::trial(me, arg).await,
         "pause" => {
             let paused = if arg.is_empty() { "手动暂停".to_string() } else { arg.to_string() };
             {
@@ -277,8 +278,9 @@ pub async fn command(me: &Me, command: &str, args: &str) -> String {
         "/settings" => settings_text(&me.borrow().settings_view()),
         "/test" => order_test(me).await,
         "/speed" => speed_test(me, args).await,
+        "/trial" => super::trial::trial(me, args).await,
         _ => {
-            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值｜/review 复盘｜/id"
+            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值｜/review 复盘｜/id"
                 .into()
         }
     }
@@ -854,6 +856,9 @@ pub fn exchange_name(key: &str) -> &'static str {
 /// round trip. Signed to expire in ten minutes; no rule order (nothing follows it but this). One at a time: asked again
 /// while one is under way (Telegram, the console, both), the second is told so and places nothing.
 pub async fn order_test(me: &Me) -> String {
+    if me.borrow().trialing {
+        return "⏳ 小单实测正在进行：等它做完再发 /test（挂单测试这次没做）".into();
+    }
     if std::mem::replace(&mut me.borrow_mut().testing, true) {
         return "⏳ 挂单测试正在进行，等它的结果（同一时间只做一张，这次没有再挂）".into();
     }
@@ -900,6 +905,9 @@ pub async fn speed_test(me: &Me, args: &str) -> String {
         if left > 0.0 {
             return format!("⏳ 这把 Key 正在限流冷却（还要 {} 秒）：不测速，过了再发 /speed", left as u64 + 1);
         }
+    }
+    if me.borrow().trialing {
+        return "⏳ 小单实测正在进行：等它做完再发 /speed（这次没测）".into();
     }
     if std::mem::replace(&mut me.borrow_mut().speeding, true) {
         return "⏳ 测速正在进行，等它的结果（同一时间只测一次）".into();
@@ -1369,15 +1377,20 @@ impl Taker {
 
     /// Why the operator's order test may not go out now ("" when it may): the deploy's hard switch, the pause, the stop.
     pub fn test_gate(&self) -> String {
+        self.test_gate_for("挂单测试", "/test")
+    }
+
+    /// The same for any of the operator's tests that send real orders: ``name`` as it is called, ``command`` as it is asked.
+    pub fn test_gate_for(&self, name: &str, command: &str) -> String {
         if self.stop.is_set() {
             return "服务正在停止，不再发单".into();
         }
         if !self.config.trading_allowed {
-            return "部署变量 LIVE_TRADING_ALLOWED 不是 on——这个硬开关关着时一张真实的单都不发，挂单测试也是真实的单".into();
+            return format!("部署变量 LIVE_TRADING_ALLOWED 不是 on——这个硬开关关着时一张真实的单都不发，{name}也是真实的单");
         }
         if !self.paused.is_empty() {
             return format!(
-                "已暂停（{}）：暂停时一张新单都不开，挂单测试也不做。要测：先 /mode paper（只记录，不会自动下单），再 /resume，再 /test",
+                "已暂停（{}）：暂停时一张新单都不开，{name}也不做。要测：先 /mode paper（只记录，不会自动下单），再 /resume，再 {command}",
                 self.paused
             );
         }

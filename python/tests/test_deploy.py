@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import base64
 import http.server
+import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from ruletaker.config import Config, Stored, load_env_file, secrets_of
@@ -22,7 +25,8 @@ TOOLS = all(shutil.which(t) for t in ("bash", "awk", "curl"))
 
 
 class _Echo(http.server.BaseHTTPRequestHandler):
-    """Answers every GET with the X-Status-Key it was sent."""
+    """Answers every GET with the X-Status-Key it was sent; a POST — written down in the server's ``posts`` — with the server's
+    ``answer``: (the HTTP status, the body, the seconds it takes)."""
 
     def log_message(self, *args) -> None:
         pass
@@ -33,6 +37,36 @@ class _Echo(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.server.posts.append((self.path, self.headers.get("X-RT"), self.headers.get("X-Status-Key"),
+                                  self.headers.get("Content-Type"), body.decode()))
+        status, text, seconds = self.server.answer
+        time.sleep(seconds)
+        data = text.encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass  # (the caller stopped waiting)
+
+
+def console(answer: tuple = (200, '{"ok": true, "message": "好"}', 0)) -> http.server.HTTPServer:
+    """The service's console stood in for, on a port of its own."""
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Echo)
+    server.posts, server.answer = [], answer
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def free_port() -> int:
+    """A port nothing listens on."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 @unittest.skipUnless(TOOLS and os.path.isfile(CALL), "no bash / awk / curl, or no deploy folder")
@@ -55,9 +89,8 @@ class VmCallTest(unittest.TestCase):
     PORTS = ["STATUS_PORT='{p}'", "STATUS_PORT={p} # 端口", 'export STATUS_PORT="{p}"', "STATUS_PORT={p}\nSTATUS_PORT=1"]
 
     def setUp(self) -> None:
-        self.server = http.server.HTTPServer(("127.0.0.1", 0), _Echo)
+        self.server = console()
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.dir = tempfile.mkdtemp()
 
     def tearDown(self) -> None:
@@ -112,6 +145,79 @@ class VmCallTest(unittest.TestCase):
         self.assertIn("不认识的调用", got)
         got, _ = self.call(f"STATUS_PORT={self.port}", "control", "$(id)")
         self.assertIn("不认识的操作", got)
+
+    def ask(self, *words: str, port: int | None = None, **more: str) -> tuple[int, str]:
+        """A control call: (how the script ended, what it said)."""
+        path = os.path.join(self.dir, "ruletaker.env")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"STATUS_PORT={self.port if port is None else port}\nSTATUS_KEY=k1\n")
+        out = subprocess.run(["bash", CALL, "control", *words], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                             env={**os.environ, "RT_ENV": path, "RT_RUN": "echo 命令行", **more}, check=False)
+        return out.returncode, out.stdout.rstrip("\n")
+
+    def test_a_control_call_carries_its_own_words_and_no_others(self) -> None:
+        told = "🧪 小单实测 12-04 15:30:12（版本 3.0.0）\n【A】单张 “quoted” \\ $(id)"
+        self.server.answer = (200, json.dumps({"ok": True, "message": told}, ensure_ascii=False), 0)
+        for words, asked in ((["trial"], {"action": "trial"}), (["trial", ""], {"action": "trial"}),
+                             (["trial", "buy"], {"action": "trial", "arg": "buy"}), (["trial", "last"], {"action": "trial", "arg": "last"}),
+                             (["check"], {"action": "check"}), (["test"], {"action": "test"})):
+            self.server.posts.clear()
+            # the service's own words, whole: every line of them, nothing read as the shell's
+            self.assertEqual(self.ask(*words), (0, told), words)
+            (path, header, key, kind, body), = self.server.posts
+            self.assertEqual((path, header, key, kind, json.loads(body)), ("/api/control", "1", "k1", "application/json", asked), words)
+        # a word that is not one of them: refused, and nothing is asked of the service
+        self.server.posts.clear()
+        for words in (["trial", "sell"], ["trial", "BUY"], ["trial", "buy", "last"], ["trial", "buy", ""], ["trial", "$(id)"],
+                      ["trial", 'buy","action":"test'], ["check", "buy"], ["test", "last"], ["check", "", ""], ["withdraw"], []):
+            code, said = self.ask(*words)
+            self.assertEqual(code, 2, words)
+            self.assertTrue(said.startswith("❌ 不认识的操作"), (words, said))
+        self.assertEqual(self.server.posts, [])
+
+    def test_a_trial_that_cannot_be_had_is_said_with_what_to_do(self) -> None:
+        # a service from before the trial does not know the word: update first (a check it turned down is told as it stands)
+        self.server.answer = (400, '{"ok": false, "message": "不认识的操作：trial"}', 0)
+        for words in (["trial"], ["trial", "buy"], ["trial", "last"]):
+            self.assertEqual(self.ask(*words), (1, "❌ 虚拟机上的版本还没有小单实测：先运行 bash deploy/gcp/rt.sh update"), words)
+        code, said = self.ask("check")
+        self.assertEqual(code, 1)
+        self.assertTrue(said.startswith("❌ 控制台答复 HTTP 400：") and "小单实测" not in said, said)
+        # the key refused: said as it is for every call, and what the trial needs
+        self.server.answer = (403, "forbidden", 0)
+        code, said = self.ask("trial")
+        self.assertEqual(code, 1)
+        self.assertEqual(said.split("\n")[1:], ["   小单实测要服务在运行：先把上面的问题解决，再运行 bash deploy/gcp/rt.sh trial"], said)
+        self.assertTrue(said.startswith("❌ 控制台拒绝了（403）"), said)
+        code, said = self.ask("test")
+        self.assertEqual(said.split("\n")[1:], ["   挂单测试要服务在运行：先把上面的问题解决，再运行 bash deploy/gcp/rt.sh test"], said)
+        # no service there: the same — and the self-check alone goes on by the command line
+        nowhere = free_port()
+        code, said = self.ask("trial", "buy", port=nowhere)
+        self.assertEqual(code, 1)
+        self.assertEqual(said.split("\n"), [f"❌ 连不上服务的控制台（127.0.0.1:{nowhere}）：服务没在运行，或 STATUS_PORT 设成了 0。看原因：sudo systemctl status ruletaker",
+                                           "   小单实测要服务在运行：先把上面的问题解决，再运行 bash deploy/gcp/rt.sh trial"])
+        code, said = self.ask("check", port=nowhere)
+        self.assertEqual(said.split("\n")[0], "（服务没在运行：改用命令行自检）")
+        self.assertIn("命令行 check --env", said)
+
+    def test_an_answer_that_does_not_come_in_time(self) -> None:
+        # the trial still under way when the wait is over: its result can be had afterwards, and nothing is sent again
+        self.server.answer = (200, '{"ok": true, "message": "迟到的结果"}', 2.5)
+        code, said = self.ask("trial", "buy", RT_WAIT="1")
+        late = "❌ 等了 1 秒还没等到小单实测的结果：它可能还在做。过一两分钟运行 bash deploy/gcp/rt.sh trial last 再看结果（只是再看一遍，不会重新发单）"
+        self.assertEqual((code, said), (1, late))
+        # a self-check not answered in time is a service that runs: said so, and no command-line check beside it
+        code, said = self.ask("check", RT_WAIT="1")
+        self.assertEqual((code, said), (1, "❌ 等了 1 秒，服务还没有答复（服务在运行：这件事它还没做完，或者正忙）"))
+        code, said = self.ask("test", RT_WAIT="1")
+        self.assertEqual(said.split("\n"), ["❌ 等了 1 秒，服务还没有答复（服务在运行：这件事它还没做完，或者正忙）",
+                                           "   挂单测试要服务在运行：先把上面的问题解决，再运行 bash deploy/gcp/rt.sh test"])
+        # (the waits when nothing stands in for them: a check's and a test's a minute and a half, a trial's four minutes)
+        with open(CALL, encoding="utf-8") as f:
+            script = f.read()
+        self.assertIn('seconds="${RT_WAIT:-90}"', script)
+        self.assertIn('seconds="${RT_WAIT:-240}"', script)
 
 
 # Stand-ins for systemd's tools, in systemd's own file format as far as vm-key.sh looks at it (the first 16 bytes name the key it
@@ -876,6 +982,7 @@ case "$*" in
   *"compute ssh"*)
     printf '%s\n' "$cmd" >> "$RT_TEST/log"
     cmd="${cmd//sudo -u ruletaker /}"
+    cmd="${cmd//sudo bash -s /bash -s }"
     cmd="${cmd//\/opt\/ruletaker\/bin\/ruletaker/$RT_TEST/ruletaker}"
     cmd="${cmd//\/opt\/ruletaker\/IMPL/$RT_TEST/IMPL}"
     cmd="${cmd//\/etc\/ruletaker\/ruletaker.env/$RT_TEST/rt.env}"
@@ -975,6 +1082,81 @@ class RtReplayTest(unittest.TestCase):
         asked = self.asked()
         self.assertEqual(len(asked), 1, asked)  # (the look at its version, and no more)
         self.assertTrue(asked[0].startswith("if ") and "--help" in asked[0], asked)
+
+
+@unittest.skipUnless(TOOLS and os.path.isfile(RT), "no bash / awk / curl, or no deploy folder")
+class RtTrialTest(unittest.TestCase):
+    """bash deploy/gcp/rt.sh trial with gcloud stood in for and the service's console on a port here: the trial asked of the
+    running service in its own words, its result printed whole; a word that is not the trial's refused before any connection."""
+
+    TOLD = "🧪 小单实测 12-04 15:30:12（版本 3.0.0）\n【A】单张\n结论\n把上面整段发给我"
+
+    def setUp(self) -> None:
+        self.server = console((200, json.dumps({"ok": True, "message": self.TOLD}, ensure_ascii=False), 0))
+        self.dir = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.dir, "bin"))
+        with open(os.path.join(self.dir, "bin", "gcloud"), "w", encoding="utf-8") as f:
+            f.write(FAKE_GCLOUD)
+        os.chmod(os.path.join(self.dir, "bin", "gcloud"), 0o755)
+        with open(os.path.join(self.dir, "rt.env"), "w") as f:
+            f.write(f"STATUS_PORT={self.server.server_address[1]}\nSTATUS_KEY=k1\n")
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def rt(self, *words: str) -> tuple[int, str, str]:
+        env = {**os.environ, "PATH": os.path.join(self.dir, "bin") + os.pathsep + os.environ.get("PATH", ""), "RT_TEST": self.dir,
+               "RT_IAP": "0", "RT_ENV": os.path.join(self.dir, "rt.env")}
+        for name in ("PROJECT", "ZONE", "VM", "RT_IMPL", "RT_WAIT"):
+            env.pop(name, None)
+        out = subprocess.run(["bash", RT, "trial", *words], capture_output=True, text=True, env=env, timeout=120, check=False)
+        return out.returncode, out.stdout, out.stderr
+
+    def asked(self) -> list[str]:
+        """What the VM was asked to run, a command a line."""
+        path = os.path.join(self.dir, "log")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def test_the_trial_asked_of_the_service_and_its_result_printed_whole(self) -> None:
+        for words, arg, first in (([], None, "小单实测：约半分钟出结果，请等它做完"), (["buy"], "buy", "小单实测（含真实买入约 $1）：约一分钟出结果，请等它做完"),
+                                  (["last"], "last", None)):
+            self.server.posts.clear()
+            code, out, err = self.rt(*words)
+            self.assertEqual(code, 0, (words, err))
+            lines = out.rstrip("\n").split("\n")
+            if first is not None:
+                # said first: how long it takes, and where its result is to be had when the connection is cut on the way
+                self.assertTrue(lines[0].startswith(first) and "bash deploy/gcp/rt.sh trial last" in lines[0], lines[0])
+                lines = lines[1:]
+            self.assertEqual(lines, self.TOLD.split("\n"), words)
+            (path, header, key, kind, body), = self.server.posts
+            self.assertEqual((path, header, key, kind), ("/api/control", "1", "k1", "application/json"))
+            self.assertEqual(json.loads(body), {"action": "trial"} if arg is None else {"action": "trial", "arg": arg})
+        # each time the VM's own helper, as root, with the trial's words and no others
+        self.assertEqual(self.asked(), ["sudo bash -s -- control trial ", "sudo bash -s -- control trial buy ", "sudo bash -s -- control trial last "])
+
+    def test_a_word_that_is_not_the_trial_s_is_refused_before_any_connection(self) -> None:
+        for words in (["sell"], ["BUY"], ["buy", "last"], ["buy", ""], ["$(id)"], ["buy; id"], ["last", "x"], ["--help"]):
+            code, out, err = self.rt(*words)
+            self.assertEqual((code, out), (1, ""), words)
+            self.assertIn("用法：rt.sh trial（约 21 张 $1 的市价买单，每张最高 1¢，不会成交）｜rt.sh trial buy（另外真实买入约 $1 的涨）｜"
+                          "rt.sh trial last（再看一遍上一次的结果）", err, words)
+        self.assertEqual((self.asked(), self.server.posts), ([], []), "nothing was asked of the VM")
+
+    def test_what_the_service_cannot_do_fails_the_command(self) -> None:
+        self.server.answer = (400, '{"ok": false, "message": "不认识的操作：trial"}', 0)
+        code, out, _ = self.rt()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.rstrip("\n").split("\n")[1:], ["❌ 虚拟机上的版本还没有小单实测：先运行 bash deploy/gcp/rt.sh update"])
+        # (the help names it, with what it sends and what "buy" and "last" add)
+        with open(RT, encoding="utf-8") as f:
+            head = f.read().split("set -euo pipefail")[0]
+        self.assertIn("rt.sh trial [buy|last]", head)
 
 
 class ConsolePageTest(unittest.TestCase):

@@ -19,6 +19,7 @@ pub mod flow;
 pub mod look;
 pub mod orders;
 pub mod text;
+pub mod trial;
 
 use crate::config::{Config, Env, RuleSettings};
 use crate::console::{self, Saved};
@@ -367,10 +368,14 @@ pub struct Taker {
     pub flush_wait_s: f64,
     /// the pause between the order test's looks for an order whose answer was lost (s)
     pub lookup_s: f64,
+    /// how long a trial waits for the wallet's events to be subscribed before its first order (s)
+    pub feed_wait_s: f64,
     /// an order test under way (one at a time: a second asked meanwhile is told so, not run)
     pub testing: bool,
     /// a /speed measurement under way (one at a time)
     pub speeding: bool,
+    /// a /trial under way (one at a time, and neither the order test nor the speed test beside it)
+    pub trialing: bool,
     /// the last day of the CME holiday calendar (CME_CLOSED_DAYS / CME_EARLY_DAYS, as set at the start), and the Beijing day
     /// its running out was last told
     pub cal_last: Option<crate::util::Date>,
@@ -559,8 +564,10 @@ impl Taker {
             next_win: 0,
             flush_wait_s: 10.0,
             lookup_s: control::TEST_LOOKUP_S,
+            feed_wait_s: trial::TRIAL_FEED_WAIT_S,
             testing: false,
             speeding: false,
+            trialing: false,
             cal_last: crate::clock::calendar().last_day(),
             cal_told: String::new(),
         };

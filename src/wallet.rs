@@ -452,9 +452,67 @@ pub fn order_body(order: &Order, signature: &str, hash: &str, price_per_share: u
     .into_bytes()
 }
 
+/// The policy a MARKET order may name: Predict checks it against the balance on its own, not counting what the account's
+/// other orders hold.
+pub const SKIP_RESERVED: &str = "SKIP_RESERVED_BALANCE_CHECKS";
+
+/// A MARKET order's request body: what of it is not bought once its wait at Predict is over is cancelled — it never rests on
+/// the book. Its amounts are a LIMIT order's at the highest price it may pay (limit_amounts): the price signed is
+/// ``pricePerShare`` itself, with no slippage on top (as the SDKs send a market order sized in shares). ``skip_reserved``:
+/// SKIP_RESERVED asked for.
+pub fn market_body(order: &Order, signature: &str, hash: &str, price_per_share: u128, skip_reserved: bool) -> Vec<u8> {
+    let mut fields = order.fields();
+    fields.insert("signature".into(), json!(signature));
+    fields.insert("hash".into(), json!(hash));
+    let mut data = serde_json::Map::new();
+    data.insert("order".into(), Value::Object(fields));
+    data.insert("strategy".into(), json!("MARKET"));
+    data.insert("pricePerShare".into(), json!(price_per_share.to_string()));
+    data.insert("slippageBps".into(), json!("0"));
+    data.insert("isMinAmountOut".into(), json!(false));
+    if skip_reserved {
+        data.insert("reservedBalancePolicy".into(), json!(SKIP_RESERVED));
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("data".into(), Value::Object(data));
+    serde_json::to_vec(&body).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_market_order_s_body() {
+        let order = Order {
+            salt: 7,
+            maker: "0xMaker".into(),
+            signer: "0xMaker".into(),
+            taker: ZERO_ADDRESS.into(),
+            token_id: "123".into(),
+            maker_amount: WEI,
+            taker_amount: 100 * WEI,
+            expiration: 1_800_000_000,
+            nonce: 0,
+            fee_rate_bps: 200,
+            side: 0,
+            signature_type: 0,
+        };
+        let head = concat!(
+            r#"{"data":{"order":{"salt":"7","maker":"0xMaker","signer":"0xMaker","taker":"0x0000000000000000000000000000000000000000","#,
+            r#""tokenId":"123","makerAmount":"1000000000000000000","takerAmount":"100000000000000000000","expiration":"1800000000","#,
+            r#""nonce":"0","feeRateBps":"200","side":0,"signatureType":0,"signature":"0xsig","hash":"0xhash"},"#,
+            r#""strategy":"MARKET","pricePerShare":"10000000000000000","slippageBps":"0","isMinAmountOut":false"#
+        );
+        let body = |skip: bool| String::from_utf8(market_body(&order, "0xsig", "0xhash", WEI / 100, skip)).unwrap();
+        assert_eq!(body(false), format!("{head}}}}}"));
+        assert_eq!(body(true), format!(r#"{head},"reservedBalancePolicy":"SKIP_RESERVED_BALANCE_CHECKS"}}}}"#));
+        // (the order itself is the one a LIMIT order's body carries)
+        let limit: Value = serde_json::from_slice(&order_body(&order, "0xsig", "0xhash", WEI / 100)).unwrap();
+        let market: Value = serde_json::from_str(&body(false)).unwrap();
+        assert_eq!(limit["data"]["order"], market["data"]["order"]);
+        assert_eq!((limit["data"]["strategy"].as_str(), limit["data"]["pricePerShare"].as_str()), (Some("LIMIT"), Some("10000000000000000")));
+    }
 
     #[test]
     fn amounts() {

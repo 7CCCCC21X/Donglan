@@ -7,7 +7,7 @@
 //!   GET  /api/state          the control page's data
 //!   GET  /api/review?days=30 the review page's data (7 / 30 / 90 / all)
 //!   GET  /api/records.csv    every order of every window
-//!   POST /api/control        {"action": "pause" | "resume" | "mode" | "withdraw" | "check" | "test", "arg": ...}
+//!   POST /api/control        {"action": "pause" | "resume" | "mode" | "withdraw" | "check" | "test" | "trial", "arg": ...}
 //!   POST /api/settings       {"values": {"RULE_GOLD_SHUT_CENTS": "60", ...}} or {"reset": ["RULE_…"] (empty: all)}
 //!   POST /pause  /resume  /mode?to=off|paper|on   (rt.sh)
 //!
@@ -205,7 +205,7 @@ pub async fn route(
                     let line = crate::taker::orders::withdraw_all(me, "控制台撤单").await;
                     control::SaveResult::Done(if line.is_empty() { "没有挂着的规则吃单订单".into() } else { line })
                 }
-                "pause" | "resume" | "mode" | "check" | "test" => {
+                "pause" | "resume" | "mode" | "check" | "test" | "trial" => {
                     let arg = if arg.is_empty() && action == "pause" { "控制台".to_string() } else { arg };
                     control::SaveResult::Done(control::control(me, &action, &arg).await)
                 }

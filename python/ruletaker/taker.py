@@ -54,6 +54,7 @@ from .rules import (FINAL_STATES, MARKET_NAMES, MODES, NEVER_PLACED, PREFIX, RAC
                     book_execution, claims, cost, course_part, course_speed, course_stats, filled, held, in_flight, lead_note,
                     live_price_of, live_rule, net, offered, open_cost, open_orders, order_avg, pay_of, price_wanted, race_summary,
                     race_text, races, rid, speed_stats, spent_on, untold, walk, watch_stats, windows, without, day_pnl)
+from .trial import TRIAL_FEED_WAIT_S, TRIAL_NAME, trial
 from .util import DAY_MS, DUST, LOG, NotOnDisk, bj, clean_error, day_of, dumps_bytes, fmt, money
 from .wallet import MAX_SALT, Wallet, build_order, exchange_key, from_wei, limit_amounts, native_signing, to_wei
 
@@ -418,6 +419,8 @@ class RuleTaker:
         self.journal_syncs = 0       # the journal made durable behind the orders (journal_sync), so many times
         self.testing = False         # an order test under way (one at a time: a second asked meanwhile is told so, not run)
         self.speeding = False        # a /speed measurement under way (one at a time)
+        self.trialing = False        # a /trial under way (one at a time, and neither the order test nor the speed test beside it)
+        self.feed_wait_s = TRIAL_FEED_WAIT_S  # how long a trial waits for the wallet's events to be subscribed before its first order (s)
         # the last day of the CME holiday calendar (CME_CLOSED_DAYS / CME_EARLY_DAYS, as set at the start), and the Beijing day
         # its running out was last told
         self.cal_last = CALENDAR.last_day()
@@ -680,6 +683,8 @@ class RuleTaker:
         digest = str(digest or "").lower()
         if digest.startswith("test:"):  # the operator's order test: the hard switch, the pause, the stop
             return self.test_gate()
+        if digest.startswith("trial:"):  # … and the trial's orders the same
+            return self.test_gate_for(TRIAL_NAME, "/trial")
         slug = self.sending.get(digest)
         if slug is None:
             return "不是规则吃单这一刻要发的订单"
@@ -1387,8 +1392,8 @@ class RuleTaker:
             self.store.delete_keys([PREFIX + key for key in old])
             for key in old:
                 self.recs.pop(key, None)
-        # the order tests' records (test:<hash>) go the same way, KEEP_DAYS after the test
-        tests = [key for key, v in self.store.items("test:")
+        # the order tests' records (test:<hash>) and the trials' (trial:<at>) go the same way, KEEP_DAYS after the test
+        tests = [key for prefix in ("test:", "trial:") for key, v in self.store.items(prefix)
                  if isinstance(v, dict) and 0 < int(v.get("at") or 0) < now - KEEP_DAYS * DAY_MS]
         if tests:
             self.store.delete_keys(tests)
@@ -2477,6 +2482,8 @@ class RuleTaker:
             return await self.self_check()
         if what == "test":
             return await self.order_test()
+        if what == "trial":
+            return await trial(self, arg)
         if what == "pause":
             self.paused = arg or "手动暂停"
             self.store.put("control:paused", self.paused)
@@ -2573,9 +2580,11 @@ class RuleTaker:
             return settings_text(self.settings_view())
         if command == "/test":
             return await self.order_test()
+        if command == "/trial":
+            return await trial(self, args)
         if command == "/speed":
             return await self.speed_test(args)
-        return ("命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜"
+        return ("命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜"
                 "/settings 设置｜/set 设置名 数值｜/review 复盘｜/id")
 
     # -- the self-check and the order test (Telegram /check /test, the control page's buttons, rt.sh check / test) --
@@ -2878,6 +2887,8 @@ class RuleTaker:
         left = max(self.api.key_cooling(0) if hasattr(self.api, "key_cooling") else 0.0, self.cooling())
         if left > 0:
             return f"⏳ 这把 Key 正在限流冷却（还要 {int(left) + 1} 秒）：不测速，过了再发 /speed"
+        if self.trialing:
+            return "⏳ 小单实测正在进行：等它做完再发 /speed（这次没测）"
         if self.speeding:
             return "⏳ 测速正在进行，等它的结果（同一时间只测一次）"
         self.speeding = True
@@ -2912,6 +2923,8 @@ class RuleTaker:
         Predict's answer and its round trip. The order is signed to expire in ten minutes, and is no rule order (not recorded as
         one, nothing follows it but this). One at a time: asked again while one is under way (Telegram, the console, both),
         the second is told so and places nothing."""
+        if self.trialing:
+            return "⏳ 小单实测正在进行：等它做完再发 /test（挂单测试这次没做）"
         if self.testing:
             return "⏳ 挂单测试正在进行，等它的结果（同一时间只做一张，这次没有再挂）"
         self.testing = True
@@ -3122,13 +3135,17 @@ class RuleTaker:
 
     def test_gate(self) -> str:
         """Why the operator's order test may not go out now ("" when it may): the deploy's hard switch, the pause, the stop."""
+        return self.test_gate_for("挂单测试", "/test")
+
+    def test_gate_for(self, name: str, command: str) -> str:
+        """The same for any of the operator's tests that send real orders: ``name`` as it is called, ``command`` as it is asked."""
         if self.stop.is_set():
             return "服务正在停止，不再发单"
         if not self.config.trading_allowed:
-            return "部署变量 LIVE_TRADING_ALLOWED 不是 on——这个硬开关关着时一张真实的单都不发，挂单测试也是真实的单"
+            return f"部署变量 LIVE_TRADING_ALLOWED 不是 on——这个硬开关关着时一张真实的单都不发，{name}也是真实的单"
         if self.paused:
-            return (f"已暂停（{self.paused}）：暂停时一张新单都不开，挂单测试也不做。"
-                    "要测：先 /mode paper（只记录，不会自动下单），再 /resume，再 /test")
+            return (f"已暂停（{self.paused}）：暂停时一张新单都不开，{name}也不做。"
+                    f"要测：先 /mode paper（只记录，不会自动下单），再 /resume，再 {command}")
         return ""
 
     def settings_view(self) -> list:

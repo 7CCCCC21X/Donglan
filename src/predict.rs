@@ -252,6 +252,11 @@ pub struct Created {
     pub queued_ms: f64,
     pub connect_ms: Option<f64>,
     pub wrote_wall: i64,
+    /// Predict's ``removalLockedUntil`` as it stands (a market with a speed bump: the order waits until then, and cannot be
+    /// withdrawn before; "" when the answer has none)
+    pub removal_locked: String,
+    /// the answer's rate-limit headers, as Net::limits keeps them ("" when it had none)
+    pub limits: String,
 }
 
 pub struct PredictApi {
@@ -783,13 +788,24 @@ impl PredictApi {
         }
         let hash =
             [data.get("orderHash"), data.get("hash")].into_iter().flatten().find(|v| truthy(v)).map(py_str).unwrap_or_default();
+        let removal_locked = data.get("removalLockedUntil").filter(|v| truthy(v)).map(py_str).unwrap_or_default();
         Ok(Created {
             order_id,
             hash,
             queued_ms: trace.queued_ms.get(),
             connect_ms: trace.connect_ms.get(),
             wrote_wall: trace.wrote_wall.get(),
+            removal_locked,
+            limits: trace.limits.borrow().clone(),
         })
+    }
+
+    /// The account's orders of one status (GET /orders?status=…: "OPEN", "FILLED", "CANCELLED" …), the first page of
+    /// ORDERS_PAGE as Predict gives it.
+    pub async fn orders_list(&self, status: &str) -> Res<Vec<Obj>> {
+        let path = format!("/orders?first={ORDERS_PAGE}&status={}", quote(status));
+        let answer = self.authed("GET", &path, None, API_TIMEOUT, false, None).await?;
+        Ok(answer.arr("data").iter().filter_map(|row| row.as_object().cloned()).collect())
     }
 
     pub async fn remove_orders(&self, ids: &[String]) -> Res<(Vec<String>, Vec<String>)> {
@@ -1376,6 +1392,8 @@ pub fn order_final(row: &Obj, ordered_shares: f64) -> bool {
 pub const MATCH_PAGES: usize = 4;
 /// The order hashes one read of the match events may name (Predict's own limit).
 pub const MATCH_HASHES: usize = 25;
+/// The orders one read of the account's orders asks for (Predict's largest page).
+pub const ORDERS_PAGE: usize = 150;
 
 /// What Predict's match events say of one order's fills.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1455,7 +1473,8 @@ pub fn order_execution(rows: &[Value], hash: &str) -> Execution {
             out.shares += amount;
             out.value += amount * price;
             out.fills += 1;
-            let fee = party.get("fee").filter(|f| f.is_object());
+            // (a fee that is no object has no amount and no type: none)
+            let fee = party.get("fee");
             let paid = fee.and_then(|f| wei_units(f.get("amount"))).unwrap_or(0.0);
             if fee.is_some_and(|f| text(f.get("type")).trim().to_uppercase() == "COLLATERAL") {
                 out.fee_usdt += paid;
