@@ -59,6 +59,9 @@ from .util import DAY_MS, DUST, LOG, NotOnDisk, bj, clean_error, day_of, dumps_b
 from .wallet import MAX_SALT, Wallet, build_order, exchange_key, from_wei, limit_amounts, native_signing, to_wei
 
 TICK_S = 1.0                  # the loop's pace
+# the push when no market is watched: no connection then, by design (the stream connects for the markets of the windows
+# followed) — said as such, never as a fault
+STREAM_IDLE = "待命（现在没有要盯的市场，下一场的市场出来后自动连上）"
 PLAN_EVERY_MS = 60_000        # the rules' windows of the next day worked out again this often (and at once after a settings change)
 HORIZON_MS = 24 * 3_600_000 + 10 * 60_000  # windows followed this far ahead: Predict lists a window a day before its start
 LISTED_AHEAD_MS = 24 * 3_600_000  # ...about 85 s after it enters that day (11-06): its category is looked for from then
@@ -3198,7 +3201,7 @@ class RuleTaker:
                             "bnb": from_wei(self.bnb) if self.bnb is not None else None, "balance_ms": self.balance_ms,
                             "balance_error": self.balance_error, "signed_in": bool(self.api.usable()) if hasattr(self.api, "usable") else False},
                 "stream": {"connected": self.stream.connected, "alive": self.stream.alive(), "error": self.stream.error,
-                           "connects": self.stream.connects, "lag_ms": mid(list(self.stream.lags))},
+                           "connects": self.stream.connects, "lag_ms": mid(list(self.stream.lags)), "wanted": len(self.stream.wanted)},
                 "index": ({"connected": self.index.ws is not None, "error": self.index.error, "pushes": self.index.pushes}
                           if self.index is not None and self.index_wanted() else None),
                 "fast": {"hours": day_spans_text(s.fast), "active": self.fast, "next_ms": now + wait if wait else None,
@@ -3372,7 +3375,7 @@ class RuleTaker:
                  + (f"｜每天最多花 ${s.max_day_usd:g}（今天已花 ${spent_on(recs, day_of(now), s.mode):,.2f}）" if s.max_day_usd else "")
                  + (f"｜日亏损停机线 {money(self.loss_floor() or 0)}（今天已结算 {money(day_pnl(recs, day_of(now)))}"
                     + ("，今天已停机：/resume 解除" if self.loss_stop_why() else "") + "）" if self.loss_floor() is not None else "")
-                 + f"｜推送 {'已连接' if self.stream.connected else '未连接' + ('（' + self.stream.error + '）' if self.stream.error else '')}"
+                 + f"｜推送 {'已连接' if self.stream.connected else STREAM_IDLE if not self.stream.wanted else '未连接' + ('（' + self.stream.error + '）' if self.stream.error else '')}"
                  + (f"｜币安指数 {'已连接' if self.index.ws is not None else '未连接' + ('（' + self.index.error + '）' if self.index.error else '')}" if self.index is not None and in_course else "")]
         if s.mode == "on" and (why := self.block(0.0)):
             lines.append(f"⏸ 现在不下单：{why}")

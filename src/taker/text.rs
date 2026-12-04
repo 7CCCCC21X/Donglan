@@ -7,6 +7,10 @@ use crate::rules::{
 };
 use crate::util::{DUST, bj, comma, g, median};
 
+/// The push when no market is watched: no connection then, by design (the stream connects for the markets of the windows
+/// followed) — said as such, never as a fault.
+pub const STREAM_IDLE: &str = "待命（现在没有要盯的市场，下一场的市场出来后自动连上）";
+
 impl Taker {
     pub fn fast_line(&self, now: i64) -> String {
         let s = &self.settings;
@@ -357,6 +361,9 @@ impl Taker {
             "｜推送 {}",
             if self.stream.connected() {
                 "已连接".to_string()
+            } else if self.stream.wanted.borrow().is_empty() {
+                // (no market to watch: no connection, by design — not a fault)
+                STREAM_IDLE.to_string()
             } else {
                 format!("未连接{}", if error.is_empty() { String::new() } else { format!("（{error}）") })
             }

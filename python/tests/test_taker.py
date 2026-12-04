@@ -329,6 +329,24 @@ class OrderTest(unittest.TestCase):
         taker.settings = RuleSettings.parse({"RULE_TAKER": "on", "RULE_GOLD_SHUT_CENTS": "60"})  # (unchanged: said as before)
         self.assertIn("近 30 天看了 3 场，1 场有 ≤60¢ 的卖单（平均 30 份），最低卖价中位 70¢", taker.status())
 
+    def test_the_push_with_no_market_to_watch_stands_by_and_says_so(self) -> None:
+        taker, *_ = make_taker(START - 3_600_000)
+        stream = taker.stream
+        stream.fake_alive = False
+        stream.conns[0].error = "连接结束"
+
+        def said() -> tuple[str, int]:
+            head = taker.status().split("\n")[0]
+            return next((p for p in head.split("｜") if p.startswith("推送 ")), ""), taker.state()["stream"]["wanted"]
+        # no market watched: no connection, by design — standing by, said as such (an old error is no news then)
+        stream.want(set())
+        self.assertEqual(said(), ("推送 待命（现在没有要盯的市场，下一场的市场出来后自动连上）", 0))
+        # a market watched and no connection: a fault, with its reason
+        stream.want({"m1"})
+        self.assertEqual(said(), ("推送 未连接（连接结束）", 1))
+        stream.fake_alive = True
+        self.assertEqual(said()[0], "推送 已连接")
+
     def test_presigned_order_is_the_one_sent(self) -> None:
         async def go() -> None:
             taker, api, chain, stream, clock = make_taker(START - 3_600_000, RULE_FAST_HOURS="00:00-24:00")

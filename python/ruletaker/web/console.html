@@ -157,14 +157,15 @@ let state=null,settingsShown=false;
 let loading=false;
 async function loadState(){if(loading)return;loading=true;try{state=await api("api/state");renderState(state);$("clock").textContent="更新于 "+bjs(Date.now()).slice(0,8)+"（北京时间）"}catch(e){$("clock").textContent="读不到状态："+e.message}finally{loading=false}}
 function renderState(s){
-  const a=s.account||{},t=s.today||{},st=s.stream||{},f=s.fast||{};
+  const a=s.account||{},t=s.today||{},st=s.stream||{},f=s.fast||{},idle=!st.connected&&st.wanted===0;
   const blocked=s.mode==="on"?(s.blocked||""):"";
   $("summary").replaceChildren(
     card("模式",MODE[s.mode]||s.mode,s.mode==="on"?(blocked?"warn":"ok"):"mut",(s.env_mode!==s.mode?"部署设置 RULE_TAKER="+s.env_mode+"，运行中调成 "+s.mode:"RULE_TAKER="+s.env_mode)+(s.paused?"｜已暂停："+s.paused:"")),
     card("现在下不下单",s.mode!=="on"?(s.mode==="paper"?"只记录，不下单":"关"):(blocked?"不下单":"会下单"),s.mode==="on"?(blocked?"bad":"ok"):"mut",blocked||(s.mode==="on"?"盘口一出现规则价以内的卖单就买":"")),
     card("账户 USDT",a.usdt==null?"—":usd(a.usdt),"",a.usdt==null?(a.balance_error||"还没读到"):("可用 "+usd(a.spendable)+(a.bnb!=null?"｜BNB "+a.bnb.toFixed(4):"")+(a.signed_in?"｜已登录":"｜未登录"))),
     card("今天（北京时间）",money(t.pnl),t.pnl>0?"ok":t.pnl<0?"bad":"","已结算盈亏｜已花 "+usd(t.spent)+(t.max_day_usd?" / 上限 $"+t.max_day_usd:"")+(t.loss_floor!=null?"｜停机线 "+money(t.loss_floor):"")+(t.open_cost?"｜在途和未结算 "+usd(t.open_cost):"")),
-    card("推送",st.connected?(st.alive?"已连接":"连接无心跳"):"未连接",st.connected&&st.alive?"ok":"bad",(st.lag_ms!=null?"推送延迟中位 "+ms(st.lag_ms):"")+(st.error&&!st.connected?"｜"+st.error:"")+(s.index?"｜币安指数 "+(s.index.connected?"已连接":"未连接"):"")),
+    // (the push connects only while a market is watched: outside that, standing by — not a fault)
+    card("推送",st.connected?(st.alive?"已连接":"连接无心跳"):idle?"待命":"未连接",st.connected&&st.alive?"ok":idle?"mut":"bad",(idle?["现在没有要盯的市场，下一场的市场出来后自动连上"]:[st.lag_ms!=null?"推送延迟中位 "+ms(st.lag_ms):"",st.error&&!st.connected?st.error:""]).concat(s.index?["币安指数 "+(s.index.connected?"已连接":"未连接")]:[]).filter(Boolean).join("｜")),
     card("每秒检查",f.active?"进行中":"没在进行",f.active?"ok":"mut","时段 "+f.hours+(f.next_ms&&!f.active?"｜下一次 "+bj(f.next_ms,false):"")+(s.lead_minutes?"｜对手提前 "+s.lead_minutes+" 分钟的时刻前后也每秒查":""))
   );
   // the mode switch: never above the settings file's RULE_TAKER

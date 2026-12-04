@@ -1473,7 +1473,7 @@ impl Taker {
                 "signed_in": self.api.usable(),
             },
             "stream": {"connected": self.stream.connected(), "alive": self.stream.alive(), "error": self.stream.error(),
-                       "connects": self.stream.connects(), "lag_ms": mid(&mut stream_lags)},
+                       "connects": self.stream.connects(), "lag_ms": mid(&mut stream_lags), "wanted": self.stream.wanted.borrow().len()},
             "index": match &self.index {
                 Some(i) if self.index_wanted() => json!({"connected": i.connected.get(), "error": *i.error.borrow(), "pushes": i.pushes.get()}),
                 _ => Value::Null,

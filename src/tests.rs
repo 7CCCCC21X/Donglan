@@ -1090,6 +1090,28 @@ fn a_price_changed_since_is_judged_on_what_was_there() {
 }
 
 #[test]
+fn the_push_with_no_market_to_watch_stands_by_and_says_so() {
+    use std::collections::BTreeSet;
+    let r = rig(start() - 3_600_000, &[]);
+    r.stream.fake_alive.set(Some(false));
+    *r.stream.conns[0].error.borrow_mut() = "连接结束".into();
+    let said = |r: &Rig| {
+        let t = r.me.borrow();
+        let text = t.status();
+        let head = text.lines().next().unwrap_or_default();
+        (head.split('｜').find(|p| p.starts_with("推送 ")).unwrap_or_default().to_string(), t.state()["stream"]["wanted"].clone())
+    };
+    // no market watched: no connection, by design — standing by, said as such (an old error is no news then)
+    r.stream.want(&BTreeSet::new());
+    assert_eq!(said(&r), ("推送 待命（现在没有要盯的市场，下一场的市场出来后自动连上）".to_string(), json!(0)));
+    // a market watched and no connection: a fault, with its reason
+    r.stream.want(&BTreeSet::from(["m1".to_string()]));
+    assert_eq!(said(&r), ("推送 未连接（连接结束）".to_string(), json!(1)));
+    r.stream.fake_alive.set(Some(true));
+    assert_eq!(said(&r).0, "推送 已连接");
+}
+
+#[test]
 fn presigned_order_is_the_one_sent() {
     run(async {
         let r = rig(start() - 3_600_000, &[("RULE_FAST_HOURS", "00:00-24:00")]);
