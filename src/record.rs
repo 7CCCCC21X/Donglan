@@ -13,7 +13,8 @@
 //!   {"e":"order","t","hash","shares","limit",…} — an order's bytes handed to the network; {"e":"answer",…} — Predict's
 //!     answer to it; {"e":"status",…} — its record as Predict states it, when that changed (the fills); {"e":"price",
 //!     "filled","avg","fee"} — what those fills really cost, as Predict's match events state it; {"e":"cancel",…} — its
-//!     rest asked to be withdrawn.
+//!     rest asked to be withdrawn; {"e":"matched","planned","presend","sent_wall"} and {"e":"gone","reason",…} — a
+//!     pre-sent order's fate (RULE_PRESEND_MS) as the wallet's events told it, "t" the moment the event arrived.
 //!
 //! Nothing here is on an order's way: a line is put together after the taker was told of the book (its order is out by
 //! then; a book's own line by the writer, its levels' digits being no work for the taker's thread) and written by a

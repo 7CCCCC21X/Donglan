@@ -5,12 +5,20 @@
 //! BEFORE_MS before it to AFTER_MS after; --at: around that Beijing time of the recording's day; --all: all of it) — each
 //! change of the offers within the rule's price, who brought it and when (Predict's own time of the book, and its arrival
 //! here), each other source's first sight of the same book, and this taker's orders, answers, fills and cancels between
-//! them. --raw: the recorded lines of that stretch as they are (for a closer look elsewhere).
+//! them. With nothing within the price, the cheapest offer there is told instead, each time its price changes: a ladder
+//! whose cheap rungs went before any book showed them is seen by the rungs left. The pre-sent orders (RULE_PRESEND_MS) that
+//! bought nothing are told a run at a time — how many, how far apart, how long Predict took to answer and to say so —, the
+//! others (one that met an offer, one refused, one whose fate is not told yet) line by line. --raw: the recorded lines of
+//! that stretch as they are (for a closer look elsewhere).
+//!
+//! The same for a chat (Telegram's /replay: run_chat): the listing names each recording by a command to tap
+//! (/replay_1209_0630_gold), neither --all nor --raw is sent, a recording past CHAT_MAX_BYTES is left to the command line, and
+//! the text is cut at CHAT_CHARS.
 use crate::rules::{Level, offered};
-use crate::util::{BEIJING_MS, bj, bj_clock, g, wall};
+use crate::util::{BEIJING_MS, bj, bj_clock, g, median, wall};
 use rust_decimal::Decimal;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -18,6 +26,12 @@ pub const BEFORE_MS: i64 = 10_000;
 pub const AFTER_MS: i64 = 120_000;
 /// A timeline longer than this is cut (--all prints it whole).
 pub const MAX_LINES: usize = 300;
+/// What a chat is sent of a replay at the most (characters: about eight Telegram messages), cut at a line's end.
+pub const CHAT_CHARS: usize = 30_000;
+/// A recording larger than this is not read for a chat (the service's own memory holds it while it is): the command line's.
+pub const CHAT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The lines of one millisecond, in the order they are told.
+const RANKS: [&str; 10] = ["window", "book", "seen", "order", "answer", "matched", "gone", "status", "price", "cancel"];
 
 #[derive(Default, Clone)]
 pub struct Opts {
@@ -25,6 +39,8 @@ pub struct Opts {
     pub raw: bool,
     /// the stretch's middle (wall ms) instead of the makers' moment
     pub at: Option<i64>,
+    /// for a chat: what to do about a cut timeline is said in the chat's own words
+    pub chat: bool,
 }
 
 fn int(v: &Value, key: &str) -> i64 {
@@ -50,12 +66,12 @@ fn side_of(v: &Value, key: &str) -> Vec<Level> {
     out
 }
 
-fn plain(d: Decimal) -> String {
+fn plain_dec(d: Decimal) -> String {
     d.normalize().to_string()
 }
 
 fn cents(p: Decimal) -> String {
-    plain(p * Decimal::from(100))
+    plain_dec(p * Decimal::from(100))
 }
 
 fn ms_of(delta: i64) -> String {
@@ -109,6 +125,94 @@ pub fn raw(texts: &[(String, Value)], opts: &Opts) -> String {
     out
 }
 
+/// What a recording says of one pre-sent order (RULE_PRESEND_MS) — all of the recording, not the stretch looked at alone.
+struct Pre {
+    /// its number among the window's
+    n: i64,
+    /// its bytes handed to the network (this side's clock)
+    sent: i64,
+    /// Predict's answer to it this long after (ms)
+    trip: Option<i64>,
+    /// "nothing on offer" told this long after it left (ms; a recording of a version before this line was kept has none)
+    told: Option<i64>,
+    /// known to have bought nothing, and nothing else said of it: a run of such is one line
+    plain: bool,
+}
+
+/// The pre-sent orders of a recording, by hash. One bought nothing when Predict said so ("gone": nothing on offer); in a
+/// recording that tells no order's fate (a version before those lines were kept) when Predict took it and no fill of it is
+/// told. One whose fate the recording does not tell — still on its way when it is read — is not said to have met nothing.
+fn presends(lines: &[Value]) -> HashMap<String, Pre> {
+    let mut out: HashMap<String, Pre> = HashMap::new();
+    for l in lines {
+        if text(l, "e") == "order" && int(l, "presend") > 0 && !text(l, "hash").is_empty() {
+            out.insert(text(l, "hash"), Pre { n: int(l, "presend"), sent: int(l, "t"), trip: None, told: None, plain: true });
+        }
+    }
+    let fated = lines.iter().any(|l| matches!(text(l, "e").as_str(), "matched" | "gone"));
+    let mut taken: HashSet<String> = HashSet::new();
+    for l in lines {
+        let hash = text(l, "hash");
+        let Some(p) = out.get_mut(&hash) else { continue };
+        match text(l, "e").as_str() {
+            "order" => {}
+            "answer" if text(l, "state") == "open" => {
+                if int(l, "sent_wall") > 0 {
+                    p.trip = Some(int(l, "t") - int(l, "sent_wall"));
+                }
+                taken.insert(hash);
+            }
+            "gone" if matches!(text(l, "reason").as_str(), "" | "noMarketMatch") => p.told = Some(int(l, "t") - p.sent),
+            _ => p.plain = false,
+        }
+    }
+    for (hash, p) in out.iter_mut() {
+        p.plain = p.plain && (p.told.is_some() || (!fated && taken.contains(hash)));
+    }
+    out
+}
+
+/// A run of pre-sent orders that bought nothing (their "order" lines, in the order they left), as one line.
+fn folded(run: &[&Value], pre: &HashMap<String, Pre>, zero: i64) -> String {
+    let at = format!("{:>9}", ms_of(int(run[0], "t") - zero));
+    let what = |l: &Value| format!("{} 份 ≤{}¢", g(num(l, "shares")), g(num(l, "limit") * 100.0));
+    let of = |pick: fn(&Pre) -> Option<i64>| -> Vec<f64> {
+        run.iter().filter_map(|l| pre.get(&text(l, "hash")).and_then(pick)).map(|x| x as f64).collect()
+    };
+    let (mut trips, mut tolds) = (of(|p| p.trip), of(|p| p.told));
+    if run.len() == 1 {
+        let mut notes: Vec<String> = vec![];
+        if let Some(t) = trips.first() {
+            notes.push(format!("往返 {} ms", g(*t)));
+        }
+        if let Some(t) = tolds.first() {
+            notes.push(format!("Predict 撤单的消息 {} ms 后到", g(*t)));
+        }
+        let notes = if notes.is_empty() { String::new() } else { format!("（{}）", notes.join("，")) };
+        return format!("{at}  我们  预发第 {} 张（{}）：没碰到卖单{notes}", int(run[0], "presend"), what(run[0]));
+    }
+    let last = run[run.len() - 1];
+    let each = if run.iter().all(|l| what(l) == what(run[0])) { format!("，每张 {}", what(run[0])) } else { String::new() };
+    let mut gaps: Vec<f64> = run.windows(2).map(|w| (int(w[1], "t") - int(w[0], "t")) as f64).collect();
+    let longest = gaps.iter().copied().fold(0.0, f64::max);
+    let mut out = format!(
+        "{at}  我们  预发第 {}–{} 张（{} 张{each}）：都没碰到卖单｜最后一张 {} 发出，间隔中位 {} ms、最长 {} ms",
+        int(run[0], "presend"),
+        int(last, "presend"),
+        run.len(),
+        ms_of(int(last, "t") - zero),
+        g(median(&mut gaps).unwrap_or(0.0)),
+        g(longest),
+    );
+    if let Some(m) = median(&mut trips) {
+        out += &format!("｜往返中位 {} ms", g(m));
+    }
+    if let Some(m) = median(&mut tolds) {
+        out += &format!("｜Predict 撤单的消息中位 {} ms 后到", g(m));
+    }
+    out
+}
+
 /// A recorded window's timeline (see the module's head).
 pub fn timeline(lines: &[Value], opts: &Opts) -> String {
     if lines.is_empty() {
@@ -121,7 +225,7 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
     let limit = Decimal::from(limit_cents) / Decimal::from(100);
     let mut within: Vec<&Value> = lines.iter().filter(|l| from <= int(l, "t") && int(l, "t") <= to).collect();
     // (told in the order of this side's clock; within a millisecond: the book, who else had it, then what we did on it)
-    let rank = |l: &Value| ["window", "book", "seen", "order", "answer", "status", "price", "cancel"].iter().position(|e| text(l, "e") == *e).unwrap_or(9);
+    let rank = |l: &Value| RANKS.iter().position(|e| text(l, "e") == *e).unwrap_or(RANKS.len());
     within.sort_by_key(|l| (int(l, "t"), rank(l)));
     let offers = |l: &Value| offered(&side_of(l, "bids"), &side_of(l, "asks"), side, limit);
     // the first offers within the price: everything is told from Predict's own time of that book
@@ -147,15 +251,35 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
     let mut body: Vec<String> = vec![];
     let (mut books, mut pushes, mut reads, mut moved, mut ours) = (0, 0, 0, 0, 0);
     let mut last_offers: Option<Vec<Level>> = None;
+    // (the cheapest offer's price at the last book, told while nothing is within the rule's price)
+    let mut last_low: Option<Option<Decimal>> = None;
     let mut shown: HashSet<(i64, i64)> = HashSet::new();
     let mut told: HashSet<(String, i64, i64)> = HashSet::new();
+    let pre = presends(lines);
+    // (the pre-sent orders that bought nothing since the last line told: theirs comes before the next one)
+    let mut run: Vec<&Value> = vec![];
     for l in &within {
         let t = int(l, "t");
         let at = format!("{:>9}", ms_of(t - zero));
         let src = text(l, "src");
         let key = book_key(l);
         let stamp = if key.0 > 0 { ms_of(key.0 - zero) } else { "Predict 没给时间".to_string() };
-        match text(l, "e").as_str() {
+        let known = pre.get(&text(l, "hash"));
+        let plain = known.is_some_and(|p| p.plain);
+        // (a pre-sent order's own lines: whose they are — its number among the window's —, and how long after it left its fate
+        // came)
+        let whose = known.map(|p| format!("预发第 {} 张", p.n)).unwrap_or_default();
+        let nth = match int(l, "presend") {
+            _ if !whose.is_empty() => whose.clone(),
+            n if n > 0 => format!("预发第 {n} 张"),
+            _ => "预发单".to_string(),
+        };
+        let since = if int(l, "sent_wall") > 0 {
+            format!("（发出后 {} ms 得知）", t - int(l, "sent_wall"))
+        } else {
+            String::new()
+        };
+        let said: Option<String> = match text(l, "e").as_str() {
             "book" => {
                 books += 1;
                 if src == "rest" {
@@ -164,37 +288,62 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
                     pushes += 1;
                 }
                 let now = offers(l);
-                if last_offers.as_ref() == Some(&now) {
-                    continue; // (the book changed elsewhere: the offers within the price as they were)
-                }
-                moved += 1;
-                let total: Decimal = now.iter().map(|(_, q)| *q).sum();
-                let before: Option<Decimal> = last_offers.as_ref().map(|o| o.iter().map(|(_, q)| *q).sum());
-                let change = match before {
-                    Some(b) if total > b => format!("（多 {}）", plain(total - b)),
-                    Some(b) if total < b => format!("（少 {}）", plain(b - total)),
-                    _ => String::new(),
-                };
-                let said = if now.is_empty() {
-                    format!("没有 ≤{limit_cents}¢ 的卖单{change}")
+                let low = offered(&side_of(l, "bids"), &side_of(l, "asks"), side, Decimal::ONE).first().copied();
+                let same = last_offers.as_ref() == Some(&now);
+                // (nothing within the price before or now: told again when the cheapest offer's price moved — with offers
+                // within the price it moves only when they do)
+                let low_same = last_low == Some(low.map(|x| x.0));
+                last_low = Some(low.map(|x| x.0));
+                if same && low_same {
+                    None // (the book changed elsewhere: the offers within the price as they were)
                 } else {
-                    let levels: Vec<String> = now.iter().map(|(p, q)| format!("{}¢×{}", cents(*p), plain(*q))).collect();
-                    format!("卖 {}｜共 {} 份{change}", levels.join(" "), plain(total))
-                };
-                let took = if src == "rest" && int(l, "asked") > 0 { format!("，读取用了 {} ms", t - int(l, "asked")) } else { String::new() };
-                body.push(format!("{at}  {}盘口 {stamp}{took}：{said}", source(&src)));
-                last_offers = Some(now);
-                shown.insert(key);
-                told.insert((src, key.0, key.1));
+                    if !same {
+                        moved += 1;
+                    }
+                    let total: Decimal = now.iter().map(|(_, q)| *q).sum();
+                    let before: Option<Decimal> = last_offers.as_ref().map(|o| o.iter().map(|(_, q)| *q).sum());
+                    let change = match before {
+                        Some(b) if total > b => format!("（多 {}）", plain_dec(total - b)),
+                        Some(b) if total < b => format!("（少 {}）", plain_dec(b - total)),
+                        _ => String::new(),
+                    };
+                    let said = if now.is_empty() {
+                        let cheapest = match low {
+                            Some((p, q)) => format!("（最低的卖单 {}¢×{}）", cents(p), plain_dec(q)),
+                            None => "（盘口上没有卖单）".to_string(),
+                        };
+                        format!("没有 ≤{limit_cents}¢ 的卖单{change}{cheapest}")
+                    } else {
+                        let levels: Vec<String> = now.iter().map(|(p, q)| format!("{}¢×{}", cents(*p), plain_dec(*q))).collect();
+                        format!("卖 {}｜共 {} 份{change}", levels.join(" "), plain_dec(total))
+                    };
+                    let took =
+                        if src == "rest" && int(l, "asked") > 0 { format!("，读取用了 {} ms", t - int(l, "asked")) } else { String::new() };
+                    last_offers = Some(now);
+                    shown.insert(key);
+                    told.insert((src.clone(), key.0, key.1));
+                    Some(format!("{at}  {}盘口 {stamp}{took}：{said}", source(&src)))
+                }
             }
             "seen" => {
                 if l.get("old").and_then(Value::as_bool) == Some(true) {
-                    body.push(format!("{at}  {}旧盘口（{stamp}），丢弃", source(&src)));
+                    Some(format!("{at}  {}旧盘口（{stamp}），丢弃", source(&src)))
                 } else if shown.contains(&key) && told.insert((src.clone(), key.0, key.1)) {
                     let took =
                         if src == "rest" && int(l, "asked") > 0 { format!("，读取用了 {} ms", t - int(l, "asked")) } else { String::new() };
-                    body.push(format!("{at}  {}同一份盘口（{stamp}{took}）", source(&src)));
+                    Some(format!("{at}  {}同一份盘口（{stamp}{took}）", source(&src)))
+                } else {
+                    None
                 }
+            }
+            "order" if plain => {
+                ours += 1;
+                run.push(l);
+                None
+            }
+            "answer" | "gone" if plain => {
+                ours += 1;
+                None
             }
             "order" => {
                 ours += 1;
@@ -215,7 +364,7 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
                     notes.push("盘中".into());
                 }
                 let notes = if notes.is_empty() { String::new() } else { format!("（{}）", notes.join("；")) };
-                body.push(format!("{at}  我们  发单：{} 份 ≤{}¢{notes}", g(num(l, "shares")), g(num(l, "limit") * 100.0)));
+                Some(format!("{at}  我们  发单：{} 份 ≤{}¢{notes}", g(num(l, "shares")), g(num(l, "limit") * 100.0)))
             }
             "answer" => {
                 ours += 1;
@@ -229,28 +378,50 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
                 let trip = if int(l, "sent_wall") > 0 { format!("（往返 {} ms）", t - int(l, "sent_wall")) } else { String::new() };
                 let id = if text(l, "id").is_empty() { String::new() } else { format!("，订单号 {}", text(l, "id")) };
                 let error = if text(l, "error").is_empty() { String::new() } else { format!("：{}", text(l, "error")) };
-                body.push(format!("{at}  我们  应答：{state}{trip}{id}{error}"));
+                Some(format!("{at}  我们  {whose}应答：{state}{trip}{id}{error}"))
+            }
+            "matched" => {
+                ours += 1;
+                Some(format!("{at}  我们  {nth}碰到卖单：Predict 计划成交 {} 份{since}", g(num(l, "planned"))))
+            }
+            "gone" => {
+                ours += 1;
+                let why = match text(l, "reason").as_str() {
+                    "" | "noMarketMatch" => "没碰到卖单，Predict 撤了".to_string(),
+                    reason => format!("Predict 没接（{reason}）"),
+                };
+                Some(format!("{at}  我们  {nth}没买到：{why}{since}"))
             }
             "status" => {
                 ours += 1;
                 let avg = if num(l, "avg") > 0.0 { format!("，均价 {}¢", g(num(l, "avg") * 100.0)) } else { String::new() };
-                body.push(format!("{at}  我们  订单状态：{}，成交 {} 份{avg}", text(l, "status"), g(num(l, "filled"))));
+                Some(format!("{at}  我们  {whose}订单状态：{}，成交 {} 份{avg}", text(l, "status"), g(num(l, "filled"))))
             }
             "price" => {
                 ours += 1;
                 let fee = if num(l, "fee") > 0.0 { format!("，手续费 {} 份", g(num(l, "fee"))) } else { String::new() };
-                body.push(format!(
-                    "{at}  我们  成交价：均价 {}¢ × {} 份{fee}（Predict 的成交记录）",
+                Some(format!(
+                    "{at}  我们  {whose}成交价：均价 {}¢ × {} 份{fee}（Predict 的成交记录）",
                     g(num(l, "avg") * 100.0),
                     g(num(l, "filled"))
-                ));
+                ))
             }
             "cancel" => {
                 ours += 1;
-                body.push(format!("{at}  我们  撤单：第 {} 次请求", int(l, "removes").max(1)));
+                Some(format!("{at}  我们  {whose}撤单：第 {} 次请求", int(l, "removes").max(1)))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(said) = said {
+            if !run.is_empty() {
+                body.push(folded(&run, &pre, zero));
+                run.clear();
+            }
+            body.push(said);
         }
+    }
+    if !run.is_empty() {
+        body.push(folded(&run, &pre, zero));
     }
     out.push_str(&format!(
         "这一段 {}–{}（北京时间）：盘口变化 {books} 次（推送 {pushes}、REST {reads}），其中 ≤{limit_cents}¢ 的卖单变了 {moved} 次；我们的订单事件 {ours} 条\n",
@@ -266,7 +437,9 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    if more > 0 {
+    if more > 0 && opts.chat {
+        out.push_str(&format!("……还有 {more} 行（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看：bash deploy/gcp/rt.sh replay 场次 --all）\n"));
+    } else if more > 0 {
         out.push_str(&format!("……还有 {more} 行（加 --all 看全部，--raw 导出原始记录）\n"));
     }
     out
@@ -318,17 +491,80 @@ pub fn read(path: &Path) -> Vec<Value> {
     read_text(path).into_iter().map(|(_, v)| v).collect()
 }
 
-/// The listing: a line a recording.
-pub fn listing(found: &[Found]) -> String {
+/// A recording as a command to tap in a chat (Telegram makes a link of /replay_1209_0630_gold): its start in Beijing time,
+/// its market when the rule names one; "" for a recording with no start to go by.
+pub fn tap_of(head: &Value) -> String {
+    let start = int(head, "start");
+    if start <= 0 {
+        return String::new();
+    }
+    let (day, h, m, _, _) = wall(start, BEIJING_MS);
+    let (_, mo, dd) = day.parts();
+    let rule = text(head, "rule");
+    let market = ["gold", "oil"].iter().find(|w| rule.starts_with(**w)).map(|w| format!("_{w}")).unwrap_or_default();
+    format!("/replay_{mo:02}{dd:02}_{h:02}{m:02}{market}")
+}
+
+/// /replay's words from a tapped command (tap_of): "/replay_1209_0630_gold" -> "12-09 06:30 gold"; a lone four digits are
+/// the start's time; anything else is passed on for pick() to say it does not know.
+pub fn tapped(command: &str) -> String {
+    let rest = command.strip_prefix("/replay").unwrap_or(command);
+    let parts: Vec<&str> = rest.split('_').filter(|p| !p.is_empty()).collect();
+    let four = |p: &str| p.len() == 4 && p.bytes().all(|b| b.is_ascii_digit());
+    let cut = |p: &str, sep: char| format!("{}{sep}{}", &p[..2], &p[2..]);
+    let digits: Vec<&str> = parts.iter().copied().filter(|p| four(p)).collect();
+    let mut words: Vec<String> = match digits.as_slice() {
+        [date, clock] => vec![cut(date, '-'), cut(clock, ':')],
+        [clock] => vec![cut(clock, ':')],
+        _ => digits.iter().map(|p| p.to_string()).collect(),
+    };
+    words.extend(parts.iter().filter(|p| !four(p)).map(|p| p.to_string()));
+    words.join(" ")
+}
+
+/// A text for a chat: whole lines up to ``limit`` characters, and what to do about the rest.
+pub fn for_chat(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (mut out, mut used, mut kept) = (String::new(), 0usize, 0usize);
+    for line in &lines {
+        let n = line.chars().count();
+        if used + n > limit {
+            break;
+        }
+        out.push_str(line);
+        used += n;
+        kept += 1;
+    }
+    out + &format!(
+        "……太长，后面 {} 行没发（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看：bash deploy/gcp/rt.sh replay）\n",
+        lines.len() - kept
+    )
+}
+
+/// The listing: a line a recording (``chat``: each with its command to tap instead of its file's name).
+pub fn listing(found: &[Found], chat: bool) -> String {
     if found.is_empty() {
         return "还没有录制（RULE_RECORD=on 时，服务找到市场后开始录）\n".into();
     }
-    let mut out = String::from("录制的场次（最新的在前；复盘：bash deploy/gcp/rt.sh replay 场次，例：rt.sh replay 12-04 06:45 黄金）\n");
+    let mut out = String::from(if chat {
+        "录制的场次（最新的在前）：点一场右边的命令看它的回放，或发 /replay 12-04 06:45 黄金\n"
+    } else {
+        "录制的场次（最新的在前；复盘：bash deploy/gcp/rt.sh replay 场次，例：rt.sh replay 12-04 06:45 黄金）\n"
+    });
     for f in found.iter().take(60) {
         let start = int(&f.head, "start");
+        let when = if start > 0 { bj(start, true) } else { "?".into() };
+        if chat {
+            // (one with no start to name it by: its file's name, which /replay takes too)
+            let tap = Some(tap_of(&f.head)).filter(|t| !t.is_empty()).unwrap_or_else(|| f.stem.clone());
+            out.push_str(&format!("  {when}  {}  {} KB  {tap}\n", text(&f.head, "rule_name"), f.bytes.div_ceil(1024)));
+            continue;
+        }
         out.push_str(&format!(
-            "  {}  {}  {}  {} KB  {}\n",
-            if start > 0 { bj(start, true) } else { "?".into() },
+            "  {when}  {}  {}  {} KB  {}\n",
             text(&f.head, "name"),
             text(&f.head, "rule_name"),
             f.bytes.div_ceil(1024),
@@ -417,8 +653,18 @@ pub fn at_of(head: &Value, clock: (u32, u32, u32), first: i64, last: i64) -> i64
 
 /// The command: (exit code, what it prints).
 pub fn run(dir: Option<&Path>, args: &[String]) -> (i32, String) {
+    run_as(dir, args, false)
+}
+
+/// The command for a chat (Telegram's /replay): what it answers, see the module's head.
+pub fn run_chat(dir: Option<&Path>, args: &[String]) -> String {
+    for_chat(&run_as(dir, args, true).1, CHAT_CHARS)
+}
+
+/// run(), for the command line or (``chat``) for a chat.
+pub fn run_as(dir: Option<&Path>, args: &[String], chat: bool) -> (i32, String) {
     let Some(dir) = dir else { return (1, "这份设置的记录库在内存里，没有录制\n".into()) };
-    let mut opts = Opts::default();
+    let mut opts = Opts { chat, ..Default::default() };
     let mut words: Vec<String> = vec![];
     let mut at: Option<(u32, u32, u32)> = None;
     let mut i = 0;
@@ -437,14 +683,27 @@ pub fn run(dir: Option<&Path>, args: &[String]) -> (i32, String) {
         }
         i += 1;
     }
+    if chat && (opts.all || opts.raw) {
+        return (2, "聊天里不发 --all / --raw（太长）：在 Cloud Shell 里用 bash deploy/gcp/rt.sh replay 场次 --all\n".into());
+    }
     let found = recordings(dir);
     if words.is_empty() {
-        return (0, listing(&found));
+        return (0, listing(&found, chat));
     }
     let picked = match pick(&found, &words) {
         Ok(p) => p,
         Err(e) => return (1, format!("{e}\n")),
     };
+    if let Some(big) = picked.iter().find(|f| chat && f.bytes > CHAT_MAX_BYTES) {
+        return (
+            1,
+            format!(
+                "这一场的录制有 {} MB，太大，不在聊天里读：在 Cloud Shell 里看（bash deploy/gcp/rt.sh replay {}）\n",
+                big.bytes / (1024 * 1024),
+                big.stem
+            ),
+        );
+    }
     let mut out = String::new();
     for (n, f) in picked.iter().enumerate() {
         let texts = read_text(&f.path);

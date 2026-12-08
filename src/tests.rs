@@ -3104,6 +3104,9 @@ fn the_menu_has_the_speed_test() {
         .collect();
     assert!(buttons.contains(&"c:/speed".to_string()), "{buttons:?}");
     assert!(buttons.contains(&"c:/test".to_string()) && buttons.contains(&"m:".to_string()));
+    // (and the replay: beside the refresh, on the last row)
+    assert_eq!(buttons[buttons.len() - 2..], ["c:/replay".to_string(), "m:".to_string()], "{buttons:?}");
+    assert_eq!(keyboard["inline_keyboard"].as_array().unwrap().last().unwrap().as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -4159,7 +4162,7 @@ fn the_rest_reads_clock_turns_the_pre_sending_too() {
 }
 
 #[test]
-fn a_pre_sent_order_is_recorded_as_one() {
+fn a_pre_sent_order_is_recorded_as_one_and_its_fate_when_the_wallet_s_event_came() {
     run(async {
         let (r, dir) = recording_rig("record-presend", &[]);
         r.found().await;
@@ -4168,15 +4171,140 @@ fn a_pre_sent_order_is_recorded_as_one() {
             t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
         }
         let r = with_feed(presend_quiet(r).await);
+        let file = dir.join("books").join(format!("{}.jsonl", slug_of(start())));
+        let written = || {
+            assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
+            crate::replay::read(&file)
+        };
+        let fates = |lines: &[Value]| -> Vec<Value> {
+            lines.iter().filter(|l| l["e"] == "matched" || l["e"] == "gone").cloned().collect()
+        };
+        let whole = crate::replay::Opts { all: true, ..Default::default() };
         presend_turn(&r).await;
-        assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
-        let lines = crate::replay::read(&dir.join("books").join(format!("{}.jsonl", slug_of(start()))));
+        let lines = written();
         let sent: Vec<&Value> = lines.iter().filter(|l| l["e"] == "order").collect();
         assert_eq!(sent.len(), 1, "{lines:?}");
         assert_eq!(sent[0]["presend"], json!(1), "{}", sent[0]);
-        let text = crate::replay::timeline(&lines, &crate::replay::Opts { all: true, ..Default::default() });
-        assert!(text.contains("（预发第 1 张）"), "{text}");
+        // taken, in a recording that tells no order's fate (as one of the version before those lines): one that met no offer
+        let text = crate::replay::timeline(&lines, &whole);
+        assert!(text.contains("  我们  预发第 1 张（10 份 ≤58¢）：没碰到卖单（往返 "), "{text}");
+        // nothing on offer, as the wallet's event says: kept with the order's number and when it left — an event handed over
+        // with no time of its own (presend_event), at the clock's now
+        let (first, left) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        let before = crate::util::now_ms();
+        let now = r.clock.get();
+        r.me.borrow_mut().presend_event(&json!({"type": "orderNotAccepted", "orderHash": first, "reason": "noMarketMatch"}), now);
+        let lines = written();
+        let told = fates(&lines);
+        assert_eq!(told.len(), 1, "{lines:?}");
+        let at = told[0]["t"].as_i64().unwrap();
+        assert!(before <= at && at <= crate::util::now_ms(), "{}", told[0]);
+        assert_eq!(
+            told[0],
+            json!({"e": "gone", "t": at, "hash": first, "reason": "noMarketMatch", "presend": 1, "sent_wall": left})
+        );
+        let text = crate::replay::timeline(&lines, &whole);
+        assert!(text.contains("没碰到卖单（往返 ") && text.contains(" ms，Predict 撤单的消息 "), "{text}");
+        // one come through the feed: at the moment the feed took it, whenever the taker turned to it
+        r.advance(50);
+        presend_turn(&r).await;
+        let (second, left2) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        // (till then — the recording telling the fates now —: sent and taken, not said to have met nothing)
+        let text = crate::replay::timeline(&written(), &whole);
+        assert!(text.contains("  我们  发单：10 份 ≤58¢（预发第 2 张）\n"), "{text}");
+        assert!(text.contains("  我们  预发第 2 张应答：已接受（往返 "), "{text}");
+        assert_eq!(text.matches("没碰到卖单").count(), 1, "{text}");
+        let feed = r.me.borrow().presend_feed.clone().unwrap();
+        let none = json!({"type": "orderNotAccepted", "orderHash": second.to_uppercase(), "reason": "noMarketMatch"});
+        feed.events.borrow_mut().push((left2 + 424, none));
+        presend_turn(&r).await;
+        // a match: the shares Predict plans to fill — a plan of none, and another order's event, are no fate of ours
+        r.advance(50);
+        presend_turn(&r).await;
+        let (third, left3) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        feed.events.borrow_mut().extend([
+            (left3 + 100, json!({"type": "orderMarketMatchPlan", "orderHash": third, "plannedFill": "0"})),
+            (left3 + 110, json!({"type": "orderNotAccepted", "orderHash": "0xother", "reason": "noMarketMatch"})),
+            (left3 + 150, json!({"type": "orderMarketMatchPlan", "orderHash": third, "plannedFill": "4000000000000000000"})),
+        ]);
+        presend_turn(&r).await;
+        let lines = written();
+        let told = fates(&lines);
+        assert_eq!(
+            told[1..],
+            [
+                json!({"e": "gone", "t": left2 + 424, "hash": second, "reason": "noMarketMatch", "presend": 2, "sent_wall": left2}),
+                json!({"e": "matched", "t": left3 + 150, "hash": third, "planned": 4.0, "presend": 3, "sent_wall": left3}),
+            ],
+            "{told:?}"
+        );
+        // the replay: the two that met nothing as one line, the one that matched line by line
+        let text = crate::replay::timeline(&lines, &whole);
+        for part in [
+            "  我们  预发第 1–2 张（2 张，每张 10 份 ≤58¢）：都没碰到卖单｜最后一张 ",
+            "｜Predict 撤单的消息中位 ",
+            "  我们  发单：10 份 ≤58¢（预发第 3 张）\n",
+            "  我们  预发第 3 张应答：已接受（往返 ",
+            "  我们  预发第 3 张碰到卖单：Predict 计划成交 4 份（发出后 150 ms 得知）\n",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        // with recording off nothing is kept, and nothing asks for it
+        r.me.borrow_mut().recorder = None;
+        let key = crate::rules::rid(&slug_of(start()), "on");
+        r.me.borrow().record_fate(&key, &third, "matched", left3 + 150, crate::obj! {"planned" => json!(4.0)});
     });
+}
+
+#[test]
+fn a_race_no_book_showed_an_offer_in_says_what_the_pre_sent_orders_met() {
+    use crate::rules::race_text;
+    let row = |more: Value| -> Obj {
+        let mut row = json!({"start_ms": start(), "name": "黄金休市 4 档", "offer_at": 0, "lead_min": null, "peak": 0.0, "cut_ms": null,
+            "gone_ms": null, "open": false, "cents": 58, "asked": 0.0, "bought": 0.0, "presend_sent": 0, "presend_gone": 0, "orders": []});
+        for (k, v) in more.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        row.as_object().unwrap().clone()
+    };
+    let order = |more: Value| -> Value {
+        let mut o = json!({"shares": 60.0, "filled": 35.3, "paper": false, "presend": true, "seen": null, "fresh": null, "state": "final",
+            "error": "", "after": null, "quarter": 7_150, "first": false, "lag": null, "own": null, "trip": 41});
+        for (k, v) in more.as_object().unwrap() {
+            o[k] = v.clone();
+        }
+        o
+    };
+    let bought = order(json!({}));
+    // theirs bought it before any book showed it; none came that a book showed; and the taker not there to see
+    let told = race_text(&row(json!({"asked": 60.0, "bought": 35.3, "presend_sent": 9, "presend_gone": 8, "orders": [bought]})));
+    assert!(
+        told.contains(
+            "：≤58¢ 的卖单没在盘口上露面就被吃光了（预发单抢在盘口显示之前买到）；买到 35.3/60 份；预发 9 张，8 张没碰到卖单"
+        ),
+        "{told}"
+    );
+    assert!(told.contains("｜第 1 张（预发） 要 60 成交 35.3：整刻钟后 7.15 秒发出、往返 41 ms"), "{told}");
+    let told = race_text(&row(json!({"presend_sent": 9, "presend_gone": 9})));
+    assert!(told.contains("：盘口上没出现过≤58¢ 的卖单（没人挂，或没露面就被别人吃光了）；预发 9 张，9 张没碰到卖单"), "{told}");
+    let told = race_text(&row(json!({})));
+    assert!(told.contains("：卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）；没下单"), "{told}");
+    // (a pre-sent order that bought nothing is no purchase; one of the window's own that bought is none of theirs)
+    let told = race_text(&row(json!({"asked": 60.0, "presend_sent": 1, "orders": [order(json!({"filled": 0.0}))]})));
+    assert!(told.contains("：盘口上没出现过≤58¢ 的卖单"), "{told}");
+    let own = order(json!({"presend": false, "quarter": null}));
+    let told = race_text(&row(json!({"asked": 60.0, "bought": 35.3, "orders": [own]})));
+    assert!(told.contains("：卖单出现的时刻没有记到"), "{told}");
+    // (a record with no price kept: said without one)
+    let told = race_text(&row(json!({"cents": 0, "asked": 60.0, "bought": 35.3, "presend_sent": 1, "orders": [bought]})));
+    assert!(told.contains("：规则价以内的卖单没在盘口上露面就被吃光了"), "{told}");
+    let told = race_text(&row(json!({"cents": 0, "presend_sent": 2, "presend_gone": 2})));
+    assert!(told.contains("：盘口上没出现过规则价以内的卖单（"), "{told}");
+    // the offer's time known: a pre-sent order is set against it, never against the quarter-hour
+    let shown = row(json!({"offer_at": start() - 18_000_000 + 7_000, "asked": 60.0, "bought": 35.3, "presend_sent": 1,
+        "orders": [order(json!({"after": -120, "quarter": null}))]}));
+    let told = race_text(&shown);
+    assert!(told.contains("：卖单出现前 120 ms 就发出了、往返 41 ms") && !told.contains("整刻钟"), "{told}");
 }
 
 /// RULE_PRESEND_MS's runs for tests/vectors/presend.json (the Python version is held to the same file): each a rig ``after`` ms
@@ -4953,6 +5081,177 @@ fn replay_lists_the_recordings_and_prints_a_window_from_its_file() {
     std::fs::write(books.join("a-day-before.jsonl"), format!("{head}\n")).unwrap();
     let (_, list) = crate::replay::run(Some(&books), &[]);
     assert!(list.find(&slug_of(start())).unwrap() < list.find("a-day-before").unwrap(), "{list}");
+}
+
+#[test]
+fn for_a_chat_the_recordings_are_named_by_a_command_to_tap_and_nothing_too_long_is_sent() {
+    use crate::replay::{CHAT_CHARS, CHAT_MAX_BYTES, Opts, listing, recordings, run_as, run_chat, tapped, timeline};
+    let v = crate::parity::vectors("replay.json");
+    let books = store_at("replay-chat").0.join("books");
+    std::fs::create_dir_all(&books).unwrap();
+    let write = |stem: &str, lines: &[Value]| {
+        let path = books.join(format!("{stem}.jsonl"));
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        path
+    };
+    // (the recording of a window that starts ``days`` days after, its lines as they are)
+    let later = |lines: &[Value], days: i64| -> Vec<Value> {
+        let mut out = lines.to_vec();
+        out[0]["start"] = json!(out[0]["start"].as_i64().unwrap() + days * 86_400_000);
+        out
+    };
+    let set = |name: &str| v["sets"][name].as_array().unwrap().clone();
+    let (up, pre, long) = (set("up"), set("pre"), set("long"));
+    let words = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    let chat = Opts { chat: true, ..Default::default() };
+    let dir = Some(books.as_path());
+    write("xau-updown-15m-1796337900", &up);
+    write("xau-updown-15m-1796680800", &pre);
+    // the listing: each recording by the command that plays it — tapped, that window's timeline
+    let listed = run_chat(dir, &[]);
+    assert_eq!(listed, listing(&recordings(&books), true));
+    assert!(listed.starts_with("录制的场次（最新的在前）：点一场右边的命令看它的回放"), "{listed}");
+    assert!(listed.contains("\n  12-08 06:00  黄金休市 1 档  "), "{listed}");
+    assert!(
+        listed.contains(" KB  /replay_1208_0600_gold\n  12-04 06:45  黄金休市 4 档  ") && !listed.contains("xau-updown"),
+        "{listed}"
+    );
+    let tap: Vec<String> = tapped("/replay_1208_0600_gold").split_whitespace().map(str::to_string).collect();
+    assert_eq!(run_chat(dir, &tap), timeline(&pre, &chat));
+    assert!(run_chat(dir, &words(&["12-08", "06:00"])).contains("预发第 1–5 张（5 张，每张 60 份 ≤65¢）：都没碰到卖单"));
+    let around = words(&["12-04", "06:45", "黄金", "--at", "02:35:00"]);
+    assert_eq!(run_chat(dir, &around), crate::replay::run(dir, &around).1);
+    assert!(run_chat(dir, &around).contains("卖 64¢×4.12"));
+    // neither all of a recording nor its raw lines: said, with where they are had — the command line prints them
+    let no = "聊天里不发 --all / --raw（太长）：在 Cloud Shell 里用 bash deploy/gcp/rt.sh replay 场次 --all\n";
+    for asked in [&["06:45", "--all"][..], &["--raw", "06:45"], &["--all"], &["--raw"]] {
+        assert_eq!(run_as(dir, &words(asked), true), (2, no.to_string()), "{asked:?}");
+        assert_eq!(run_chat(dir, &words(asked)), no, "{asked:?}");
+    }
+    assert_eq!(
+        (crate::replay::run(dir, &words(&["06:45", "--all"])).0, crate::replay::run(dir, &words(&["06:45", "--raw"])).0),
+        (0, 0)
+    );
+    assert_eq!(run_as(dir, &words(&["06:45", "--at", "soon", "--all"]), true).0, 2);
+    // what it does not know, and no folder (a state in memory): said as on the command line
+    assert_eq!(run_chat(dir, &words(&["白银"])), crate::replay::run(dir, &words(&["白银"])).1);
+    assert!(run_chat(dir, &words(&["白银"])).contains("不认识“白银”"));
+    assert_eq!(run_chat(None, &[]), "这份设置的记录库在内存里，没有录制\n");
+    assert_eq!(run_chat(Some(&books.join("none")), &[]), "还没有录制（RULE_RECORD=on 时，服务找到市场后开始录）\n");
+    // a timeline cut at MAX_LINES: what to do about the rest, in a chat's words
+    write("long", &later(&long, 1));
+    assert!(
+        crate::replay::run(dir, &words(&["12-05", "06:45"])).1.ends_with("……还有 20 行（加 --all 看全部，--raw 导出原始记录）\n")
+    );
+    assert!(run_chat(dir, &words(&["12-05", "06:45"])).ends_with(
+        "……还有 20 行（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看：bash deploy/gcp/rt.sh replay 场次 --all）\n"
+    ));
+    // one longer than a chat takes (CHAT_CHARS): whole lines up to that, and how many were left out
+    let mut wide = long.clone();
+    for (i, line) in wide.iter_mut().skip(1).enumerate() {
+        line["asks"] = Value::Array((0..12).map(|n| json!([format!("0.{}", 50 + n), (1000 + i).to_string()])).collect());
+    }
+    write("wide", &later(&wide, 2));
+    let chars = |s: &str| s.chars().count();
+    let whole = run_as(dir, &words(&["12-06", "06:45"]), true).1;
+    assert!(chars(&whole) > CHAT_CHARS + 5_000);
+    let sent = run_chat(dir, &words(&["12-06", "06:45"]));
+    let (kept, note) = sent.rsplit_once("……太长，后面 ").unwrap();
+    assert!(whole.starts_with(kept) && kept.ends_with('\n'), "{note}");
+    assert!(chars(kept) <= CHAT_CHARS);
+    let next = whole[kept.len()..].split('\n').next().unwrap();
+    assert!(chars(kept) + chars(next) + 1 > CHAT_CHARS, "as much as fits: not a line more would");
+    let left = whole.matches('\n').count() - kept.matches('\n').count();
+    assert_eq!(
+        note,
+        format!("{left} 行没发（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看：bash deploy/gcp/rt.sh replay）\n")
+    );
+    // a recording too large to read beside the orders (CHAT_MAX_BYTES): left to the command line — one byte less is read
+    let big = write("big", &later(&up, 3));
+    let sized = |bytes: u64| std::fs::OpenOptions::new().write(true).open(&big).unwrap().set_len(bytes).unwrap();
+    sized(CHAT_MAX_BYTES + 1);
+    let refused = "这一场的录制有 64 MB，太大，不在聊天里读：在 Cloud Shell 里看（bash deploy/gcp/rt.sh replay big）\n";
+    assert_eq!(run_as(dir, &words(&["12-07", "06:45"]), true), (1, refused.to_string()));
+    assert_eq!(run_chat(dir, &words(&["big"])), refused);
+    assert!(run_chat(dir, &[]).contains(" KB  /replay_1207_0645_gold\n"));
+    let head = timeline(&up, &chat).lines().next().unwrap().replace("12-04 06:45", "12-07 06:45");
+    let (code, text) = run_as(dir, &words(&["12-07", "06:45"]), false);
+    assert_eq!((code, text.lines().next().unwrap()), (0, head.as_str()), "the command line reads it");
+    sized(CHAT_MAX_BYTES);
+    let (code, text) = run_as(dir, &words(&["12-07", "06:45"]), true);
+    assert_eq!((code, text.lines().next().unwrap()), (0, head.as_str()));
+    std::fs::remove_file(&big).unwrap();
+}
+
+#[test]
+fn the_bot_s_replay_lists_the_recordings_and_plays_the_one_tapped() {
+    run(async {
+        let (r, dir) = recording_rig("replay-bot", &[]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        r.push(MID, book(&[("0.55", "30")], &[]));
+        r.sends().await;
+        crate::sync::sleep(0.01).await;
+        assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
+        let books = dir.join("books");
+        let words = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let chat = |w: &[&str]| crate::replay::run_chat(Some(&books), &words(w));
+        let listed = control::command(&r.me, "/replay", "").await;
+        assert_eq!(listed, chat(&[]));
+        let tap = crate::replay::tap_of(&crate::replay::read(&books.join(format!("{}.jsonl", slug_of(start()))))[0]);
+        assert_eq!(tap, "/replay_1119_0600_gold");
+        assert!(listed.contains(&format!(" KB  {tap}\n")), "{listed}");
+        let played = control::command(&r.me, &tap, "").await;
+        assert_eq!(played, chat(&[&slug_of(start())]));
+        let head = "黄金休市 4 档 买涨 ≤58¢｜对手挂单时刻 11-19 01:00:00｜开场 11-19 06:00\n这一段 00:59:50.000–01:02:00.000（北京时间）";
+        assert!(played.contains(head), "{played}");
+        // with words of its own, as the command line takes them; --all is the command line's alone
+        let around = control::command(&r.me, "/replay", "11-19  06:00 --at 01:00:02").await;
+        assert_eq!(around, chat(&["11-19", "06:00", "--at", "01:00:02"]));
+        assert!(around.contains("\n这一段 00:59:52.000–01:02:02.000（北京时间）"), "{around}");
+        let all = control::command(&r.me, "/replay", &format!("{} --all", slug_of(start()))).await;
+        assert!(all.contains("聊天里不发 --all / --raw"), "{all}");
+        assert!(control::command(&r.me, "/replay_0102_0304_gold", "").await.contains("没有这一场的录制"));
+        assert!(control::command(&r.me, "/nonsense", "").await.contains("｜/review 复盘｜/replay 回放｜/id"));
+        // a recording the replay chokes on (sizes no book has: their sum is past what a number here holds): said, and the
+        // service none the worse — it is worked out on a thread of its own, whose fall is its own
+        let mut boom = crate::replay::read(&books.join(format!("{}.jsonl", slug_of(start()))))[0].clone();
+        boom["start"] = json!(start() + 900_000);
+        let vast = "79228162514264337593543950335";
+        let line = json!({"e": "book", "t": boom["moment"], "src": "ws0", "ts": boom["moment"], "bids": [], "asks": [["0.5", vast], ["0.51", vast]]});
+        std::fs::write(books.join("boom.jsonl"), format!("{boom}\n{line}\n")).unwrap();
+        let said = control::command(&r.me, "/replay_1119_0615_gold", "").await;
+        assert_eq!(said, "回放没做成（内部出错）：在 Cloud Shell 里试 bash deploy/gcp/rt.sh replay");
+        assert_eq!(control::command(&r.me, &tap, "").await, played);
+        assert!(control::command(&r.me, "/status", "").await.contains("规则吃单"));
+        // recording off (RULE_RECORD): what was recorded before is still played; a state in memory has none
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let off = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_RECORD", "off")]);
+        assert!(off.me.borrow().recorder.is_none());
+        assert_eq!(control::command(&off.me, &tap, "").await, played);
+        let bare = rig(start() - 3_600_000, &[]);
+        assert_eq!(control::command(&bare.me, "/replay", "").await, "这份设置的记录库在内存里，没有录制\n");
+    });
+}
+
+#[test]
+fn the_bot_s_replay_waits_out_the_race_seconds() {
+    run(async {
+        // the makers' moment (5 minutes before the start): a recording is not read beside an order on its way
+        let r = rig(start() - 300_000, &[("RULE_LEAD_MINUTES", "5")]);
+        r.found().await;
+        assert!(r.me.borrow().quiet_ms(start() - 300_000) > 0);
+        let me = r.me.clone();
+        let asked = tokio::task::spawn_local(async move { control::command(&me, "/replay", "").await });
+        crate::sync::sleep(0.3).await;
+        assert!(!asked.is_finished(), "read in the race's seconds");
+        r.advance(taker::QUIET_AFTER_MS + 1_000); // the race's seconds over
+        let text = tokio::time::timeout(std::time::Duration::from_secs(2), asked).await.unwrap().unwrap();
+        assert_eq!(text, "这份设置的记录库在内存里，没有录制\n");
+    });
 }
 
 // --- the fills' real prices: Predict's match events ---------------------------------------------------------------------

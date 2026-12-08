@@ -279,10 +279,30 @@ pub async fn command(me: &Me, command: &str, args: &str) -> String {
         "/test" => order_test(me).await,
         "/speed" => speed_test(me, args).await,
         "/trial" => super::trial::trial(me, args).await,
+        "/replay" => replay_chat(me, args).await,
+        // (a recording tapped in /replay's listing: /replay_1209_0630_gold)
+        tap if tap.starts_with("/replay_") => replay_chat(me, &crate::replay::tapped(tap)).await,
         _ => {
-            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值｜/review 复盘｜/id"
+            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值｜/review 复盘｜/replay 回放｜/id"
                 .into()
         }
+    }
+}
+
+/// /replay [场次] [--at 时:分[:秒]]: the recordings (no word), or a window's timeline as rt.sh replay prints it, for a chat
+/// (replay::run_chat). A recording is megabytes of JSON: read and worked out on a thread of its own, never on the one the
+/// orders go out on — and once the race's seconds are over (the machine's other core is the recorder's and the system's).
+pub async fn replay_chat(me: &Me, args: &str) -> String {
+    let words: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+    after_the_race(me).await;
+    let dir = {
+        let t = me.borrow();
+        // (where the books are recorded — or were, with the recording off now: beside the state database)
+        t.recorder.as_ref().map(|r| r.dir.clone()).or_else(|| crate::record::folder_of(&t.store.path))
+    };
+    match tokio::task::spawn_blocking(move || crate::replay::run_chat(dir.as_deref(), &words)).await {
+        Ok(text) => text,
+        Err(_) => "回放没做成（内部出错）：在 Cloud Shell 里试 bash deploy/gcp/rt.sh replay".into(),
     }
 }
 

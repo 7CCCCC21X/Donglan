@@ -43,7 +43,7 @@ from typing import Any
 from . import VERSION
 from . import http as nethttp
 from .clock import CALENDAR, day_spans_text
-from . import console
+from . import console, replay
 from .config import Config, RuleSettings
 from .predict import (API_BASES, MATCH_HASHES, PREDICT_REST, RPC_URLS, Chain, NotSent, OrderRejected, PredictApi, PredictPacer,
                       book_up_first, wei_units,
@@ -1360,6 +1360,15 @@ class RuleTaker:
             name = str((self.recs.get(rid(slug, "on")) or {}).get("name") or "") or slug
             self.note(f"{name} {why}：这一场不再预发")
 
+    def record_fate(self, key: str, digest: str, event: str, at: int, fields: dict) -> None:
+        """A pre-sent order's fate as the wallet's events told it, for its window's recording (the order still on its record):
+        ``event`` "matched" or "gone" at ``at`` (the event's arrival, wall ms), with the order's number and when it left."""
+        rec, o = self.recs.get(key), self.order_of(key, digest)
+        if self.recorder is None or rec is None or o is None:
+            return
+        fields.update({name: o[name] for name in ("presend", "sent_wall") if o.get(name)})
+        self.recorder.order(str(rec.get("market_id", "")), event, at, digest, fields)
+
     def drop_presend(self, key: str, digest: str) -> None:
         """A pre-sent order that bought nothing, out of its record (counted there: ``presend_gone``) and out of the journal's
         recovery (a line saying so): nothing of it is held, owed or looked for again."""
@@ -1382,8 +1391,8 @@ class RuleTaker:
         if feed is not None:
             fresh = feed.events[min(self.presend_seen, len(feed.events)):]
             self.presend_seen = len(feed.events)
-            for _, data in fresh:
-                self.presend_event(data, now)
+            for arrived, data in fresh:
+                self.presend_fate(data, arrived, now)
         for digest, key in list(self.presend_live.items()):
             o = self.order_of(key, digest)
             if o is None or o.get("state") in FINAL_STATES:
@@ -1395,6 +1404,11 @@ class RuleTaker:
         for anything but nothing on offer, the window's pre-sending over too (its next would be refused the same way). Events
         of other orders (a matched one's among them: it waits for none more), and the other events of these, are left to the
         reads."""
+        self.presend_fate(data, int(time.time() * 1000), now)
+
+    def presend_fate(self, data: dict, arrived: int, now: int) -> None:
+        """presend_event(), the event come at ``arrived`` (wall ms): its window's recording keeps the fate at that moment —
+        "matched" (the shares Predict plans to fill), "gone" (not taken: why) —, for the replay to say how long each took."""
         digest = str(data.get("orderHash") or "").lower()
         key = self.presend_live.get(digest)
         if key is None:
@@ -1413,6 +1427,7 @@ class RuleTaker:
                 o["matched"] = planned
                 if o.get("state") == "open":
                     o["next_ms"] = now + FILL_READ_MS
+            self.record_fate(key, digest, "matched", arrived, {"planned": planned})
             self.presend_stop(slug, "")
             if rec is not None:
                 self.save(rec)
@@ -1420,6 +1435,7 @@ class RuleTaker:
             reason = plain(str(data.get("reason") or ""))
             if reason != "noMarketMatch":
                 self.presend_stop(slug, f"Predict 没接预发单（{reason}）")
+            self.record_fate(key, digest, "gone", arrived, {"reason": reason})
             self.drop_presend(key, digest)
 
     def keep_feed(self, now: int) -> None:
@@ -3019,8 +3035,26 @@ class RuleTaker:
             return await trial(self, args)
         if command == "/speed":
             return await self.speed_test(args)
+        if command == "/replay":
+            return await self.replay_chat(args)
+        if command.startswith("/replay_"):  # (a recording tapped in /replay's listing: /replay_1209_0630_gold)
+            return await self.replay_chat(replay.tapped(command))
         return ("命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜"
-                "/settings 设置｜/set 设置名 数值｜/review 复盘｜/id")
+                "/settings 设置｜/set 设置名 数值｜/review 复盘｜/replay 回放｜/id")
+
+    async def replay_chat(self, args: str) -> str:
+        """/replay [场次] [--at 时:分[:秒]]: the recordings (no word), or a window's timeline as rt.sh replay prints it, for a
+        chat (replay.run_chat). A recording is megabytes of JSON: read and worked out on a thread of its own, never on the one
+        the orders go out on — and once the race's seconds are over (the machine's other core is the recorder's and the
+        system's)."""
+        await self.after_the_race()
+        # (where the books are recorded — or were, with the recording off now: beside the state database)
+        folder = self.recorder.dir if self.recorder is not None else folder_of(str(getattr(self.store, "path", "") or ""))
+        try:
+            return await asyncio.to_thread(replay.run_chat, folder, args.split())
+        except Exception as error:  # noqa: BLE001 — a recording nothing here foresaw: said, never the service's fall
+            LOG.warning("回放没做成：%s", clean_error(error))
+            return "回放没做成（内部出错）：在 Cloud Shell 里试 bash deploy/gcp/rt.sh replay"
 
     # -- the self-check and the order test (Telegram /check /test, the control page's buttons, rt.sh check / test) --
     def exchanges_in_use(self) -> set[str]:

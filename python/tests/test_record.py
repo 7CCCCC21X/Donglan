@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from decimal import Decimal as D
@@ -314,13 +315,26 @@ class ReplayTest(unittest.TestCase):
         with open(VECTORS, encoding="utf-8") as f:
             v = json.load(f)
         for case in v["cases"]:
-            self.assertEqual(replay.timeline(v["sets"][case["lines"]], case["all"], case["at"]), case["text"], case["name"])
+            self.assertEqual(replay.timeline(v["sets"][case["lines"]], case["all"], case["at"], case["chat"]), case["text"], case["name"])
         texts = [(written, line) for written, line in v["raw"]["texts"]]
         for case in v["raw"]["cases"]:
             self.assertEqual(replay.raw(texts, case["all"], case["at"]), case["text"])
         found_ = [{**f, "path": ""} for f in v["found"]]
         self.assertEqual(replay.listing(found_), v["listing"])
         self.assertEqual(replay.listing([]), v["listing_none"])
+        # for a chat: the listing with each recording's command to tap, that command read back to the words that pick it, a
+        # long text cut at a line's end
+        self.assertEqual(replay.listing(found_, True), v["listing_chat"])
+        self.assertEqual(replay.listing([], True), v["listing_chat_none"])
+        for case in v["taps"]:
+            tap = replay.tap_of(case["head"])
+            self.assertEqual(tap, case["tap"], case)
+            if case["back"] is not None:
+                self.assertEqual([f["stem"] for f in replay.pick(found_, replay.tapped(tap).split())], case["back"], case)
+        for case in v["tapped"]:
+            self.assertEqual(replay.tapped(case["command"]), case["words"], case)
+        for case in v["for_chat"]:
+            self.assertEqual(replay.for_chat(case["text"], case["limit"]), case["out"], case)
         for case in v["picks"]:
             try:
                 got = [f["stem"] for f in replay.pick(found_, case["words"])]
@@ -330,6 +344,143 @@ class ReplayTest(unittest.TestCase):
                 self.assertEqual(got, case.get("stems"), case)
         for case in v["ats"]:
             self.assertEqual(replay.at_of(case["head"], tuple(case["clock"]), case["first"], case["last"]), case["at"], case["name"])
+
+    def test_for_a_chat_the_recordings_are_named_by_a_command_to_tap_and_nothing_too_long_is_sent(self) -> None:
+        with open(VECTORS, encoding="utf-8") as f:
+            v = json.load(f)
+        books = os.path.join(tempfile.mkdtemp(prefix="ruletaker-replay-chat-"), "books")
+        os.makedirs(books)
+
+        def write(stem: str, lines: list) -> str:
+            with open(os.path.join(books, f"{stem}.jsonl"), "w", encoding="utf-8") as f:
+                f.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+            return os.path.join(books, f"{stem}.jsonl")
+
+        def later(lines: list, days: int) -> list:
+            """The recording of a window that starts ``days`` days after (its lines as they are)."""
+            return [{**lines[0], "start": lines[0]["start"] + days * 86_400_000}, *lines[1:]]
+        up, pre, long = v["sets"]["up"], v["sets"]["pre"], v["sets"]["long"]
+        write("xau-updown-15m-1796337900", up)
+        write("xau-updown-15m-1796680800", pre)
+        # the listing: each recording by the command that plays it — tapped, that window's timeline
+        listed = replay.run_chat(books, [])
+        self.assertEqual(listed, replay.listing(replay.recordings(books), True))
+        self.assertTrue(listed.startswith("录制的场次（最新的在前）：点一场右边的命令看它的回放"), listed)
+        self.assertIn("\n  12-08 06:00  黄金休市 1 档  ", listed)
+        self.assertIn(" KB  /replay_1208_0600_gold\n  12-04 06:45  黄金休市 4 档  ", listed)
+        self.assertNotIn("xau-updown", listed)
+        self.assertEqual(replay.run_chat(books, replay.tapped("/replay_1208_0600_gold").split()), replay.timeline(pre, False, None, True))
+        self.assertIn("预发第 1–5 张（5 张，每张 60 份 ≤65¢）：都没碰到卖单", replay.run_chat(books, ["12-08", "06:00"]))
+        around = ["12-04", "06:45", "黄金", "--at", "02:35:00"]
+        self.assertEqual(replay.run_chat(books, around), replay.run(books, around)[1])
+        self.assertIn("卖 64¢×4.12", replay.run_chat(books, around))
+        # neither all of a recording nor its raw lines: said, with where they are had — the command line prints them
+        no = "聊天里不发 --all / --raw（太长）：在 Cloud Shell 里用 bash deploy/gcp/rt.sh replay 场次 --all\n"
+        for words in (["06:45", "--all"], ["--raw", "06:45"], ["--all"], ["--raw"]):
+            self.assertEqual(replay.run_as(books, words, True), (2, no), words)
+            self.assertEqual(replay.run_chat(books, words), no, words)
+        self.assertEqual((replay.run(books, ["06:45", "--all"])[0], replay.run(books, ["06:45", "--raw"])[0]), (0, 0))
+        self.assertEqual(replay.run_as(books, ["06:45", "--at", "soon", "--all"], True)[0], 2)
+        # what it does not know, and no folder (a state in memory): said as on the command line
+        self.assertEqual(replay.run_chat(books, ["白银"]), replay.run(books, ["白银"])[1])
+        self.assertIn("不认识“白银”", replay.run_chat(books, ["白银"]))
+        self.assertEqual(replay.run_chat(None, []), "这份设置的记录库在内存里，没有录制\n")
+        self.assertEqual(replay.run_chat(os.path.join(books, "none"), []), "还没有录制（RULE_RECORD=on 时，服务找到市场后开始录）\n")
+        # a timeline cut at MAX_LINES: what to do about the rest, in a chat's words
+        write("long", later(long, 1))
+        self.assertTrue(replay.run(books, ["12-05", "06:45"])[1].endswith("……还有 20 行（加 --all 看全部，--raw 导出原始记录）\n"))
+        self.assertTrue(replay.run_chat(books, ["12-05", "06:45"]).endswith(
+            "……还有 20 行（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看：bash deploy/gcp/rt.sh replay 场次 --all）\n"))
+        # one longer than a chat takes (CHAT_CHARS): whole lines up to that, and how many were left out
+        wide = [long[0]] + [{**line, "asks": [[f"0.{50 + n}", str(1000 + i)] for n in range(12)]} for i, line in enumerate(long[1:])]
+        write("wide", later(wide, 2))
+        whole = replay.run_as(books, ["12-06", "06:45"], True)[1]
+        self.assertGreater(len(whole), replay.CHAT_CHARS + 5_000)
+        sent = replay.run_chat(books, ["12-06", "06:45"])
+        kept, mark, note = sent.rpartition("……太长，后面 ")
+        self.assertTrue(mark and whole.startswith(kept) and kept.endswith("\n"), sent[-300:])
+        self.assertLessEqual(len(kept), replay.CHAT_CHARS)
+        self.assertGreater(len(kept) + len(whole[len(kept):].split("\n")[0]) + 1, replay.CHAT_CHARS, "as much as fits: not a line more would")
+        self.assertEqual(note, f"{whole.count(chr(10)) - kept.count(chr(10))} 行没发（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看："
+                               "bash deploy/gcp/rt.sh replay）\n")
+        # a recording too large to read beside the orders (CHAT_MAX_BYTES): left to the command line — one byte less is read
+        big = write("big", later(up, 3))
+        os.truncate(big, replay.CHAT_MAX_BYTES + 1)
+        self.assertEqual(replay.run_as(books, ["12-07", "06:45"], True),
+                         (1, "这一场的录制有 64 MB，太大，不在聊天里读：在 Cloud Shell 里看（bash deploy/gcp/rt.sh replay big）\n"))
+        self.assertEqual(replay.run_chat(books, ["big"]), replay.run_as(books, ["12-07", "06:45"], True)[1])
+        self.assertIn(" KB  /replay_1207_0645_gold\n", replay.run_chat(books, []))
+        head = replay.timeline(up, False, None, True).split("\n")[0].replace("12-04 06:45", "12-07 06:45")
+        code, text = replay.run_as(books, ["12-07", "06:45"], False)
+        self.assertEqual((code, text.split("\n")[0]), (0, head), "the command line reads it")
+        os.truncate(big, replay.CHAT_MAX_BYTES)
+        code, text = replay.run_as(books, ["12-07", "06:45"], True)
+        self.assertEqual((code, text.split("\n")[0]), (0, head))
+        os.remove(big)
+
+    def test_the_bot_s_replay_lists_the_recordings_and_plays_the_one_tapped(self) -> None:
+        async def go() -> None:
+            taker, _api, stream, folder = await recording_taker()
+            stream.take(MID, book([("0.55", "30")]))
+            await asyncio.gather(*taker.sends)
+            await asyncio.sleep(0.01)
+            self.assertTrue(taker.recorder.flush(5.0))
+            books = os.path.join(folder, "books")
+            listed = await taker.command("/replay", "")
+            self.assertEqual(listed, replay.run_chat(books, []))
+            tap = replay.tap_of(lines_of(folder)[0])
+            self.assertEqual(tap, "/replay_1119_0600_gold")
+            self.assertIn(f" KB  {tap}\n", listed)
+            played = await taker.command(tap, "")
+            self.assertEqual(played, replay.run_chat(books, [SLUG]))
+            self.assertIn("黄金休市 4 档 买涨 ≤58¢｜对手挂单时刻 11-19 01:00:00｜开场 11-19 06:00\n这一段 00:59:50.000–01:02:00.000（北京时间）", played)
+            # with words of its own, as the command line takes them; --all is the command line's alone
+            around = await taker.command("/replay", "11-19  06:00 --at 01:00:02")
+            self.assertEqual(around, replay.run_chat(books, ["11-19", "06:00", "--at", "01:00:02"]))
+            self.assertIn("\n这一段 00:59:52.000–01:02:02.000（北京时间）", around)
+            self.assertIn("聊天里不发 --all / --raw", await taker.command("/replay", f"{SLUG} --all"))
+            self.assertIn("没有这一场的录制", await taker.command("/replay_0102_0304_gold", ""))
+            self.assertIn("｜/review 复盘｜/replay 回放｜/id", await taker.command("/nonsense", ""))
+            # in the race's seconds it waits them out, as /status does: a recording is not read beside an order on its way
+            taker.quiet_ms = lambda now: 5_000
+            asked = asyncio.ensure_future(taker.command("/replay", ""))
+            await asyncio.sleep(0.3)
+            self.assertFalse(asked.done())
+            taker.quiet_ms = lambda now: 0
+            self.assertEqual(await asyncio.wait_for(asked, 2), listed)
+            # read on a thread of its own: the loop the orders go out on turns meanwhile
+            threads = []
+            real = replay.run_chat
+
+            def slow(*args):
+                threads.append(threading.current_thread() is threading.main_thread())
+                time.sleep(0.2)
+                return real(*args)
+            replay.run_chat = slow
+            try:
+                asked = asyncio.ensure_future(taker.command("/replay", ""))
+                turns = 0
+                while not asked.done():
+                    await asyncio.sleep(0.01)
+                    turns += 1
+                self.assertEqual((await asked, threads), (listed, [False]))
+                self.assertGreater(turns, 5)
+                # one that fails: said, the service none the worse
+
+                def broken(*args):
+                    raise RuntimeError("no such luck")
+                replay.run_chat = broken
+                self.assertEqual(await taker.command("/replay", ""), "回放没做成（内部出错）：在 Cloud Shell 里试 bash deploy/gcp/rt.sh replay")
+            finally:
+                replay.run_chat = real
+            # a state in memory: nothing recorded, said
+            bare, *_ = make_taker(START - 3_600_000)
+            self.assertEqual(await bare.command("/replay", ""), "这份设置的记录库在内存里，没有录制\n")
+            # recording off (RULE_RECORD): what was recorded before is still played
+            off, *_ = make_taker(START - 3_600_000, store=Store(os.path.join(folder, "t.sqlite3")), RULE_RECORD="off")
+            self.assertIsNone(off.recorder)
+            self.assertEqual(await off.command("/replay", ""), listed)
+        run(go())
 
     def test_replay_lists_the_recordings_and_prints_a_window_from_its_file(self) -> None:
         async def go() -> str:

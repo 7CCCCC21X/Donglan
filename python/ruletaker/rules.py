@@ -363,6 +363,9 @@ def races(recs: dict[str, dict], mode: str, since_ms: int) -> list[dict]:
                         "presend": bool(o.get("presend")), "seen": o.get("seen"), "fresh": o.get("fresh"), "state": o.get("state"),
                         "error": str(o.get("error") or "") if o.get("state") in NEVER_PLACED else "",
                         "after": int(o["sent_wall"]) - shown if o.get("sent_wall") and shown else None,
+                        # (a pre-sent order with no offer's time to set it against: how far past the quarter-hour — the makers'
+                        # moment — it left)
+                        "quarter": int(o["sent_wall"]) % 900_000 if o.get("presend") and o.get("sent_wall") and not shown else None,
                         "first": bool(shown) and 0 <= int(o.get("book_ts") or 0) - shown <= FIRST_BOOK_MS,
                         "lag": int(o["seen_wall"]) - int(o["book_ts"]) if o.get("book_ts") and o.get("seen_wall") else None,
                         **({"rest": True} if o.get("via") == "rest" else {}),  # (a REST read brought the book, no push had it yet)
@@ -410,7 +413,15 @@ def race_text(row: dict) -> str:
                              + ([f"{sec(row['gone_ms'])}后被吃光"] if row["gone_ms"] is not None else ["还没吃光" if row["open"] else "到开场前没吃光"] if row["cut_ms"] is not None else []))
                     or ("还没有被吃" if row["open"] else "到开场前没人吃")))
     else:
-        text += "卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）"
+        # (no book ever showed an offer at the price. With pre-sent orders out — the taker was there, looking — that is told as
+        # it was: theirs bought it before any book showed it, or none came that a book showed)
+        price = f"≤{row['cents']}¢ 的卖单" if int(row.get("cents") or 0) > 0 else "规则价以内的卖单"
+        if any(o.get("presend") and float(o.get("filled") or 0) > DUST for o in row["orders"]):
+            text += f"{price}没在盘口上露面就被吃光了（预发单抢在盘口显示之前买到）"
+        elif int(row.get("presend_sent") or 0) > 0:
+            text += f"盘口上没出现过{price}（没人挂，或没露面就被别人吃光了）"
+        else:
+            text += "卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）"
     orders = row["orders"]
     sent, gone = int(row.get("presend_sent") or 0), int(row.get("presend_gone") or 0)
     presend = f"；预发 {sent} 张" + (f"，{gone} 张没碰到卖单（Predict 撤了，没花钱）" if gone > 0 else "") if sent > 0 else ""
@@ -425,12 +436,14 @@ def race_text(row: dict) -> str:
         if o.get("state") in NEVER_PLACED:
             text += f"｜第 {i} 张 要 {o['shares']:g}：没下成" + (f"（{o['error']}）" if o.get("error") else "")
             continue
-        if o["after"] is None:
-            parts = []
-        elif o.get("presend"):
+        if o["after"] is not None and o.get("presend"):
             parts = [f"卖单出现前 {-o['after']} ms 就发出了" if o["after"] < 0 else f"卖单出现后 {o['after']} ms 发出"]
-        else:
+        elif o.get("quarter") is not None:
+            parts = [f"整刻钟后 {sec(o['quarter'])}发出"]
+        elif o["after"] is not None:
             parts = [f"出现后 {o['after']} ms 发出" if o.get("first") else f"首次出现 {ago(o['after'])}后才发出（跟的是后来的盘口）"]
+        else:
+            parts = []
         parts += [f"REST 读到 {o['lag']} ms" if o.get("rest") else f"推送 {o['lag']} ms"] if o["lag"] is not None else []
         if o["own"] is not None:
             split = [f"{name} {o[key]} ms" for name, key in (("到达→开始处理", "wake"), ("处理→签好", "prep"), ("签好→发出", "out")) if o.get(key) is not None]

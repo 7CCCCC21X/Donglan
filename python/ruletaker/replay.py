@@ -4,14 +4,23 @@ No word: the recordings, the newest first. A window — its slug, or its start i
 ("12-04 06:45", "06:45"; 黄金 / 原油 beside it when both have that start): its timeline around the makers' moment (from
 BEFORE_MS before it to AFTER_MS after; --at: around that Beijing time of the recording's day; --all: all of it) — each change
 of the offers within the rule's price, who brought it and when (Predict's own time of the book, and its arrival here), each
-other source's first sight of the same book, and this taker's orders, answers, fills and cancels between them. --raw: the
-recorded lines of that stretch as they are (for a closer look elsewhere). (src/replay.rs prints the same, byte for byte:
-tests/vectors/replay.json.)
+other source's first sight of the same book, and this taker's orders, answers, fills and cancels between them. With nothing
+within the price, the cheapest offer there is told instead, each time its price changes: a ladder whose cheap rungs went
+before any book showed them is seen by the rungs left. The pre-sent orders (RULE_PRESEND_MS) that bought nothing are told a
+run at a time — how many, how far apart, how long Predict took to answer and to say so —, the others (one that met an offer,
+one refused, one whose fate is not told yet) line by line. --raw: the recorded lines of that stretch as they are (for a
+closer look elsewhere).
+
+The same for a chat (Telegram's /replay: run_chat): the listing names each recording by a command to tap
+(/replay_1209_0630_gold), neither --all nor --raw is sent, a recording past CHAT_MAX_BYTES is left to the command line, and
+the text is cut at CHAT_CHARS. (src/replay.rs prints the same, byte for byte: tests/vectors/replay.json.)
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import statistics
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -21,8 +30,12 @@ from .util import bj, bj_clock
 
 BEFORE_MS, AFTER_MS = 10_000, 120_000
 MAX_LINES = 300  # a timeline longer than this is cut (--all prints it whole)
+CHAT_CHARS = 30_000  # what a chat is sent of a replay at the most (about eight Telegram messages), cut at a line's end
+# a recording larger than this is not read for a chat (the service's own memory holds it while it is): the command line's
+CHAT_MAX_BYTES = 64 * 1024 * 1024
 BEIJING_MS = 8 * 3_600_000
-RANKS = ("window", "book", "seen", "order", "answer", "status", "price", "cancel")
+# the lines of one millisecond, in the order they are told
+RANKS = ("window", "book", "seen", "order", "answer", "matched", "gone", "status", "price", "cancel")
 
 
 def int_of(v: Any, key: str) -> int:
@@ -102,8 +115,76 @@ def raw(texts: list, everything: bool = False, at: int | None = None) -> str:
                    if text_of(line, "e") == "window" or start <= int_of(line, "t") <= end)
 
 
-def timeline(lines: list, everything: bool = False, at: int | None = None) -> str:
-    """A recorded window's timeline (see the module's head)."""
+def presends(lines: list) -> dict:
+    """What a recording says of its pre-sent orders (RULE_PRESEND_MS), by hash — all of the recording, not the stretch looked
+    at alone: "n" its number among the window's, "sent" its bytes handed to the network (this side's clock), "trip" Predict's
+    answer to it this long after, "told" "nothing on offer" told this long after it left (a recording of a version before
+    this line was kept has none), "plain" known to have bought nothing, and nothing else said of it: a run of such is one
+    line. One bought nothing when Predict said so ("gone": nothing on offer); in a recording that tells no order's fate (a
+    version before those lines were kept) when Predict took it and no fill of it is told. One whose fate the recording does
+    not tell — still on its way when it is read — is not said to have met nothing."""
+    out: dict = {}
+    for line in lines:
+        if text_of(line, "e") == "order" and int_of(line, "presend") > 0 and text_of(line, "hash"):
+            out[text_of(line, "hash")] = {"n": int_of(line, "presend"), "sent": int_of(line, "t"), "trip": None, "told": None,
+                                          "plain": True}
+    fated = any(text_of(line, "e") in ("matched", "gone") for line in lines)
+    taken = set()
+    for line in lines:
+        digest = text_of(line, "hash")
+        p = out.get(digest)
+        if p is None:
+            continue
+        event = text_of(line, "e")
+        if event == "order":
+            continue
+        if event == "answer" and text_of(line, "state") == "open":
+            if int_of(line, "sent_wall") > 0:
+                p["trip"] = int_of(line, "t") - int_of(line, "sent_wall")
+            taken.add(digest)
+        elif event == "gone" and text_of(line, "reason") in ("", "noMarketMatch"):
+            p["told"] = int_of(line, "t") - p["sent"]
+        else:
+            p["plain"] = False
+    for digest, p in out.items():
+        p["plain"] = p["plain"] and (p["told"] is not None or (not fated and digest in taken))
+    return out
+
+
+def folded(run: list, pre: dict, zero: int) -> str:
+    """A run of pre-sent orders that bought nothing (their "order" lines, in the order they left), as one line."""
+    at_text = f"{ms_of(int_of(run[0], 't') - zero):>9}"
+
+    def what(line: dict) -> str:
+        return f"{num_of(line, 'shares'):g} 份 ≤{num_of(line, 'limit') * 100.0:g}¢"
+
+    def of(name: str) -> list:
+        return [pre[text_of(line, "hash")][name] for line in run
+                if text_of(line, "hash") in pre and pre[text_of(line, "hash")][name] is not None]
+
+    trips, tolds = of("trip"), of("told")
+    if len(run) == 1:
+        notes = []
+        if trips:
+            notes.append(f"往返 {trips[0]:g} ms")
+        if tolds:
+            notes.append(f"Predict 撤单的消息 {tolds[0]:g} ms 后到")
+        return (f"{at_text}  我们  预发第 {int_of(run[0], 'presend')} 张（{what(run[0])}）：没碰到卖单"
+                + (f"（{'，'.join(notes)}）" if notes else ""))
+    last = run[-1]
+    each = f"，每张 {what(run[0])}" if all(what(line) == what(run[0]) for line in run) else ""
+    gaps = [int_of(b, "t") - int_of(a, "t") for a, b in itertools.pairwise(run)]
+    out = (f"{at_text}  我们  预发第 {int_of(run[0], 'presend')}–{int_of(last, 'presend')} 张（{len(run)} 张{each}）：都没碰到卖单"
+           f"｜最后一张 {ms_of(int_of(last, 't') - zero)} 发出，间隔中位 {statistics.median(gaps):g} ms、最长 {max(max(gaps), 0):g} ms")
+    if trips:
+        out += f"｜往返中位 {statistics.median(trips):g} ms"
+    if tolds:
+        out += f"｜Predict 撤单的消息中位 {statistics.median(tolds):g} ms 后到"
+    return out
+
+
+def timeline(lines: list, everything: bool = False, at: int | None = None, chat: bool = False) -> str:
+    """A recorded window's timeline (see the module's head; ``chat``: what to do about a cut one is said in a chat's words)."""
     if not lines:
         return "这份录制是空的\n"
     start, end, middle = stretch(lines, everything, at)
@@ -113,7 +194,7 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
     limit = Decimal(limit_cents) / Decimal(100)
     # (told in the order of this side's clock; within a millisecond: the book, who else had it, then what we did on it)
     within = sorted((line for line in lines if start <= int_of(line, "t") <= end),
-                    key=lambda line: (int_of(line, "t"), RANKS.index(text_of(line, "e")) if text_of(line, "e") in RANKS else 9))
+                    key=lambda line: (int_of(line, "t"), RANKS.index(text_of(line, "e")) if text_of(line, "e") in RANKS else len(RANKS)))
 
     def offers(line: dict) -> list:
         return offered(side_of(line, "bids"), side_of(line, "asks"), side, limit)
@@ -132,8 +213,14 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
     body: list[str] = []
     books = pushes = reads = moved = ours = 0
     last_offers: list | None = None
+    # (the cheapest offer's price at the last book — in a tuple: none yet is not "no offer" —, told while nothing is within
+    # the rule's price)
+    last_low: tuple | None = None
     shown: set = set()
     told: set = set()
+    pre = presends(lines)
+    # (the pre-sent orders that bought nothing since the last line told: theirs comes before the next one)
+    run: list = []
     for line in within:
         t = int_of(line, "t")
         at_text = f"{ms_of(t - zero):>9}"
@@ -142,6 +229,14 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
         stamp = ms_of(key[0] - zero) if key[0] > 0 else "Predict 没给时间"
         event = text_of(line, "e")
         took = f"，读取用了 {t - int_of(line, 'asked')} ms" if src == "rest" and int_of(line, "asked") > 0 else ""
+        known = pre.get(text_of(line, "hash"))
+        is_plain = known is not None and known["plain"]
+        # (a pre-sent order's own lines: whose they are — its number among the window's —, and how long after it left its fate
+        # came)
+        whose = f"预发第 {known['n']} 张" if known is not None else ""
+        nth = whose or (f"预发第 {int_of(line, 'presend')} 张" if int_of(line, "presend") > 0 else "预发单")
+        since = f"（发出后 {t - int_of(line, 'sent_wall')} ms 得知）" if int_of(line, "sent_wall") > 0 else ""
+        said: str | None = None
         if event == "book":
             books += 1
             if src == "rest":
@@ -149,9 +244,17 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
             else:
                 pushes += 1
             now = offers(line)
-            if last_offers is not None and last_offers == now:
+            every = offered(side_of(line, "bids"), side_of(line, "asks"), side, Decimal(1))
+            low = every[0] if every else None
+            same = last_offers is not None and last_offers == now
+            # (nothing within the price before or now: told again when the cheapest offer's price moved — with offers within
+            # the price it moves only when they do)
+            low_same = last_low == (None if low is None else low[0],)
+            last_low = (None if low is None else low[0],)
+            if same and low_same:
                 continue  # (the book changed elsewhere: the offers within the price as they were)
-            moved += 1
+            if not same:
+                moved += 1
             total = sum((q for _, q in now), Decimal(0))
             before = None if last_offers is None else sum((q for _, q in last_offers), Decimal(0))
             change = ""
@@ -160,19 +263,25 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
             elif before is not None and total < before:
                 change = f"（少 {plain(before - total)}）"
             if not now:
-                said = f"没有 ≤{limit_cents}¢ 的卖单{change}"
+                cheapest = "（盘口上没有卖单）" if low is None else f"（最低的卖单 {cents(low[0])}¢×{plain(low[1])}）"
+                told_now = f"没有 ≤{limit_cents}¢ 的卖单{change}{cheapest}"
             else:
-                said = "卖 " + " ".join(f"{cents(p)}¢×{plain(q)}" for p, q in now) + f"｜共 {plain(total)} 份{change}"
-            body.append(f"{at_text}  {source(src)}盘口 {stamp}{took}：{said}")
+                told_now = "卖 " + " ".join(f"{cents(p)}¢×{plain(q)}" for p, q in now) + f"｜共 {plain(total)} 份{change}"
+            said = f"{at_text}  {source(src)}盘口 {stamp}{took}：{told_now}"
             last_offers = now
             shown.add(key)
             told.add((src, key))
         elif event == "seen":
             if line.get("old") is True:
-                body.append(f"{at_text}  {source(src)}旧盘口（{stamp}），丢弃")
+                said = f"{at_text}  {source(src)}旧盘口（{stamp}），丢弃"
             elif key in shown and (src, key) not in told:
                 told.add((src, key))
-                body.append(f"{at_text}  {source(src)}同一份盘口（{stamp}{took}）")
+                said = f"{at_text}  {source(src)}同一份盘口（{stamp}{took}）"
+        elif event == "order" and is_plain:
+            ours += 1
+            run.append(line)
+        elif event in ("answer", "gone") and is_plain:
+            ours += 1
         elif event == "order":
             ours += 1
             notes = []
@@ -186,8 +295,8 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
                 notes.append("预先签好")
             if line.get("live") is True:
                 notes.append("盘中")
-            body.append(f"{at_text}  我们  发单：{num_of(line, 'shares'):g} 份 ≤{num_of(line, 'limit') * 100.0:g}¢"
-                        + (f"（{'；'.join(notes)}）" if notes else ""))
+            said = (f"{at_text}  我们  发单：{num_of(line, 'shares'):g} 份 ≤{num_of(line, 'limit') * 100.0:g}¢"
+                    + (f"（{'；'.join(notes)}）" if notes else ""))
         elif event == "answer":
             ours += 1
             state = {"open": "已接受", "rejected": "被拒", "not_sent": "没发出", "unknown": "结果未知"}.get(text_of(line, "state"),
@@ -195,18 +304,34 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
             trip = f"（往返 {t - int_of(line, 'sent_wall')} ms）" if int_of(line, "sent_wall") > 0 else ""
             oid = f"，订单号 {text_of(line, 'id')}" if text_of(line, "id") else ""
             error = f"：{text_of(line, 'error')}" if text_of(line, "error") else ""
-            body.append(f"{at_text}  我们  应答：{state}{trip}{oid}{error}")
+            said = f"{at_text}  我们  {whose}应答：{state}{trip}{oid}{error}"
+        elif event == "matched":
+            ours += 1
+            said = f"{at_text}  我们  {nth}碰到卖单：Predict 计划成交 {num_of(line, 'planned'):g} 份{since}"
+        elif event == "gone":
+            ours += 1
+            reason = text_of(line, "reason")
+            why = "没碰到卖单，Predict 撤了" if reason in ("", "noMarketMatch") else f"Predict 没接（{reason}）"
+            said = f"{at_text}  我们  {nth}没买到：{why}{since}"
         elif event == "status":
             ours += 1
             avg = f"，均价 {num_of(line, 'avg') * 100.0:g}¢" if num_of(line, "avg") > 0 else ""
-            body.append(f"{at_text}  我们  订单状态：{text_of(line, 'status')}，成交 {num_of(line, 'filled'):g} 份{avg}")
+            said = f"{at_text}  我们  {whose}订单状态：{text_of(line, 'status')}，成交 {num_of(line, 'filled'):g} 份{avg}"
         elif event == "price":
             ours += 1
             fee = f"，手续费 {num_of(line, 'fee'):g} 份" if num_of(line, "fee") > 0 else ""
-            body.append(f"{at_text}  我们  成交价：均价 {num_of(line, 'avg') * 100.0:g}¢ × {num_of(line, 'filled'):g} 份{fee}（Predict 的成交记录）")
+            said = (f"{at_text}  我们  {whose}成交价：均价 {num_of(line, 'avg') * 100.0:g}¢ × {num_of(line, 'filled'):g} 份{fee}"
+                    "（Predict 的成交记录）")
         elif event == "cancel":
             ours += 1
-            body.append(f"{at_text}  我们  撤单：第 {max(int_of(line, 'removes'), 1)} 次请求")
+            said = f"{at_text}  我们  {whose}撤单：第 {max(int_of(line, 'removes'), 1)} 次请求"
+        if said is not None:
+            if run:
+                body.append(folded(run, pre, zero))
+                run = []
+            body.append(said)
+    if run:
+        body.append(folded(run, pre, zero))
     out.append(f"这一段 {bj_clock(start)}–{bj_clock(end)}（北京时间）：盘口变化 {books} 次（推送 {pushes}、REST {reads}），"
                f"其中 ≤{limit_cents}¢ 的卖单变了 {moved} 次；我们的订单事件 {ours} 条\n")
     if first_offer is not None:
@@ -215,7 +340,10 @@ def timeline(lines: list, everything: bool = False, at: int | None = None) -> st
         out.append(f"这一段没有 ≤{limit_cents}¢ 的卖单；下面最左一列从 {bj_clock(zero)} 算起\n")
     kept = body if everything else body[:MAX_LINES]
     out.extend(row + "\n" for row in kept)
-    if len(body) > len(kept):
+    if len(body) > len(kept) and chat:
+        out.append(f"……还有 {len(body) - len(kept)} 行（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看："
+                   "bash deploy/gcp/rt.sh replay 场次 --all）\n")
+    elif len(body) > len(kept):
         out.append(f"……还有 {len(body) - len(kept)} 行（加 --all 看全部，--raw 导出原始记录）\n")
     return "".join(out)
 
@@ -271,14 +399,68 @@ def recordings(folder: str) -> list:
     return out
 
 
-def listing(found: list) -> str:
-    """The listing: a line a recording."""
+def tap_of(head: dict) -> str:
+    """A recording as a command to tap in a chat (Telegram makes a link of /replay_1209_0630_gold): its start in Beijing
+    time, its market when the rule names one; "" for a recording with no start to go by."""
+    start = int_of(head, "start")
+    if start <= 0:
+        return ""
+    month, day, hour, minute = beijing(start)
+    rule = text_of(head, "rule")
+    market = next((f"_{w}" for w in ("gold", "oil") if rule.startswith(w)), "")
+    return f"/replay_{month:02d}{day:02d}_{hour:02d}{minute:02d}{market}"
+
+
+def tapped(command: str) -> str:
+    """/replay's words from a tapped command (tap_of): "/replay_1209_0630_gold" -> "12-09 06:30 gold"; a lone four digits are
+    the start's time; anything else is passed on for pick() to say it does not know."""
+    rest = command.removeprefix("/replay")
+    parts = [p for p in rest.split("_") if p]
+
+    def four(p: str) -> bool:
+        return len(p) == 4 and p.isascii() and p.isdigit()
+
+    digits = [p for p in parts if four(p)]
+    if len(digits) == 2:
+        words = [f"{digits[0][:2]}-{digits[0][2:]}", f"{digits[1][:2]}:{digits[1][2:]}"]
+    elif len(digits) == 1:
+        words = [f"{digits[0][:2]}:{digits[0][2:]}"]
+    else:
+        words = list(digits)
+    return " ".join(words + [p for p in parts if not four(p)])
+
+
+def for_chat(text: str, limit: int) -> str:
+    """A text for a chat: whole lines up to ``limit`` characters, and what to do about the rest."""
+    if len(text) <= limit:
+        return text
+    pieces = text.split("\n")
+    lines = [piece + "\n" for piece in pieces[:-1]] + ([pieces[-1]] if pieces[-1] else [])
+    out: list[str] = []
+    used = 0
+    for row in lines:
+        if used + len(row) > limit:
+            break
+        out.append(row)
+        used += len(row)
+    return "".join(out) + (f"……太长，后面 {len(lines) - len(out)} 行没发（加 --at 时:分:秒 看后面那一段；全部在 Cloud Shell 里看："
+                           "bash deploy/gcp/rt.sh replay）\n")
+
+
+def listing(found: list, chat: bool = False) -> str:
+    """The listing: a line a recording (``chat``: each with its command to tap instead of its file's name)."""
     if not found:
         return "还没有录制（RULE_RECORD=on 时，服务找到市场后开始录）\n"
-    out = ["录制的场次（最新的在前；复盘：bash deploy/gcp/rt.sh replay 场次，例：rt.sh replay 12-04 06:45 黄金）\n"]
+    out = ["录制的场次（最新的在前）：点一场右边的命令看它的回放，或发 /replay 12-04 06:45 黄金\n" if chat else
+           "录制的场次（最新的在前；复盘：bash deploy/gcp/rt.sh replay 场次，例：rt.sh replay 12-04 06:45 黄金）\n"]
     for f in found[:60]:
         start = int_of(f["head"], "start")
-        out.append(f"  {bj(start, True) if start > 0 else '?'}  {text_of(f['head'], 'name')}  {text_of(f['head'], 'rule_name')}  "
+        when = bj(start, True) if start > 0 else "?"
+        if chat:
+            # (one with no start to name it by: its file's name, which /replay takes too)
+            out.append(f"  {when}  {text_of(f['head'], 'rule_name')}  {-(-int(f['bytes']) // 1024)} KB  {tap_of(f['head']) or f['stem']}\n")
+            continue
+        out.append(f"  {when}  {text_of(f['head'], 'name')}  {text_of(f['head'], 'rule_name')}  "
                    f"{-(-int(f['bytes']) // 1024)} KB  {f['stem']}\n")
     if len(found) > 60:
         out.append(f"  ……还有 {len(found) - 60} 场\n")
@@ -364,6 +546,16 @@ def at_of(head: dict, clock: tuple[int, int, int], first: int = 0, last: int = 0
 
 def run(folder: str | None, args: list) -> tuple[int, str]:
     """The command: (exit code, what it prints)."""
+    return run_as(folder, args, False)
+
+
+def run_chat(folder: str | None, args: list) -> str:
+    """The command for a chat (Telegram's /replay): what it answers, see the module's head."""
+    return for_chat(run_as(folder, args, True)[1], CHAT_CHARS)
+
+
+def run_as(folder: str | None, args: list, chat: bool) -> tuple[int, str]:
+    """run(), for the command line or (``chat``) for a chat."""
     if folder is None:
         return 1, "这份设置的记录库在内存里，没有录制\n"
     everything = as_raw = False
@@ -383,13 +575,19 @@ def run(folder: str | None, args: list) -> tuple[int, str]:
         else:
             words.append(args[i])
         i += 1
+    if chat and (everything or as_raw):
+        return 2, "聊天里不发 --all / --raw（太长）：在 Cloud Shell 里用 bash deploy/gcp/rt.sh replay 场次 --all\n"
     found = recordings(folder)
     if not words:
-        return 0, listing(found)
+        return 0, listing(found, chat)
     try:
         picked = pick(found, words)
     except ValueError as error:
         return 1, f"{error}\n"
+    big = next((f for f in picked if chat and int(f["bytes"]) > CHAT_MAX_BYTES), None)
+    if big is not None:
+        return 1, (f"这一场的录制有 {int(big['bytes']) // (1024 * 1024)} MB，太大，不在聊天里读：在 Cloud Shell 里看"
+                   f"（bash deploy/gcp/rt.sh replay {big['stem']}）\n")
     out = []
     for n, f in enumerate(picked):
         texts = read_text(f["path"])
@@ -400,5 +598,5 @@ def run(folder: str | None, args: list) -> tuple[int, str]:
         else:
             if n > 0:
                 out.append("\n")
-            out.append(timeline([line for _, line in texts], everything, middle))
+            out.append(timeline([line for _, line in texts], everything, middle, chat))
     return 0, "".join(out)

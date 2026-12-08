@@ -257,11 +257,11 @@ function renderReview(r){
   const sec=v=>v==null?"—":(v/1000).toFixed(2)+" 秒";
   const ago=v=>v<60000?(v/1000).toFixed(2)+" 秒":v<3600000?+(v/60000).toFixed(1)+" 分钟":+(v/3600000).toFixed(1)+" 小时";
   const ord=o=>o.paper?"只记录 "+num(o.shares)+" 份":["rejected","not_sent","not_found"].includes(o.state)?"要 "+num(o.shares)+"：没下成"+(o.error?"（"+o.error+"）":""):
-    o.presend?"预发 要 "+num(o.shares)+" 成交 "+num(o.filled)+(o.after==null?"":o.after<0?"，卖单出现前 "+(-o.after)+" ms 就发出了":"，卖单出现后 "+o.after+" ms 发出")+(o.trip==null?"":"，往返 "+o.trip+" ms"):
+    o.presend?"预发 要 "+num(o.shares)+" 成交 "+num(o.filled)+(o.after==null?(o.quarter==null?"":"，整刻钟后 "+sec(o.quarter)+"发出"):o.after<0?"，卖单出现前 "+(-o.after)+" ms 就发出了":"，卖单出现后 "+o.after+" ms 发出")+(o.trip==null?"":"，往返 "+o.trip+" ms"):
     "要 "+num(o.shares)+" 成交 "+num(o.filled)+(o.after==null?"":o.first?"，出现后 "+o.after+" ms 发出":"，首次出现 "+ago(o.after)+"后才发出（跟的是后来的盘口）")+(o.lag==null?"":"，推送 "+o.lag+" ms")+(o.own==null?"":"，到达→发出 "+o.own+" ms")+(o.presigned?"（预先签好）":"")+(o.trip==null?"":"，往返 "+o.trip+" ms")+(o.closed==null?"":"，Predict 当场就撤了这张单"+(o.closed==="?"?"":"（"+o.closed+"）")+"：不是我们撤的，多半是吃到了这个账户自己的挂单（自成交保护撤吃单方）");
   const rc=r.races||[];
   $("races").replaceChildren(big(rc,12,part=>table(["场次","规则","卖单出现","开场前","最多份数","开始被吃","被吃光","买到","我们的单"],
-    part.map(x=>[bj(x.start_ms)+" "+(x.window||"").replace(/^\S+ 15分涨跌 /,""),x.name,x.offer_at?bjs(x.offer_at):"没记到",x.lead_min==null?"—":x.lead_min+" 分钟",x.offer_at?num(x.peak):"—",
+    part.map(x=>[bj(x.start_ms)+" "+(x.window||"").replace(/^\S+ 15分涨跌 /,""),x.name,x.offer_at?bjs(x.offer_at):x.orders.some(o=>o.presend&&o.filled>0)?"没露面（预发单先买到）":x.presend_sent?"没出现过":"没记到",x.lead_min==null?"—":x.lead_min+" 分钟",x.offer_at?num(x.peak):"—",
       sec(x.cut_ms),x.gone_ms==null?(x.offer_at&&x.open?"还在":"—"):sec(x.gone_ms),x.orders.length?(x.bought?num(x.bought)+"/"+num(x.asked):"没买到"):x.presend_sent?"没买到":"没下单",
       x.orders.map(ord).concat(x.presend_sent?["预发 "+x.presend_sent+" 张"+(x.presend_gone?"，"+x.presend_gone+" 张没碰到卖单（Predict 撤了，没花钱）":"")]:[]).join("；")||"—"]),[4])));
   const dl=[...((r.daily||{}).on||[]).map(d=>({...d,mode:"on"})),...((r.daily||{}).paper||[]).map(d=>({...d,mode:"paper"}))].sort((a,b)=>a.day<b.day?1:a.day>b.day?-1:a.mode<b.mode?-1:1);

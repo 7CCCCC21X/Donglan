@@ -142,6 +142,20 @@ impl Taker {
         }
     }
 
+    /// A pre-sent order's fate as the wallet's events told it, for its window's recording (the order still on its record):
+    /// ``event`` "matched" or "gone" at ``at`` (the event's arrival, wall ms), with the order's number and when it left.
+    pub fn record_fate(&self, key: &str, hash: &str, event: &str, at: i64, mut fields: Obj) {
+        let Some(recorder) = &self.recorder else { return };
+        let Some(rec) = self.recs.get(key) else { return };
+        let Some(o) = self.order_of(key, hash) else { return };
+        for name in ["presend", "sent_wall"] {
+            if let Some(v) = o.get(name).filter(|v| crate::util::truthy(v)) {
+                fields.insert(name.to_string(), v.clone());
+            }
+        }
+        recorder.order(&rec.s("market_id"), event, at, hash, Value::Object(fields));
+    }
+
     /// A pre-sent order that bought nothing, out of its record (counted there: ``presend_gone``) and out of the journal's
     /// recovery (a line saying so): nothing of it is held, owed or looked for again.
     pub fn drop_presend(&mut self, key: &str, hash: &str) {
@@ -163,14 +177,14 @@ impl Taker {
     /// orders it can no longer tell (gone from their records, or done) let go of.
     fn take_events(&mut self, now: i64) {
         if let Some(feed) = self.presend_feed.clone() {
-            let fresh: Vec<Value> = {
+            let fresh: Vec<(i64, Value)> = {
                 let events = feed.events.borrow();
                 let from = self.presend_seen.min(events.len());
                 self.presend_seen = events.len();
-                events[from..].iter().map(|(_, data)| data.clone()).collect()
+                events[from..].to_vec()
             };
-            for data in fresh {
-                self.presend_event(&data, now);
+            for (arrived, data) in fresh {
+                self.presend_fate(&data, arrived, now);
             }
         }
         let stale: Vec<String> = self
@@ -190,6 +204,12 @@ impl Taker {
     /// of other orders (a matched one's among them: it waits for none more), and the other events of these, are left to the
     /// reads.
     pub fn presend_event(&mut self, data: &Value, now: i64) {
+        self.presend_fate(data, now_ms(), now);
+    }
+
+    /// presend_event(), the event come at ``arrived`` (wall ms): its window's recording keeps the fate at that moment —
+    /// "matched" (the shares Predict plans to fill), "gone" (not taken: why) —, for the replay to say how long each took.
+    pub fn presend_fate(&mut self, data: &Value, arrived: i64, now: i64) {
         let hash = data.s("orderHash").to_lowercase();
         let Some(key) = self.presend_live.get(&hash).cloned() else { return };
         let slug = self.recs.get(&key).map(|r| r.s("slug")).unwrap_or_default();
@@ -207,6 +227,7 @@ impl Taker {
                         o.insert("next_ms".into(), json!(now + FILL_READ_MS));
                     }
                 }
+                self.record_fate(&key, &hash, "matched", arrived, crate::obj! {"planned" => jf(planned)});
                 self.presend_stop(&slug, "");
                 self.save_key(&key);
             }
@@ -215,6 +236,7 @@ impl Taker {
                 if reason != "noMarketMatch" {
                     self.presend_stop(&slug, &format!("Predict 没接预发单（{reason}）"));
                 }
+                self.record_fate(&key, &hash, "gone", arrived, crate::obj! {"reason" => reason});
                 self.drop_presend(&key, &hash);
             }
             _ => {}

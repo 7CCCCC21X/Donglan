@@ -231,17 +231,22 @@ fn review_matches_python() {
 
 #[test]
 fn replay_matches_python() {
-    use crate::replay::{Found, Opts, at_of, listing, pick, raw, timeline};
+    use crate::replay::{Found, Opts, at_of, for_chat, listing, pick, raw, tap_of, tapped, timeline};
     let v = vectors("replay.json");
     for case in v["cases"].as_array().unwrap() {
         let lines: Vec<Value> = v["sets"][case["lines"].as_str().unwrap()].as_array().unwrap().clone();
-        let opts = Opts { all: case["all"].as_bool().unwrap(), raw: false, at: case["at"].as_i64() };
+        let opts = Opts {
+            all: case["all"].as_bool().unwrap(),
+            raw: false,
+            at: case["at"].as_i64(),
+            chat: case["chat"].as_bool().unwrap(),
+        };
         assert_eq!(timeline(&lines, &opts), case["text"].as_str().unwrap(), "{}", case["name"]);
     }
     let texts: Vec<(String, Value)> =
         v["raw"]["texts"].as_array().unwrap().iter().map(|p| (p[0].as_str().unwrap().to_string(), p[1].clone())).collect();
     for case in v["raw"]["cases"].as_array().unwrap() {
-        let opts = Opts { all: case["all"].as_bool().unwrap(), raw: true, at: case["at"].as_i64() };
+        let opts = Opts { all: case["all"].as_bool().unwrap(), raw: true, at: case["at"].as_i64(), chat: false };
         assert_eq!(raw(&texts, &opts), case["text"].as_str().unwrap(), "{case}");
     }
     let found: Vec<Found> = v["found"]
@@ -255,8 +260,28 @@ fn replay_matches_python() {
             bytes: f["bytes"].as_u64().unwrap(),
         })
         .collect();
-    assert_eq!(listing(&found), v["listing"].as_str().unwrap());
-    assert_eq!(listing(&[]), v["listing_none"].as_str().unwrap());
+    assert_eq!(listing(&found, false), v["listing"].as_str().unwrap());
+    assert_eq!(listing(&[], false), v["listing_none"].as_str().unwrap());
+    // for a chat: the listing with each recording's command to tap, that command read back to the words that pick it, a long
+    // text cut at a line's end
+    assert_eq!(listing(&found, true), v["listing_chat"].as_str().unwrap());
+    assert_eq!(listing(&[], true), v["listing_chat_none"].as_str().unwrap());
+    for case in v["taps"].as_array().unwrap() {
+        let tap = tap_of(&case["head"]);
+        assert_eq!(tap, case["tap"].as_str().unwrap(), "{case}");
+        if let Some(back) = case["back"].as_array() {
+            let words: Vec<String> = tapped(&tap).split_whitespace().map(str::to_string).collect();
+            let stems: Vec<Value> = pick(&found, &words).unwrap().iter().map(|f| Value::from(f.stem.clone())).collect();
+            assert_eq!(&stems, back, "{case}");
+        }
+    }
+    for case in v["tapped"].as_array().unwrap() {
+        assert_eq!(tapped(case["command"].as_str().unwrap()), case["words"].as_str().unwrap(), "{case}");
+    }
+    for case in v["for_chat"].as_array().unwrap() {
+        let got = for_chat(case["text"].as_str().unwrap(), case["limit"].as_u64().unwrap() as usize);
+        assert_eq!(got, case["out"].as_str().unwrap(), "{case}");
+    }
     for case in v["picks"].as_array().unwrap() {
         let words: Vec<String> = case["words"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
         match pick(&found, &words) {

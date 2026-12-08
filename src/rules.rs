@@ -616,6 +616,15 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
             x.insert("error".into(), json!(if never_placed(o.state()) { o.s("error") } else { String::new() }));
             let both = |a: &str, b: &str| o.t(a) && o.t(b);
             x.insert("after".into(), opt_i(if o.t("sent_wall") && shown != 0 { Some(o.i("sent_wall") - shown) } else { None }));
+            // (a pre-sent order with no offer's time to set it against: how far past the quarter-hour — the makers' moment — it left)
+            x.insert(
+                "quarter".into(),
+                opt_i(if o.t("presend") && o.t("sent_wall") && shown == 0 {
+                    Some(o.i("sent_wall").rem_euclid(900_000))
+                } else {
+                    None
+                }),
+            );
             // (sent on a book from the offer's first showing: only such an order measures how quick we were)
             x.insert("first".into(), json!(shown != 0 && (0..=FIRST_BOOK_MS).contains(&(o.i("book_ts") - shown))));
             x.insert(
@@ -727,7 +736,21 @@ pub fn race_text(row: &Obj) -> String {
             joined
         };
     } else {
-        text += "卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）";
+        // (no book ever showed an offer at the price. With pre-sent orders out — the taker was there, looking — that is told
+        // as it was: theirs bought it before any book showed it, or none came that a book showed)
+        let price = if row.i("cents") > 0 {
+            format!("≤{}¢ 的卖单", row.i("cents"))
+        } else {
+            "规则价以内的卖单".to_string()
+        };
+        let pre_bought = row.arr("orders").iter().filter_map(Value::as_object).any(|o| o.t("presend") && o.f("filled") > DUST);
+        text += &if pre_bought {
+            format!("{price}没在盘口上露面就被吃光了（预发单抢在盘口显示之前买到）")
+        } else if row.i("presend_sent") > 0 {
+            format!("盘口上没出现过{price}（没人挂，或没露面就被别人吃光了）")
+        } else {
+            "卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）".to_string()
+        };
     }
     let ords: Vec<&Obj> = row.arr("orders").iter().filter_map(Value::as_object).collect();
     let (sent, gone) = (row.i("presend_sent"), row.i("presend_gone"));
@@ -768,6 +791,8 @@ pub fn race_text(row: &Obj) -> String {
         let mut parts: Vec<String> = vec![];
         if let (Some(a), true) = (num("after"), o.t("presend")) {
             parts.push(if a < 0 { format!("卖单出现前 {} ms 就发出了", -a) } else { format!("卖单出现后 {a} ms 发出") });
+        } else if let Some(q) = num("quarter") {
+            parts.push(format!("整刻钟后 {}发出", sec(q)));
         } else if let Some(a) = num("after") {
             parts.push(if o.t("first") {
                 format!("出现后 {a} ms 发出")

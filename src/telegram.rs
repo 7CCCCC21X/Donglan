@@ -1,8 +1,8 @@
 //! Telegram: the fills, the results and the problems pushed to the chats (TELEGRAM_CHAT_ID), and — with TELEGRAM_COMMANDS=on —
 //! the admin's commands (ADMIN_USER_ID): /menu（按钮菜单）, /status, /check（自检）, /test（挂单测试）, /pause, /resume, /mode,
-//! /id. The menu's buttons run the same commands; the ones that start real orders (resume, live trading, the order test) ask
-//! first, and a "yes" older than a minute is not taken. Why the bot may not answer is kept (getMe, a webhook, the polling's
-//! failures, a command from someone not the admin) for the self-check, and logged when it changes.
+//! /replay（回放）, /id. The menu's buttons run the same commands; the ones that start real orders (resume, live trading, the
+//! order test) ask first, and a "yes" older than a minute is not taken. Why the bot may not answer is kept (getMe, a webhook,
+//! the polling's failures, a command from someone not the admin) for the self-check, and logged when it changes.
 //!
 //! Sending needs no polling, so the token of the bot on Railway can carry the notifications; the commands poll for updates
 //! (getUpdates), which only one process may do per token — they come through a bot of this service's own: TELEGRAM_COMMAND_TOKEN
@@ -20,10 +20,11 @@ use std::rc::Rc;
 pub const API: &str = "https://api.telegram.org";
 pub const LIMIT: usize = 3900;
 pub const CONFIRM_S: i64 = 60;
-pub const COMMANDS: [(&str, &str); 11] = [
-    ("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘）"),
+pub const COMMANDS: [(&str, &str); 12] = [
+    ("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘、回放）"),
     ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值）"),
     ("review", "复盘：近 30 天的场次、胜负、盈亏（/review 7、/review all）"),
+    ("replay", "回放：录下的盘口——列出场次，点一场看它逐毫秒的经过（/replay 12-04 06:45）"),
     ("status", "状态（模式、下一场、抢单记录、今天的盈亏）"),
     ("rules", "同 /status（和 Railway 机器人的 /rules 一样的内容）"),
     ("check", "自检：登录、账户、余额、授权、下单接口、推送"),
@@ -110,7 +111,7 @@ fn needs_yes(cmd: &str) -> bool {
 }
 
 fn button_command(cmd: &str) -> bool {
-    matches!(cmd, "/status" | "/check" | "/speed" | "/pause" | "/mode off" | "/mode paper") || needs_yes(cmd)
+    matches!(cmd, "/status" | "/check" | "/speed" | "/replay" | "/pause" | "/mode off" | "/mode paper") || needs_yes(cmd)
 }
 
 /// What is said at once for a command that takes a while (its answer comes later); "" for the others — and for a /trial that
@@ -336,7 +337,7 @@ impl Telegram {
             ],
             [b("⚙️ 设置".into(), "g:"), b("📈 复盘".into(), "v:30")],
             [b("🧪 挂单测试".into(), "c:/test"), b("📶 测速".into(), "c:/speed")],
-            [b("🔄 刷新".into(), "m:")],
+            [b("🎞 回放".into(), "c:/replay"), b("🔄 刷新".into(), "m:")],
         ]);
         (format!("📋 规则吃单菜单\n{head}"), json!({"inline_keyboard": keyboard}))
     }
@@ -826,5 +827,18 @@ mod tests {
         assert!(under_way("/check", "x").starts_with("🔎") && under_way("/test", "last").starts_with("🧪 挂单测试中"));
         assert!(under_way("/speed", "last").starts_with("📶"));
         assert_eq!(under_way("/pause", ""), "");
+    }
+
+    #[test]
+    fn the_replay_is_a_button_s_command_and_on_the_command_list() {
+        // a button's command as any other that only reads: run at once, no "yes" asked, nothing said meanwhile
+        assert!(button_command("/replay") && !needs_yes("/replay"));
+        assert_eq!(under_way("/replay", ""), "");
+        assert!(!button_command("/replay --all") && !button_command("/replay_1208_0600_gold"));
+        let at = COMMANDS.iter().position(|(name, _)| *name == "review").unwrap();
+        assert_eq!(COMMANDS[at + 1].0, "replay");
+        assert!(COMMANDS[at + 1].1.contains("/replay 12-04 06:45"));
+        // (Telegram's own limits)
+        assert!(COMMANDS.iter().all(|(name, said)| name.chars().count() <= 32 && said.chars().count() <= 256));
     }
 }

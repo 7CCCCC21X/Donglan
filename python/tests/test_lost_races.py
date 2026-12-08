@@ -245,6 +245,20 @@ class SpeedCommandTest(unittest.TestCase):
         self.assertIn("c:/speed", buttons)
         self.assertTrue("c:/test" in buttons and "m:" in buttons)
 
+    def test_the_menu_and_the_command_list_have_the_replay(self) -> None:
+        from ruletaker import notify
+        _, keyboard = notify.Telegram("", (), admin=42, commands=True, command_token="CMD").menu_card()
+        self.assertEqual([b["callback_data"] for b in keyboard["inline_keyboard"][-1]], ["c:/replay", "m:"])
+        # a button's command as any other that only reads: run at once, no "yes" asked, nothing said meanwhile
+        self.assertTrue(notify.button_command("/replay") and not notify.needs_yes("/replay"))
+        self.assertEqual(notify.under_way("/replay", ""), "")
+        self.assertFalse(notify.button_command("/replay --all") or notify.button_command("/replay_1208_0600_gold"))
+        names = [name for name, _ in notify.COMMANDS]
+        self.assertEqual(names[names.index("review") + 1], "replay")
+        self.assertIn("/replay 12-04 06:45", dict(notify.COMMANDS)["replay"])
+        # (Telegram's own limits)
+        self.assertTrue(all(len(name) <= 32 and len(said) <= 256 for name, said in notify.COMMANDS))
+
 
 class SpareKeyTest(unittest.TestCase):
     def test_a_snipe_read_goes_through_the_main_key_alone_outside_the_steady_pace(self) -> None:

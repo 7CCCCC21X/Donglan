@@ -1,8 +1,8 @@
 """Telegram: the fills, the results and the problems pushed to the chats (TELEGRAM_CHAT_ID), and — with TELEGRAM_COMMANDS=on — the
-admin's commands (ADMIN_USER_ID): /menu（按钮菜单）, /status, /check（自检）, /test（挂单测试）, /pause, /resume, /mode, /id. The
-menu's buttons run the same commands; the ones that start real orders (resume, live trading, the order test) ask first, and a
-"yes" older than a minute is not taken. Why the bot may not answer is kept (getMe, a webhook, the polling's failures, a command
-from someone not the admin) for the self-check, and logged when it changes.
+admin's commands (ADMIN_USER_ID): /menu（按钮菜单）, /status, /check（自检）, /test（挂单测试）, /pause, /resume, /mode,
+/replay（回放）, /id. The menu's buttons run the same commands; the ones that start real orders (resume, live trading, the order
+test) ask first, and a "yes" older than a minute is not taken. Why the bot may not answer is kept (getMe, a webhook, the
+polling's failures, a command from someone not the admin) for the self-check, and logged when it changes.
 
 Sending needs no polling, so the token of the bot on Railway can carry the notifications; the commands poll for updates
 (getUpdates), which only one process may do per token — they come through a bot of this service's own: TELEGRAM_COMMAND_TOKEN
@@ -22,9 +22,10 @@ from .util import LOG, RemoteError, clean_error
 API = "https://api.telegram.org/bot{token}/{method}"
 LIMIT = 3900  # characters a message (Telegram allows 4096)
 CONFIRM_S = 60  # a button's "yes" is taken this long
-COMMANDS = [("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘）"),
+COMMANDS = [("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘、回放）"),
             ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值）"),
             ("review", "复盘：近 30 天的场次、胜负、盈亏（/review 7、/review all）"),
+            ("replay", "回放：录下的盘口——列出场次，点一场看它逐毫秒的经过（/replay 12-04 06:45）"),
             ("status", "状态（模式、下一场、抢单记录、今天的盈亏）"), ("rules", "同 /status（和 Railway 机器人的 /rules 一样的内容）"),
             ("check", "自检：登录、账户、余额、授权、下单接口、推送"),
             ("test", "挂单测试：挂一张约 $1 的低价单、查到、撤掉"), ("pause", "暂停开新单（挂着的单当场撤）"),
@@ -50,7 +51,7 @@ def needs_yes(cmd: str) -> bool:
 
 
 def button_command(cmd: str) -> bool:
-    return cmd in {"/status", "/check", "/speed", "/pause", "/mode off", "/mode paper"} or needs_yes(cmd)
+    return cmd in {"/status", "/check", "/speed", "/replay", "/pause", "/mode off", "/mode paper"} or needs_yes(cmd)
 
 
 UNDER_WAY = {  # what is said at once for a command that takes a while (its answer comes later)
@@ -187,7 +188,7 @@ class Telegram:
                     [b(tick("off", "关"), "c:/mode off"), b(tick("paper", "只记录"), "c:/mode paper"), b(tick("on", "真实吃单"), "c:/mode on")],
                     [b("⚙️ 设置", "g:"), b("📈 复盘", "v:30")],
                     [b("🧪 挂单测试", "c:/test"), b("📶 测速", "c:/speed")],
-                    [b("🔄 刷新", "m:")]]
+                    [b("🎞 回放", "c:/replay"), b("🔄 刷新", "m:")]]
         return f"📋 规则吃单菜单\n{head}", {"inline_keyboard": keyboard}
 
     def view(self) -> list:

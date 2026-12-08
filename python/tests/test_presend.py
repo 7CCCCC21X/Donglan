@@ -482,21 +482,102 @@ class PresendEdgesTest(unittest.TestCase):
             self.assertEqual(sum(1 for b in api.created if b["data"]["strategy"] == "MARKET"), 1)
         run(go())
 
-    def test_a_pre_sent_order_is_recorded_as_one(self) -> None:
+    def test_a_pre_sent_order_is_recorded_as_one_and_its_fate_when_the_wallet_s_event_came(self) -> None:
         async def go() -> None:
             from test_record import lines_of, recording_taker
             taker, api, stream, folder = await recording_taker()
             await presend_quiet(taker, api)
             api.feed = stream.fake_feed = WalletFeed.detached("ok")
+
+            async def written() -> list:
+                await asyncio.sleep(0.01)  # (the line is written once the request is out: just after, never on its way)
+                self.assertTrue(taker.recorder.flush(5.0))
+                return lines_of(folder)
+
+            def fates(lines: list) -> list:
+                return [line for line in lines if line["e"] in ("matched", "gone")]
             await turn(taker)
-            await asyncio.sleep(0.01)  # (the line is written once the request is out: just after, never on its way)
-            self.assertTrue(taker.recorder.flush(5.0))
-            lines = lines_of(folder)
+            lines = await written()
             sent = [line for line in lines if line["e"] == "order"]
             self.assertEqual(len(sent), 1, lines)
             self.assertEqual(sent[0].get("presend"), 1, sent[0])
-            self.assertIn("（预发第 1 张）", replay.timeline(lines, True))
+            # taken, in a recording that tells no order's fate (as one of the version before those lines): one that met no offer
+            self.assertIn("  我们  预发第 1 张（10 份 ≤58¢）：没碰到卖单（往返 ", replay.timeline(lines, True))
+            # nothing on offer, as the wallet's event says: kept with the order's number and when it left — an event handed
+            # over with no time of its own (presend_event), at the clock's now
+            first, left = order(taker, 0)["hash"], order(taker, 0)["sent_wall"]
+            before = int(time.time() * 1000)
+            taker.presend_event({"type": "orderNotAccepted", "orderHash": first, "reason": "noMarketMatch"}, taker.now())
+            lines = await written()
+            self.assertEqual(len(fates(lines)), 1, lines)
+            gone = fates(lines)[0]
+            self.assertEqual({k: v for k, v in gone.items() if k != "t"},
+                             {"e": "gone", "hash": first, "reason": "noMarketMatch", "presend": 1, "sent_wall": left})
+            self.assertTrue(before <= gone["t"] <= int(time.time() * 1000), gone)
+            self.assertIn("没碰到卖单（往返 ", replay.timeline(lines, True))
+            self.assertIn(" ms，Predict 撤单的消息 ", replay.timeline(lines, True))
+            # one come through the feed: at the moment the feed took it, whenever the taker turned to it
+            taker.clock.ms += 50
+            await turn(taker)
+            second, left2 = order(taker, 0)["hash"], order(taker, 0)["sent_wall"]
+            # (till then — the recording telling the fates now —: sent and taken, not said to have met nothing)
+            text = replay.timeline(await written(), True)
+            self.assertIn("  我们  发单：10 份 ≤58¢（预发第 2 张）\n", text)
+            self.assertIn("  我们  预发第 2 张应答：已接受（往返 ", text)
+            self.assertEqual(text.count("没碰到卖单"), 1, text)
+            taker.presend_feed.events.append((left2 + 424, {"type": "orderNotAccepted", "orderHash": second.upper(), "reason": "noMarketMatch"}))
+            await turn(taker)
+            # a match: the shares Predict plans to fill — a plan of none, and another order's event, are no fate of ours
+            taker.clock.ms += 50
+            await turn(taker)
+            third, left3 = order(taker, 0)["hash"], order(taker, 0)["sent_wall"]
+            taker.presend_feed.events.extend([
+                (left3 + 100, {"type": "orderMarketMatchPlan", "orderHash": third, "plannedFill": "0"}),
+                (left3 + 110, {"type": "orderNotAccepted", "orderHash": "0xother", "reason": "noMarketMatch"}),
+                (left3 + 150, {"type": "orderMarketMatchPlan", "orderHash": third, "plannedFill": "4000000000000000000"})])
+            await turn(taker)
+            lines = await written()
+            self.assertEqual([{k: v for k, v in line.items() if k != "hash"} for line in fates(lines)[1:]],
+                             [{"e": "gone", "t": left2 + 424, "reason": "noMarketMatch", "presend": 2, "sent_wall": left2},
+                              {"e": "matched", "t": left3 + 150, "planned": 4.0, "presend": 3, "sent_wall": left3}], fates(lines))
+            self.assertEqual([line["hash"] for line in fates(lines)], [first, second, third])
+            # the replay: the two that met nothing as one line, the one that matched line by line
+            text = replay.timeline(lines, True)
+            self.assertIn("  我们  预发第 1–2 张（2 张，每张 10 份 ≤58¢）：都没碰到卖单｜最后一张 ", text)
+            self.assertIn("｜Predict 撤单的消息中位 ", text)
+            self.assertIn("  我们  发单：10 份 ≤58¢（预发第 3 张）\n", text)
+            self.assertIn("  我们  预发第 3 张应答：已接受（往返 ", text)
+            self.assertIn("  我们  预发第 3 张碰到卖单：Predict 计划成交 4 份（发出后 150 ms 得知）\n", text)
+            # with recording off nothing is kept, and nothing asks for it
+            taker.recorder = None
+            taker.record_fate(rid(SLUG, "on"), third, "matched", left3 + 150, {"planned": 4.0})
         run(go())
+
+    def test_a_race_no_book_showed_an_offer_in_says_what_the_pre_sent_orders_met(self) -> None:
+        row = {"start_ms": START, "name": "黄金休市 4 档", "offer_at": 0, "lead_min": None, "peak": 0.0, "cut_ms": None, "gone_ms": None,
+               "open": False, "cents": 58, "asked": 0.0, "bought": 0.0, "presend_sent": 0, "presend_gone": 0, "orders": []}
+        bought = {"shares": 60.0, "filled": 35.3, "paper": False, "presend": True, "seen": None, "fresh": None, "state": "final",
+                  "error": "", "after": None, "quarter": 7_150, "first": False, "lag": None, "own": None, "trip": 41}
+        # theirs bought it before any book showed it; none came that a book showed; and the taker not there to see
+        told = race_text({**row, "asked": 60.0, "bought": 35.3, "presend_sent": 9, "presend_gone": 8, "orders": [bought]})
+        self.assertIn("：≤58¢ 的卖单没在盘口上露面就被吃光了（预发单抢在盘口显示之前买到）；买到 35.3/60 份；预发 9 张，8 张没碰到卖单", told)
+        self.assertIn("｜第 1 张（预发） 要 60 成交 35.3：整刻钟后 7.15 秒发出、往返 41 ms", told)
+        self.assertIn("：盘口上没出现过≤58¢ 的卖单（没人挂，或没露面就被别人吃光了）；预发 9 张，9 张没碰到卖单",
+                      race_text({**row, "presend_sent": 9, "presend_gone": 9}))
+        self.assertIn("：卖单出现的时刻没有记到（重启前的，或没看到规则价以内的卖单）；没下单", race_text(row))
+        # (a pre-sent order that bought nothing is no purchase; one of the window's own that bought is none of theirs)
+        nothing = {**bought, "filled": 0.0}
+        self.assertIn("：盘口上没出现过≤58¢ 的卖单", race_text({**row, "asked": 60.0, "presend_sent": 1, "orders": [nothing]}))
+        own = {**bought, "presend": False, "quarter": None}
+        self.assertIn("：卖单出现的时刻没有记到", race_text({**row, "asked": 60.0, "bought": 35.3, "orders": [own]}))
+        # (a record with no price kept: said without one)
+        self.assertIn("：规则价以内的卖单没在盘口上露面就被吃光了", race_text({**row, "cents": 0, "asked": 60.0, "bought": 35.3, "presend_sent": 1, "orders": [bought]}))
+        self.assertIn("：盘口上没出现过规则价以内的卖单（", race_text({**row, "cents": 0, "presend_sent": 2, "presend_gone": 2}))
+        # the offer's time known: a pre-sent order is set against it, never against the quarter-hour
+        shown = {**row, "offer_at": START - 18_000_000 + 7_000, "asked": 60.0, "bought": 35.3, "presend_sent": 1,
+                 "orders": [{**bought, "after": -120, "quarter": None}]}
+        self.assertIn("：卖单出现前 120 ms 就发出了、往返 41 ms", race_text(shown))
+        self.assertNotIn("整刻钟", race_text(shown))
 
 
 async def presend_run_rig(run: dict):
