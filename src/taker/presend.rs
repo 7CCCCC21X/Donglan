@@ -1,9 +1,10 @@
 //! RULE_PRESEND_MS: orders sent before an offer shows. In a window's seconds after its makers' moment (RULE_PRESEND_FROM_S to
 //! RULE_PRESEND_UNTIL_S), until an offer at the rule's price shows, a MARKET buy at the rule's price goes out every
-//! RULE_PRESEND_MS: Predict holds each for its speed bump (150 ms on 12-04), then matches it against the book as it stands by
-//! then, or cancels it — it never rests on the book: with nothing on offer it buys nothing and costs nothing (the trial,
-//! 12-04). The one whose wait ends just after the makers' ladder shows buys there, ahead of every order sent on seeing it
-//! (each of those waits out the same bump, after the push's delay).
+//! RULE_PRESEND_MS: Predict holds each for its speed bump (250 ms on the gold markets — by the window of 12-09 06:30, 0.27 to
+//! 0.30 s from an order's leaving to its matching; 150 ms from its taking to its fate in the trial of 12-04, on a BTC
+//! market), then matches it against the book as it stands by then, or cancels it — it never rests on the book: with nothing
+//! on offer it buys nothing and costs nothing (the trial, 12-04). The one whose wait ends just after the makers' ladder shows
+//! buys there, ahead of every order sent on seeing it (each of those waits out the same bump, after the push's delay).
 //!
 //! Never more than the rule's shares: each buys RULE_PRESEND_PART's part of them, and one goes out only while the window's
 //! orders not known done — the pre-sent ones on their way among them, counted whole — and its fills leave room for it: those on

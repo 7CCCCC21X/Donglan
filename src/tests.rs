@@ -3035,18 +3035,120 @@ fn self_check_counts_the_rate_limits_of_the_last_day() {
 fn the_extra_push_connections_are_timed_against_the_first() {
     let s = crate::stream::BookStream::with_url("", 3, "wss://unused");
     s.want(&["m1".to_string()].into_iter().collect());
-    let book = |v: i64| json!({"version": v, "updateTimestampMs": crate::util::now_ms(), "bids": [], "asks": [["0.55", "10"]]});
-    s.take_from(0, "m1", &book(1));
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    s.take_from(1, "m1", &book(1)); // the same book, 5 ms on, through connection 1
-    s.take_from(1, "m1", &book(1)); // (again through it: counted once)
-    s.take_from(2, "m1", &book(2)); // a newer one, first through connection 2
-    s.take_from(0, "m1", &book(2));
+    // (frames as Predict sends them: one version for every book — a book is the one Predict stamped so)
+    let t0 = crate::util::now_ms() - 1_000;
+    let book = |at: i64, size: &str| json!({"version": 1, "updateTimestampMs": t0 + at, "bids": [], "asks": [["0.55", size]]});
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+    s.take_from(0, "m1", &book(0, "10"));
+    s.take_from(0, "m1", &book(0, "10")); // (the one that brought it first, again: no copy of its own book)
+    pause();
+    s.take_from(1, "m1", &book(0, "10")); // the same book, 5 ms on, through connection 1
+    s.take_from(1, "m1", &book(0, "10")); // (again through it: counted once)
+    s.take_from(2, "m1", &book(50, "8")); // a newer one, first through connection 2
+    s.take_from(0, "m1", &book(50, "8"));
     let (firsts, behind, copies) = s.hedge().unwrap();
     assert_eq!((firsts, copies), (vec![1, 0, 1], 2));
     assert!(behind.is_some_and(|b| b >= 0.0));
-    assert!(s.conns[1].behind.borrow()[0] >= 4.0, "{:?}", s.conns[1].behind.borrow());
+    // (in milliseconds: the pause and a little, a few seconds on the slowest machine)
+    assert!((4.0..5_000.0).contains(&s.conns[1].behind.borrow()[0]), "{:?}", s.conns[1].behind.borrow());
+    // a copy that comes when a newer book is in hand is dropped — and says how late its connection was all the same
+    s.take_from(0, "m1", &book(90, "6"));
+    pause();
+    s.take_from(1, "m1", &book(50, "8"));
+    assert_eq!(s.held("m1").unwrap().1[0].1.to_string(), "6");
+    let (firsts, _, copies) = s.hedge().unwrap();
+    assert_eq!((firsts, copies), (vec![2, 0, 1], 3));
+    assert!(s.conns[1].behind.borrow()[1] >= 4.0, "{:?}", s.conns[1].behind.borrow());
+    // eight books are remembered: a copy of one before them says nothing any more, one of the eighth back still does
+    for i in 0..8 {
+        s.take_from(0, "m1", &book(100 + 10 * i, &format!("{}", 20 + i)));
+    }
+    s.take_from(1, "m1", &book(90, "6"));
+    assert_eq!(s.hedge().unwrap(), (vec![10, 0, 1], s.hedge().unwrap().1, 3));
+    s.take_from(1, "m1", &book(100, "20"));
+    assert_eq!(s.hedge().unwrap().2, 4);
+    assert_eq!(s.held("m1").unwrap().1[0].1.to_string(), "27");
+    // (a frame that states no time is no copy of a book told by its stamp, whatever its version)
+    s.take_from(1, "m1", &json!({"version": 1, "bids": [], "asks": [["0.55", "27"]]}));
+    assert_eq!((s.hedge().unwrap().0, s.hedge().unwrap().2), (vec![10, 1, 1], 4));
     assert!(crate::stream::BookStream::with_url("", 1, "wss://unused").hedge().is_none()); // (one: nothing to compare)
+    // one connection: nothing is timed (and a second stream's frames of the same stamps are its own)
+    let one = crate::stream::BookStream::with_url("", 1, "wss://unused");
+    one.want(&["m1".to_string()].into_iter().collect());
+    one.take_from(0, "m1", &book(0, "10"));
+    assert_eq!(one.conns[0].firsts.get(), 0);
+    // frames that state no time: the book is the one of its version; frames that state neither count for nothing
+    let s = crate::stream::BookStream::with_url("", 2, "wss://unused");
+    s.want(&["m1".to_string()].into_iter().collect());
+    let bare = |version: Option<i64>, size: &str| match version {
+        Some(v) => json!({"version": v, "bids": [], "asks": [["0.55", size]]}),
+        None => json!({"bids": [], "asks": [["0.55", size]]}),
+    };
+    s.take_from(0, "m1", &bare(Some(5), "10"));
+    s.take_from(1, "m1", &bare(Some(5), "10"));
+    s.take_from(1, "m1", &bare(Some(6), "9"));
+    s.take_from(0, "m1", &bare(Some(6), "9"));
+    let (firsts, _, copies) = s.hedge().unwrap();
+    assert_eq!((firsts, copies), (vec![1, 1], 2));
+    s.take_from(0, "m1", &bare(None, "8"));
+    s.take_from(1, "m1", &bare(None, "8"));
+    let (firsts, _, copies) = s.hedge().unwrap();
+    assert_eq!((firsts, copies), (vec![1, 1], 2));
+    assert_eq!(s.held("m1").unwrap().1[0].1.to_string(), "8");
+    // (nor is a frame told by its stamp a copy of one that stated none)
+    s.take_from(0, "m1", &json!({"version": 6, "updateTimestampMs": t0, "bids": [], "asks": [["0.55", "8"]]}));
+    assert_eq!((s.hedge().unwrap().0, s.hedge().unwrap().2), (vec![2, 1], 2));
+}
+
+#[test]
+fn an_older_book_another_connection_brings_late_is_not_taken_for_the_offers_going() {
+    run(async {
+        let (r, dir) = recording_rig("stale", &[]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        // (frames as Predict sends them: one version for every book, the book told by its stamp)
+        let t0 = crate::util::now_ms() - 1_000;
+        let frame = |at: i64, asks: &[(&str, &str)]| {
+            let mut b = book(asks, &[("0.40", "5")]);
+            b["version"] = json!(1);
+            b["updateTimestampMs"] = json!(t0 + at);
+            b
+        };
+        let seen = |name: &str| {
+            let t = r.me.borrow();
+            let w = t.track.get(&slug_of(start())).unwrap().borrow();
+            w.seen.as_ref().map(|s| s.i(name)).unwrap_or(0)
+        };
+        r.stream.take_from(0, MID, &frame(0, &[])); // the book before the makers' ladder
+        r.stream.take_from(0, MID, &frame(100, &[("0.55", "30")])); // the ladder shows: the order goes out
+        r.sends().await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert_eq!(seen("offer_ts"), t0 + 100);
+        // the other connection, late with the book before: not the offers gone — the window's clock and its word as they were
+        r.stream.take_from(1, MID, &frame(0, &[]));
+        assert_eq!((seen("gone_ms"), seen("cut_ms")), (0, 0), "{}", r.word());
+        assert!(!r.word().contains("没有"), "{}", r.word());
+        r.stream.take_from(1, MID, &frame(100, &[("0.55", "30")]));
+        r.sends().await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        // the offers do go, on a later book: clocked by that book's own stamp
+        r.stream.take_from(1, MID, &frame(350, &[]));
+        assert_eq!(seen("gone_ts"), t0 + 350);
+        // the recording says which frame was dropped, and the replay prints it so
+        let rec = r.me.borrow().recorder.clone().unwrap();
+        assert!(rec.flush(5.0));
+        let lines = crate::replay::read(&dir.join("books").join(format!("{}.jsonl", slug_of(start()))));
+        let text = crate::replay::timeline(&lines, &crate::replay::Opts { all: true, ..Default::default() });
+        assert!(text.contains("  推送2 旧盘口（-100 ms），丢弃\n"), "{text}");
+        let old: Vec<&Value> = lines.iter().filter(|l| l["e"] == "seen" && l.get("old") == Some(&json!(true))).collect();
+        assert_eq!(old.len(), 1, "{lines:?}");
+        assert_eq!((old[0]["src"].as_str(), old[0]["ts"].as_i64()), (Some("ws1"), Some(t0)));
+        let books = lines.iter().filter(|l| l["e"] == "book" && l["src"] != "rest").count();
+        assert_eq!(books, 3, "{lines:?}");
+    });
 }
 
 #[test]

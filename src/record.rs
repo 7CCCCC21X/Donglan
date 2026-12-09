@@ -9,7 +9,7 @@
 //!     "ws1" … a push connection; "rest" a REST read, with "asked": when it was asked for), "ts" Predict's own time of the book
 //!     (updateTimestampMs; 0: none stated), "ver" its version (a push's), the levels as [price, size] strings;
 //!   {"e":"seen","t","src","ts","ver"} — the same book again (another connection's copy, a read that found nothing new;
-//!     "old": a version older than the one in hand, dropped): when each source had it;
+//!     "old": a book older than the one in hand, dropped): when each source had it;
 //!   {"e":"order","t","hash","shares","limit",…} — an order's bytes handed to the network; {"e":"answer",…} — Predict's
 //!     answer to it; {"e":"status",…} — its record as Predict states it, when that changed (the fills); {"e":"price",
 //!     "filled","avg","fee"} — what those fills really cost, as Predict's match events state it; {"e":"cancel",…} — its
