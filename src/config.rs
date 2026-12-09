@@ -3,10 +3,20 @@
 //! The rule settings keep huice's names and limits (RULE_TAKER, RULE_*_CENTS, RULE_GOLD / RULE_OIL, RULE_*_SHARES,
 //! RULE_MAX_DAY_USD, RULE_FAST_HOURS, RULE_LEAD_MINUTES, RULE_*_LIVE_CENTS), so the values set on Railway carry over as they are.
 use crate::clock::{self, DEFAULT_CME_CLOSED, DEFAULT_CME_EARLY, Spans, day_spans, in_spans, parse_dates, spans_in};
-use crate::util::g;
+use crate::util::{Date, g};
 use std::collections::{BTreeSet, HashMap};
 
 pub type Env = HashMap<String, String>;
+
+/// The CME holiday lists the settings give (early halts, days shut): one left blank — or naming no day — is the built-in
+/// list, never an empty one (CME shuts on holidays every year: an empty calendar would trade them on a standing index).
+fn cme_days(e: &Env) -> Result<(BTreeSet<Date>, BTreeSet<Date>), String> {
+    let days = |name: &str, built_in: &str| {
+        let set = parse_dates(get(e, name, built_in), name)?;
+        if set.is_empty() { parse_dates(built_in, name) } else { Ok(set) }
+    };
+    Ok((days("CME_EARLY_DAYS", DEFAULT_CME_EARLY)?, days("CME_CLOSED_DAYS", DEFAULT_CME_CLOSED)?))
+}
 
 pub const RULE_SETTING_KEYS: [(&str, &str); 8] = [
     ("gold_shut", "RULE_GOLD_SHUT_CENTS"),
@@ -455,10 +465,8 @@ impl Config {
             &merged
         };
         let rules = RuleSettings::parse(e, None)?;
-        clock::configure(
-            Some(parse_dates(get(e, "CME_EARLY_DAYS", DEFAULT_CME_EARLY), "CME_EARLY_DAYS")?),
-            Some(parse_dates(get(e, "CME_CLOSED_DAYS", DEFAULT_CME_CLOSED), "CME_CLOSED_DAYS")?),
-        );
+        let (early, closed) = cme_days(e)?;
+        clock::configure(Some(early), Some(closed));
         let own = get(e, "RULE_API_KEY", "").trim().to_string();
         let shared = get(e, "PREDICT_API_KEY", "").trim().to_string();
         let key = if own.is_empty() { shared.clone() } else { own.clone() };
@@ -668,6 +676,19 @@ mod tests {
         assert!(Config::from_env(&env(&[("STATUS_HOST", "0.0.0.0"), ("STATUS_KEY", "short")])).is_err());
         assert!(Config::from_env(&env(&[("STATUS_PORT", "70000")])).unwrap_err().contains("STATUS_PORT 应在 0～65535 之间"));
         assert!(!allowed(Some("")) && allowed(None) && allowed(Some("ON")));
+    }
+
+    #[test]
+    fn a_cme_calendar_left_blank_is_the_built_in_one() {
+        let built_in = cme_days(&env(&[])).unwrap();
+        assert!(!built_in.0.is_empty() && !built_in.1.is_empty());
+        for blank in ["", "  ", ",", " , "] {
+            assert_eq!(cme_days(&env(&[("CME_EARLY_DAYS", blank), ("CME_CLOSED_DAYS", blank)])).unwrap(), built_in, "{blank:?}");
+        }
+        // a list given is taken as it is, the other kept built in
+        let (early, closed) = cme_days(&env(&[("CME_CLOSED_DAYS", "2028-12-25")])).unwrap();
+        assert_eq!((early, closed.into_iter().collect::<Vec<_>>()), (built_in.0, vec![Date::parse("2028-12-25").unwrap()]));
+        assert!(cme_days(&env(&[("CME_CLOSED_DAYS", "12-25")])).unwrap_err().contains("CME_CLOSED_DAYS 日期格式"));
     }
 }
 

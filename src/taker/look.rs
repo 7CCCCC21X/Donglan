@@ -1,7 +1,7 @@
 //! A window's look and its order: the market found, the book (pushed, or read), the offers at the rule's price, matching's
 //! status, the take; the order signed (beforehand when it can be), recorded, journalled and sent.
 use super::*;
-use crate::predict::{DUPLICATE_WORDS, MarketInfo, Outcome, book_up_first, outcome_for_side, parse_market};
+use crate::predict::{MarketInfo, Outcome, book_up_first, outcome_for_side, parse_market, says_duplicate};
 use crate::rules::{Level, claims, dec_f64, f64_dec, filled, held, offered, open_orders, spent_on, walk, without};
 use crate::sync::{spawn, start_now};
 use crate::util::{Kind, Res, comma, g, round_to};
@@ -824,7 +824,7 @@ pub async fn place(
 
 /// What a failed order request tells about the order: nothing went out (a local gate, the key's cooldown, a 429), Predict
 /// refused it outright (a 4xx that is no conflict nor a duplicate), or it may be there (a timeout, a lost answer, a 5xx, a
-/// 409) — then it is looked for by its hash and never sent again.
+/// 408 or 499 from a gateway, a 409) — then it is looked for by its hash and never sent again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placed {
     NotSent,
@@ -841,12 +841,19 @@ pub fn sent_or_not(error: &crate::util::RemoteError) -> Placed {
     if status == 429 || text.contains("限流冷却中") {
         return Placed::NotSent;
     }
-    let definite = error.kind == Kind::Rejected || (400..500).contains(&status);
-    let lower = text.to_lowercase();
-    if definite && status != 409 && !DUPLICATE_WORDS.iter().any(|w| lower.contains(w)) {
+    // (408, 499: a gateway's word on a request that may have reached Predict all the same — looked for by its hash, as an
+    // answer lost; 409 and a duplicate's words: the order may be there)
+    let definite = (error.kind == Kind::Rejected || (400..500).contains(&status)) && ![408, 409, 499].contains(&status);
+    if definite && !says_duplicate(&text, &error.code) {
         return Placed::Refused;
     }
     Placed::Maybe
+}
+
+/// An answer that says the order is there already (409, a duplicate's words or name): looked for by its hash at once, and
+/// taken as never placed once it stays unfound (CONFLICT_MISSES reads over CONFLICT_GRACE_MS).
+pub fn answered_duplicate(error: &crate::util::RemoteError) -> bool {
+    error.status() == 409 || says_duplicate(&clean(error), &error.code)
 }
 
 pub(super) struct Sending(pub(super) Me, pub(super) String);
@@ -950,7 +957,6 @@ pub async fn send_order(
             }
             Err(error) => {
                 let text = clean(&error);
-                let status = error.status();
                 match sent_or_not(&error) {
                     Placed::NotSent => {
                         o.insert("state".into(), json!("not_sent"));
@@ -961,11 +967,13 @@ pub async fn send_order(
                         o.insert("error".into(), json!(text));
                     }
                     Placed::Maybe => {
-                        // a timeout, a lost answer, a bare 409: it may exist — looked for by its hash, never sent again
+                        // a timeout, a lost answer, a 409 or a duplicate: it may exist — looked for by its hash, never sent
+                        // again
+                        let duplicate = answered_duplicate(&error);
                         o.insert("state".into(), json!("unknown"));
                         o.insert("error".into(), json!(text));
-                        o.insert("next_ms".into(), json!(now + if status == 409 { FILL_READ_MS } else { UNKNOWN_EVERY_MS }));
-                        if status == 409 {
+                        o.insert("next_ms".into(), json!(now + if duplicate { FILL_READ_MS } else { UNKNOWN_EVERY_MS }));
+                        if duplicate {
                             o.insert("conflict".into(), json!(true));
                         }
                     }

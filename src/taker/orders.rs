@@ -248,6 +248,27 @@ pub async fn withdraw_one(me: &Me, key: &str, hash: &str) {
 /// Every real order of this taker still on the book asked to be withdrawn now (the pause, a stop); one whose answer went
 /// missing looked for by its hash first. The line for the reply; "" when there is no real order out.
 pub async fn withdraw_all(me: &Me, why: &str) -> String {
+    {
+        // (an order a process gone left "placing" — on its way no more, its answer never to come —: looked for by its hash
+        // as one whose answer was lost, as follow() takes it — never left out as "still on its way")
+        let mut t = me.borrow_mut();
+        let now = t.now();
+        let left: Vec<(String, String)> = t
+            .recs
+            .iter()
+            .filter(|(_, rec)| rec.s("mode") == "on")
+            .flat_map(|(key, rec)| rec_orders(rec).map(move |o| (key, o)))
+            .filter(|(_, o)| o.state() == "placing" && !o.t("paper") && !t.sending.contains_key(&o.s("hash")))
+            .map(|(key, o)| (key.clone(), o.s("hash")))
+            .collect();
+        for (key, hash) in &left {
+            if let Some(o) = t.order_mut(key, hash) {
+                o.insert("state".into(), json!("unknown"));
+                o.insert("next_ms".into(), json!(now));
+            }
+            t.save_key(key);
+        }
+    }
     let (api, out): (Rc<PredictApi>, Vec<(String, String, String, String)>) = {
         let t = me.borrow();
         let mut out = vec![];

@@ -396,6 +396,13 @@ enum BodyError {
     TooBig,
 }
 
+/// The longest a chunk's size line, or a chunked body's trailers, may run: past it the framing is taken as lost.
+const CHUNK_LINE_MAX: usize = 65_536;
+
+fn bad_chunk(why: &'static str) -> BodyError {
+    BodyError::Io(io::Error::new(io::ErrorKind::InvalidData, why))
+}
+
 /// The body framed by the head (Content-Length, chunked, or to the end); and whether the connection closes after it.
 async fn read_body(conn: &mut Conn, head: &Head, limit: usize, head_request: bool) -> Result<(Vec<u8>, bool), BodyError> {
     let mut close = head.will_close();
@@ -410,6 +417,9 @@ async fn read_body(conn: &mut Conn, head: &Head, limit: usize, head_request: boo
                 if let Some(i) = find(&conn.buf, b"\r\n") {
                     break i;
                 }
+                if conn.buf.len() > CHUNK_LINE_MAX {
+                    return Err(bad_chunk("chunk size line too long"));
+                }
                 if read_more(conn).await.map_err(BodyError::Io)? == 0 {
                     return Err(BodyError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete chunked read")));
                 }
@@ -420,28 +430,42 @@ async fn read_body(conn: &mut Conn, head: &Head, limit: usize, head_request: boo
             conn.buf.drain(..line_end + 2);
             if size == 0 {
                 // trailers, up to the empty line
+                let mut trailers = 0;
                 loop {
                     if let Some(i) = find(&conn.buf, b"\r\n") {
                         let empty = i == 0;
+                        trailers += i + 2;
                         conn.buf.drain(..i + 2);
                         if empty {
                             break;
                         }
+                        if trailers > CHUNK_LINE_MAX {
+                            return Err(bad_chunk("chunked trailers too long"));
+                        }
                         continue;
                     }
+                    if conn.buf.len() > CHUNK_LINE_MAX {
+                        return Err(bad_chunk("chunked trailers too long"));
+                    }
                     if read_more(conn).await.map_err(BodyError::Io)? == 0 {
+                        close = true; // (the connection ended within the trailers: never used again)
                         break;
                     }
                 }
                 return Ok((out, close));
             }
-            if out.len() + size > limit {
+            // (a size near usize::MAX never wraps the sum round to a small one: the body too big, as it says)
+            if size > limit.saturating_sub(out.len()) {
                 return Err(BodyError::TooBig);
             }
             while conn.buf.len() < size + 2 {
                 if read_more(conn).await.map_err(BodyError::Io)? == 0 {
                     return Err(BodyError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete chunked read")));
                 }
+            }
+            if conn.buf[size..size + 2] != *b"\r\n" {
+                // (a chunk its size does not end: the framing lost — the rest never read as the next answer)
+                return Err(bad_chunk("chunk not ended by CRLF"));
             }
             out.extend_from_slice(&conn.buf[..size]);
             conn.buf.drain(..size + 2);
@@ -867,6 +891,20 @@ pub mod tests {
         match path {
             "/json" => b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}".to_vec(),
             "/chunked" => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n".to_vec(),
+            // broken chunked bodies: a size past any limit (once wrapped round to a small one), a chunk its size does not
+            // end, a size line that never ends
+            "/chunked-huge" => {
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\nffffffffffffffff\r\n:1}\r\n0\r\n\r\n"
+                    .to_vec()
+            }
+            "/chunked-unended" => {
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"XX3\r\n:1}\r\n0\r\n\r\n".to_vec()
+            }
+            "/chunked-endless" => {
+                let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                out.extend(std::iter::repeat_n(b'a', 70_000));
+                out
+            }
             "/gzip" => {
                 use std::io::Write;
                 let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1073,6 +1111,36 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
             let stats = h.stats.borrow();
             assert_eq!((stats.new, stats.reused), (1, 1), "{stats:?}"); // the POST took the parked one
             assert_eq!(*log.borrow(), vec!["1 POST /echo".to_string()]);
+        });
+    }
+
+    #[test]
+    fn a_broken_chunked_body_is_an_error_and_its_connection_is_used_no_more() {
+        run(async {
+            let (port, log) = serve(answers, 0).await;
+            let h = Http::new();
+            let base = format!("http://127.0.0.1:{port}");
+            for (path, said) in [
+                ("/chunked-huge", "接口返回的数据过大"),
+                ("/chunked-unended", "chunk not ended by CRLF"),
+                ("/chunked-endless", "chunk size line too long"),
+            ] {
+                // (its own connection each: the answer before it read whole on a connection kept)
+                let began = std::time::Instant::now();
+                let e = h.request(&format!("{base}{path}"), None, 5.0, &[]).await.unwrap_err();
+                assert!(e.msg.contains(said), "{path}: {e}");
+                assert!(began.elapsed() < std::time::Duration::from_secs(2), "{path}: {:?}", began.elapsed());
+                assert_eq!(h.request_json(&format!("{base}/json"), None, 5.0, &[]).await.unwrap()["ok"], true, "{path}");
+            }
+            // the connection a broken answer came on is never used again: the request after it on another
+            let lines = log.borrow().clone();
+            for pair in lines.windows(2) {
+                let conn = |line: &str| line.split(' ').next().unwrap().to_string();
+                if pair[0].contains("/chunked-") {
+                    assert_ne!(conn(&pair[0]), conn(&pair[1]), "{lines:?}");
+                }
+            }
+            assert_eq!(lines.len(), 6, "{lines:?}");
         });
     }
 

@@ -212,6 +212,9 @@ pub struct Telegram {
     /// the confirm cards whose ✅ was pressed (chat, message, the card's own time and command): a card's yes runs its command
     /// once, however often it is tapped (the menu's message shows a new card, with its own time, for the next one)
     used_yes: RefCell<VecDeque<(i64, i64, String)>>,
+    /// When this process began (unix seconds): a command dated before it — sent while the service was down, or the last one
+    /// before a restart, its update not yet confirmed — is never run now.
+    pub started_s: Cell<i64>,
 }
 
 impl Telegram {
@@ -251,6 +254,7 @@ impl Telegram {
             admin_seen: Cell::new(false),
             logged: RefCell::new(String::new()),
             used_yes: RefCell::new(VecDeque::new()),
+            started_s: Cell::new(crate::util::now_ms() / 1000),
         }
     }
 
@@ -620,8 +624,29 @@ impl Telegram {
         if !text.starts_with('/') {
             return;
         }
-        let (command, args) = text.split_once(' ').unwrap_or((&text, ""));
-        let command = command.split('@').next().unwrap_or("").to_lowercase();
+        let (word, args) = text.split_once(' ').unwrap_or((&text, ""));
+        let (command, to) = word.split_once('@').map_or((word, None), |(c, to)| (c, Some(to)));
+        if let Some(to) = to {
+            // "/pause@another_bot" in a group: that bot's command (huice's, say), never this one's
+            let own = self.bot_name.borrow().trim_start_matches('@').to_lowercase();
+            if !own.is_empty() && to.to_lowercase() != own {
+                return;
+            }
+        }
+        let command = command.to_lowercase();
+        let date = msg.i("date");
+        if date > 0 && date < self.started_s.get() {
+            // (sent before this process began: while the service was down, or the last before a restart — run at once then,
+            // or not at all; told to the admin, who sends it again if still wanted)
+            crate::info!("Telegram：用户 {user} 在服务启动前发的 {command} 不执行");
+            if self.admin != 0 && user == self.admin {
+                self.reply(
+                    &format!("服务启动前发的 {command} 没有执行（重启后不补做之前的命令）：还要的话再发一次"),
+                    (chat, thread),
+                );
+            }
+            return;
+        }
         if command == "/id" {
             let shown = if thread != 0 { format!("{chat}:{thread}") } else { chat.to_string() };
             self.reply(&format!("你的用户 ID：{user}\n这个聊天：{shown}"), (chat, thread));

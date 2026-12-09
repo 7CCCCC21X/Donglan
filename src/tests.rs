@@ -921,24 +921,59 @@ fn lost_answer_is_found_by_hash_never_sent_again() {
 
 #[test]
 fn conflict_not_found_frees_the_window() {
-    run(async {
-        let r = rig(start() - 3_600_000, &[]);
-        r.found().await;
-        *r.api.create_error.borrow_mut() = Some(RemoteError::new("HTTP 409: Conflict"));
-        r.push(MID, book(&[("0.55", "100")], &[]));
-        r.sends().await;
-        let o = r.order(0);
-        assert_eq!((o.state(), o.t("conflict")), ("unknown", true));
-        r.api.orders.borrow_mut().remove(&o.s("hash"));
-        let key = crate::rules::rid(&slug_of(start()), "on");
-        for _ in 0..=taker::CONFLICT_MISSES {
-            r.advance(taker::CONFLICT_GRACE_MS / taker::CONFLICT_MISSES + 1);
-            r.me.borrow_mut().order_mut(&key, &o.s("hash")).unwrap().insert("next_ms".into(), json!(0));
-            orders::follow(&r.me).await;
-        }
-        assert_eq!(r.order(0).state(), "not_found");
-        assert_eq!(held(r.me.borrow().record(&slug_of(start()), Some("on")).unwrap()), 0.0);
-    });
+    // (a 409, and a refusal Predict names a duplicate: the same)
+    let duplicate = RemoteError { code: "create_order_duplicate_order".into(), ..RemoteError::new("HTTP 400: Bad request") };
+    for error in [RemoteError::new("HTTP 409: Conflict"), duplicate] {
+        run(async move {
+            let r = rig(start() - 3_600_000, &[]);
+            r.found().await;
+            *r.api.create_error.borrow_mut() = Some(error);
+            r.push(MID, book(&[("0.55", "100")], &[]));
+            r.sends().await;
+            let o = r.order(0);
+            assert_eq!((o.state(), o.t("conflict")), ("unknown", true));
+            r.api.orders.borrow_mut().remove(&o.s("hash"));
+            let key = crate::rules::rid(&slug_of(start()), "on");
+            for _ in 0..=taker::CONFLICT_MISSES {
+                r.advance(taker::CONFLICT_GRACE_MS / taker::CONFLICT_MISSES + 1);
+                r.me.borrow_mut().order_mut(&key, &o.s("hash")).unwrap().insert("next_ms".into(), json!(0));
+                orders::follow(&r.me).await;
+            }
+            assert_eq!(r.order(0).state(), "not_found");
+            assert_eq!(held(r.me.borrow().record(&slug_of(start()), Some("on")).unwrap()), 0.0);
+        });
+    }
+}
+
+#[test]
+fn an_answer_is_taken_as_a_refusal_only_when_it_is_one() {
+    use look::{Placed, answered_duplicate, sent_or_not};
+    let named = |msg: &str, code: &str| RemoteError { code: code.into(), ..RemoteError::new(msg) };
+    for (error, placed, duplicate) in [
+        (named("HTTP 400: Order value too small", ""), Placed::Refused, false),
+        // words that say a thing is not there: a refusal, never a duplicate
+        (named("HTTP 400: Market no longer exists", ""), Placed::Refused, false),
+        (named("HTTP 400: Market doesn't exist", ""), Placed::Refused, false),
+        (named("HTTP 404: Market does not exist", ""), Placed::Refused, false),
+        (named("HTTP 400: Bad request", "market_not_found"), Placed::Refused, false),
+        // the order there already, by its words or by Predict's name for the refusal
+        (named("HTTP 400: Order already exists", ""), Placed::Maybe, true),
+        (named("HTTP 400: Order exists", ""), Placed::Maybe, true),
+        (named("HTTP 400: Duplicate order", ""), Placed::Maybe, true),
+        (named("HTTP 400: Bad request", "create_order_duplicate_order"), Placed::Maybe, true),
+        (named("HTTP 400: Bad request", "order-already-exists"), Placed::Maybe, true),
+        (named("HTTP 409: Conflict", ""), Placed::Maybe, true),
+        // a gateway's timeout or a client gone: the request may have reached Predict — looked for by its hash
+        (named("HTTP 408: Request Timeout", ""), Placed::Maybe, false),
+        (named("HTTP 499: Client Closed Request", ""), Placed::Maybe, false),
+        (named("HTTP 503: x", ""), Placed::Maybe, false),
+        (RemoteError::new("网络错误 (TimeoutError: timed out)"), Placed::Maybe, false),
+        (named("HTTP 429: x", ""), Placed::NotSent, false),
+        (RemoteError::not_sent("x"), Placed::NotSent, false),
+        (RemoteError::rejected("签名不对"), Placed::Refused, false),
+    ] {
+        assert_eq!((sent_or_not(&error), answered_duplicate(&error)), (placed, duplicate), "{}", error.msg);
+    }
 }
 
 #[test]
@@ -1242,6 +1277,45 @@ fn withdraw_all_on_pause() {
 }
 
 #[test]
+fn a_pause_withdraws_an_order_a_crash_left_on_its_way() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        // its record as a process gone before the answer left it: "placing", no id — and on its way no more
+        let key = crate::rules::rid(&slug_of(start()), "on");
+        let hash = r.order(0).s("hash");
+        {
+            let mut t = r.me.borrow_mut();
+            assert!(!t.sending.contains_key(&hash));
+            let o = t.order_mut(&key, &hash).unwrap();
+            o.insert("state".into(), json!("placing"));
+            o.remove("id");
+        }
+        let reply = control::control(&r.me, "pause", "test").await;
+        assert!(reply.contains("已请求撤回") && !reply.contains("还在发送途中"), "{reply}");
+        assert_eq!(*r.api.removed.borrow(), vec!["id1".to_string()]);
+        assert_eq!((r.order(0).s("id").as_str(), r.order(0).state()), ("id1", "cancelling"));
+    });
+}
+
+#[test]
+fn nothing_is_made_once_the_service_is_stopping() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        r.me.borrow().stop.set();
+        assert_eq!(r.me.borrow().block(0.0, None), "服务正在停止，不再发单");
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        assert!(r.created().is_empty());
+        let t = r.me.borrow();
+        assert!(t.record(&slug_of(start()), Some("on")).is_none_or(|rec| crate::rules::orders(rec).next().is_none()));
+    });
+}
+
+#[test]
 fn status_text_and_state() {
     run(async {
         let r = rig(start() - 3_600_000, &[]);
@@ -1476,11 +1550,53 @@ fn telegram_commands_and_id() {
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
         tg.drain(2.0).await;
-        let sent = sent.0.borrow();
-        assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent[0].0.contains("/bot222:commands/sendMessage"));
-        assert!(sent[0].1["text"].as_str().unwrap().contains("你的用户 ID：9"));
-        assert!(sent[1].1["text"].as_str().unwrap().contains("规则吃单"));
+        {
+            let sent = sent.0.borrow();
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert!(sent[0].0.contains("/bot222:commands/sendMessage"));
+            assert!(sent[0].1["text"].as_str().unwrap().contains("你的用户 ID：9"));
+            assert!(sent[1].1["text"].as_str().unwrap().contains("规则吃单"));
+        }
+        // its name known: a command named for another bot in the same group (huice's, say) is that bot's — not even /id
+        sent.0.borrow_mut().clear();
+        *tg.bot_name.borrow_mut() = "@Rule_Bot".into();
+        for text in ["/pause@huice_bot", "/id@huice_bot", "/status@rule_botx"] {
+            tg.on_update(&json!({"update_id": 4, "message": {"text": text, "chat": {"id": 5}, "from": {"id": 42}}}));
+        }
+        tokio::task::yield_now().await;
+        tg.drain(2.0).await;
+        assert!(sent.0.borrow().is_empty(), "{:?}", sent.0.borrow());
+        assert!(r.me.borrow().paused.is_empty());
+        tg.on_update(&json!({"update_id": 5, "message": {"text": "/status@rule_bot", "chat": {"id": 5}, "from": {"id": 42}}}));
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        tg.drain(2.0).await;
+        assert_eq!(sent.0.borrow().len(), 1);
+        assert!(sent.0.borrow()[0].1["text"].as_str().unwrap().contains("规则吃单"));
+        // a command sent before the process began (while it was down, or the last before a restart): told, never run
+        sent.0.borrow_mut().clear();
+        let began = tg.started_s.get();
+        for (text, from) in [("/pause", 42), ("/pause", 9)] {
+            tg.on_update(&json!({"update_id": 6, "message": {"text": text, "date": began - 30, "chat": {"id": from}, "from": {"id": from}}}));
+        }
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        tg.drain(2.0).await;
+        assert!(r.me.borrow().paused.is_empty());
+        {
+            let sent = sent.0.borrow();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].1["text"].as_str().unwrap().contains("服务启动前发的 /pause 没有执行"), "{sent:?}");
+        }
+        // one dated from its start on: run
+        tg.on_update(
+            &json!({"update_id": 7, "message": {"text": "/pause", "date": began, "chat": {"id": 42}, "from": {"id": 42}}}),
+        );
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        tg.drain(2.0).await;
+        assert!(!r.me.borrow().paused.is_empty());
     });
 }
 
@@ -3659,6 +3775,15 @@ fn the_console_refuses_on_the_head_and_takes_no_flood() {
         sock.write_all(b"GET /healthz HTTP/1.1\r\n\r\n").await.unwrap();
         let (in_time, text) = answer(sock).await;
         assert!(in_time && text.starts_with("HTTP/1.1 "), "{text}");
+        // the page, and every answer: never shown inside another site's frame
+        drop(idle);
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        sock.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (_, text) = answer(sock).await;
+        let head = text.split("\r\n\r\n").next().unwrap_or_default().to_string();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("\r\nX-Frame-Options: DENY\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"), "{head}");
     });
 }
 
@@ -4123,6 +4248,31 @@ fn a_market_switched_off_sends_nothing_more_at_once() {
         let o = r.order(0);
         assert_eq!(o.state(), "not_sent");
         assert!(o.s("error").contains(taker::RULE_OFF), "{}", o.s("error"));
+    });
+}
+
+#[test]
+fn the_wallet_s_feed_is_closed_once_the_mode_is_off_and_keeps_no_event_it_was_read() {
+    run(async {
+        let r = presend_rig(1_000, &[]).await;
+        presend_turn(&r).await;
+        let feed = r.me.borrow().presend_feed.clone().expect("subscribed ahead of the pre-send seconds");
+        // another order of the account's told (huice's, say): read, and taken out — none kept while the feed stays open
+        let other = json!({"type": "orderNotAccepted", "orderHash": "0xother", "reason": "noMarketMatch"});
+        feed.events.borrow_mut().push((1, other.clone()));
+        presend_turn(&r).await;
+        assert!(feed.events.borrow().is_empty());
+        feed.events.borrow_mut().push((2, other));
+        flow::turn(&r.me).await;
+        assert!(feed.events.borrow().is_empty(), "the main loop's turn takes them too");
+        // the mode off: the fast reads (and their pre-send ticks) stop — the main loop's next turn closes the feed
+        {
+            let mut t = r.me.borrow_mut();
+            let s = t.settings.with_mode("off");
+            t.configure(s);
+        }
+        flow::turn(&r.me).await;
+        assert!(r.me.borrow().presend_feed.is_none());
     });
 }
 

@@ -418,7 +418,7 @@ pub async fn self_check(me: &Me) -> String {
                 "CME 休市日历只排到 {last}（还剩 {left} 天）：到期前在设置文件补上之后的 CME_CLOSED_DAYS、CME_EARLY_DAYS，到期后不下单"
             )),
             (Some(_), Some(last)) => r.ok(format!("CME 休市日历排到 {last}")),
-            _ => r.warn("CME 休市日历是空的（CME_CLOSED_DAYS、CME_EARLY_DAYS 都没写）：节假日也会照常下单"),
+            _ => r.warn("CME 休市日历是空的：节假日也会照常下单"),
         }
     }
     if let Some(f) = floor {

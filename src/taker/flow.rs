@@ -604,6 +604,15 @@ pub async fn run(me: Me) {
         rest(&me).await;
     }
     me.borrow_mut().running = false;
+    {
+        // the reads first (the sniping bursts, the check reads, the connections kept warm): nothing is read for an order
+        // any more — the orders on their way waited for below
+        let mut t = me.borrow_mut();
+        let reads: Vec<JoinHandle<()>> = t.sniping.drain(..).collect();
+        for task in reads.into_iter().chain(t.verifying.take()).chain(t.warming.take()).chain(t.prewarming.take()) {
+            task.abort();
+        }
+    }
     let pending: Vec<JoinHandle<()>> =
         std::mem::take(&mut me.borrow_mut().sends).into_iter().filter(|t| !t.is_finished()).collect();
     if !pending.is_empty() {
@@ -625,6 +634,9 @@ pub async fn run(me: Me) {
     }
     let mut held = me.borrow_mut();
     let t = &mut *held;
+    if let Some(feed) = t.presend_feed.take() {
+        feed.close();
+    }
     let sniping: Vec<JoinHandle<()>> = t.sniping.drain(..).collect();
     for task in side
         .into_iter()
@@ -823,6 +835,7 @@ pub async fn turn(me: &Me) {
         t.ticks += 1;
         t.hold_loss_stop();
         let now = t.now();
+        t.feed_upkeep(now);
         if now - t.planned_ms >= PLAN_EVERY_MS {
             t.plan(now);
             t.planned_ms = now;

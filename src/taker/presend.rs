@@ -14,7 +14,7 @@
 //! ends, and the order is followed as any other (its fills, their price). No event of it PRESEND_READ_MS on: read by its hash.
 //! Once an offer at the rule's price shows, the window's own order (look) takes the rest, counting the pre-sent orders still
 //! on their way as bought.
-use super::look::{Placed, Sending, expiry_for, sent_or_not};
+use super::look::{Placed, Sending, answered_duplicate, expiry_for, sent_or_not};
 use super::*;
 use crate::predict::{outcome_for_side, parse_market, wei_units};
 use crate::rules::{dec_f64, f64_dec, held};
@@ -188,12 +188,9 @@ impl Taker {
     /// orders it can no longer tell (gone from their records, or done) let go of.
     fn take_events(&mut self, now: i64) {
         if let Some(feed) = self.presend_feed.clone() {
-            let fresh: Vec<(i64, Value)> = {
-                let events = feed.events.borrow();
-                let from = self.presend_seen.min(events.len());
-                self.presend_seen = events.len();
-                events[from..].to_vec()
-            };
+            // (taken out of the feed as they are read: none read twice, none piling up — every order of the account's is
+            // told there, huice's too — while it stays open)
+            let fresh: Vec<(i64, Value)> = feed.events.borrow_mut().drain(..).collect();
             for (arrived, data) in fresh {
                 self.presend_fate(&data, arrived, now);
             }
@@ -260,7 +257,6 @@ impl Taker {
         if !self.presend_feed_wanted(now) {
             if let Some(feed) = self.presend_feed.take() {
                 feed.close();
-                self.presend_seen = 0;
             }
             return;
         }
@@ -274,8 +270,16 @@ impl Taker {
                 feed.close();
             }
             self.presend_feed = Some(self.stream.wallet_feed(&jwt));
-            self.presend_seen = 0;
             self.presend_feed_ms = now;
+        }
+    }
+
+    /// The wallet's feed, while one is open, looked after each turn of the main loop too — not only in the fast reads' ticks
+    /// (presend_tick), which stop with the mode off or the fast hours over: its events taken, the feed closed once not wanted.
+    pub fn feed_upkeep(&mut self, now: i64) {
+        if self.presend_feed.is_some() {
+            self.take_events(now);
+            self.keep_feed(now);
         }
     }
 
@@ -509,12 +513,13 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
                     Some(text)
                 }
                 Placed::Maybe => {
-                    // a timeout, a lost answer, a bare 409: it may exist — looked for by its hash (its events may still tell)
-                    let status = error.status();
+                    // a timeout, a lost answer, a 409 or a duplicate: it may exist — looked for by its hash (its events may
+                    // still tell)
+                    let duplicate = answered_duplicate(&error);
                     o.insert("state".into(), json!("unknown"));
                     o.insert("error".into(), json!(text));
-                    o.insert("next_ms".into(), json!(now + if status == 409 { FILL_READ_MS } else { UNKNOWN_EVERY_MS }));
-                    if status == 409 {
+                    o.insert("next_ms".into(), json!(now + if duplicate { FILL_READ_MS } else { UNKNOWN_EVERY_MS }));
+                    if duplicate {
                         o.insert("conflict".into(), json!(true));
                     }
                     None

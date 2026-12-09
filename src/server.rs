@@ -342,13 +342,16 @@ async fn answer(me: &Me, key: &str, sock: &mut tokio::net::TcpStream) -> Reply {
     }
 }
 
+/// No page of another site shows these inside its own (a frame under a decoy, the console's buttons clicked through it).
+const FRAMES: &str = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
+
 async fn handle(me: Me, key: String, mut sock: tokio::net::TcpStream) {
     let r = answer(&me, &key, &mut sock).await;
     let csv = r.kind.starts_with("text/csv");
     let data = r.body.into_bytes();
     let extra = if csv { "Content-Disposition: attachment; filename=\"ruletaker-records.csv\"\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n{FRAMES}Connection: close\r\n\r\n",
         r.status,
         if r.status == 200 { "OK" } else { "Error" },
         r.kind,

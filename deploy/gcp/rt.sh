@@ -250,6 +250,7 @@ case "$cmd" in
       gcloud compute firewall-rules delete "$RULE_DENY" "${G[@]}" --quiet >/dev/null 2>&1 || true
       die "封好之后通过 IAP 登录不了，已经把刚才那条封锁规则撤掉（现在和加固前一样）"
     fi
+    IAP=(--tunnel-through-iap)  # (the door shut: from here on the machine is reached through the tunnel only — the first run too)
     # The second layer: this machine's own firewall (vm-firewall.sh), the same door — so a firewall rule of the project's
     # deleted or changed later leaves the machine as shut. Put on with its own undo already set (3 minutes), kept only once a
     # fresh login through the tunnel proves it opens: nobody is locked out, whatever goes wrong.
@@ -294,7 +295,13 @@ case "$cmd" in
     if [ "$changed" = 1 ]; then echo "✅ 服务账号已去掉：进了这台机器也拿不到操作项目的令牌"; else die "服务账号没去掉（上面有 gcloud 的报错），机器已重新启动"; fi
     ;;
   unlock)
-    # the machine's own firewall first, while the tunnel still opens (afterwards SSH comes from anywhere, which it would refuse)
+    # the machine's own firewall first, through the tunnel: it lets in nothing but the tunnel's SSH — the project's deny rule
+    # there or already gone — and afterwards SSH comes from anywhere, which it would refuse. The tunnel is there once
+    # lockdown's allow rule is (RT_IAP=0 says outright it is not to be used).
+    if [ ${#IAP[@]} -eq 0 ] && [ "${RT_IAP:-}" != 0 ] && \
+      gcloud compute firewall-rules describe "$RULE_IAP" "${G[@]}" >/dev/null 2>&1; then
+      IAP=(--tunnel-through-iap)
+    fi
     if [ ${#IAP[@]} -gt 0 ] && vm_has "test -f /opt/ruletaker/deploy/gcp/vm-firewall.sh"; then
       remote "sudo bash /opt/ruletaker/deploy/gcp/vm-firewall.sh remove" || die "机器自己的防火墙没拿掉（原因见上），所以什么都没解除"
     fi

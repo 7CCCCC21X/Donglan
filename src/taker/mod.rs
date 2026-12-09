@@ -337,9 +337,8 @@ pub struct Taker {
     /// monotonic: the last of them asked
     pub snipe_at: f64,
     pub snipes: u64,
-    /// RULE_PRESEND_MS: the wallet's events (each pre-sent order's fate), how many of them taken, when they were last opened
+    /// RULE_PRESEND_MS: the wallet's events (each pre-sent order's fate: taken out as they are read), when they were last opened
     pub presend_feed: Option<Rc<crate::stream::WalletFeed>>,
-    pub presend_seen: usize,
     pub presend_feed_ms: i64,
     /// the pre-sent orders whose fate the events have yet to tell: their hash -> their record's key
     pub presend_live: HashMap<String, String>,
@@ -570,7 +569,6 @@ impl Taker {
             snipe_at: 0.0,
             snipes: 0,
             presend_feed: None,
-            presend_seen: 0,
             presend_feed_ms: 0,
             presend_live: HashMap::new(),
             presend_freed: vec![],
@@ -937,6 +935,10 @@ impl Taker {
     pub fn block(&self, usd: f64, excluding: Option<&str>) -> String {
         if self.settings.mode != "on" {
             return format!("规则吃单是“{}”，不下单", mode_name(&self.settings.mode));
+        }
+        if self.stop.is_set() {
+            // (no order made once the service is stopping: the last check before each request refuses it anyway)
+            return "服务正在停止，不再发单".into();
         }
         if !self.config.trading_allowed {
             return "部署变量 LIVE_TRADING_ALLOWED 不是 on，不下单".into();

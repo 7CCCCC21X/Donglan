@@ -31,6 +31,17 @@ pub const PREDICT_DEPTH: usize = 20;
 pub const UP_WORDS: [&str; 6] = ["yes", "up", "涨", "上涨", "higher", "above"];
 pub const DOWN_WORDS: [&str; 6] = ["no", "down", "跌", "下跌", "lower", "below"];
 pub const DUPLICATE_WORDS: [&str; 4] = ["already exist", "already placed", "duplicate", "exists"];
+
+/// Whether a refusal says the order is there already: its words ("already exists", "duplicate") or the name Predict gives
+/// it (create_order_duplicate_order) — never words that say a thing is not there ("Market no longer exists", "does not
+/// exist": a refusal).
+pub fn says_duplicate(text: &str, code: &str) -> bool {
+    let mut words = format!("{text} {}", code.replace(['_', '-', '.'], " ")).to_lowercase();
+    for gone in ["no longer exist", "not exist", "n't exist", "never exist"] {
+        words = words.replace(gone, "");
+    }
+    DUPLICATE_WORDS.iter().any(|w| words.contains(w))
+}
 pub const LISTING_FULL_FIELDS: [&str; 9] =
     ["id", "conditionId", "status", "tradingStatus", "question", "outcomes", "feeRateBps", "isNegRisk", "isYieldBearing"];
 pub const PRICE_FIELDS: [&str; 5] = ["startPrice", "priceToBeat", "targetPrice", "strikePrice", "referencePrice"];
