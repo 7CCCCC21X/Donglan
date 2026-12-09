@@ -19,7 +19,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 httparse = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+sha1 = "0.11"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "arbitrary_precision"] }
@@ -34,6 +34,8 @@ libc = "0.2"
 indexmap = "2"
 
 [dev-dependencies]
+# (a server for the tests: the service's own WebSocket client is src/ws.rs)
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [profile.release]
 opt-level = 3

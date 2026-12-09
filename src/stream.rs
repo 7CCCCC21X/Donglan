@@ -12,53 +12,55 @@
 //! told by Predict's own clock on it (updateTimestampMs), for the frames' "version" does not number the books (by the figures
 //! of 12-09 every book of a market came with one and the same: a book 52 ms older took the newer one's place for a
 //! millisecond); a lower version is dropped as before.
-use crate::http::{Stream, Url, connect, http};
+//!
+//! Compression: every connection offers permessage-deflate (crate::ws) — from 2026-12-14 22:00 (Beijing) Predict refuses a
+//! handshake that does not (HTTP 400). What each connection agreed to, and a notice Predict puts on a subscription's answer
+//! (compression_required), are kept for the status and the self-check.
 use crate::predict::{predict_levels, push_cap};
 use crate::record::Sight;
 use crate::rules::Level;
 use crate::sync::Event;
 use crate::util::{clean_error, mono, now_ms};
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+pub use crate::ws::Ws;
+use crate::ws::{Msg, REFUSED};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 
 pub const PREDICT_WS_URL: &str = "wss://ws.predict.fun/ws";
 pub const TOPIC: &str = "predictOrderbook/";
 pub const HEARTBEAT: &str = "heartbeat";
+/// A handshake Predict refused (no 101) is not tried again for this long at the least (s): retrying soon mends nothing, and
+/// Predict asks for no busy retries.
+pub const REFUSED_WAIT_S: f64 = 30.0;
 
-pub type Ws = WebSocketStream<Stream>;
-
-/// A WebSocket connection: no compression (a frame is read the moment it lands), TCP_NODELAY, 15 s to open.
+/// A connection to Predict's WebSocket: permessage-deflate offered, TCP_NODELAY, 15 s to open.
 pub async fn ws_connect(url: &str, headers: &[(String, String)]) -> Result<Ws, String> {
-    let parsed = Url::parse(url).map_err(|e| e.msg)?;
-    let pool = http();
-    let opening = async {
-        let (stream, _) = connect(parsed.https, &parsed.host, parsed.port, Duration::from_secs(15), pool.tls())
-            .await
-            .map_err(|e| format!("{}", e))?;
-        let mut request = url.into_client_request().map_err(|e| e.to_string())?;
-        for (k, v) in headers {
-            let name = tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes()).map_err(|e| e.to_string())?;
-            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(v).map_err(|e| e.to_string())?;
-            request.headers_mut().insert(name, value);
-        }
-        request.headers_mut().insert(
-            "User-Agent",
-            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&crate::http::user_agent()).map_err(|e| e.to_string())?,
-        );
-        let config = WebSocketConfig::default().max_message_size(Some(4 << 20)).max_frame_size(Some(4 << 20));
-        let (ws, _) =
-            tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await.map_err(|e| e.to_string())?;
-        Ok::<Ws, String>(ws)
-    };
-    tokio::time::timeout(Duration::from_secs(15), opening).await.map_err(|_| "timed out during opening handshake".to_string())?
+    crate::ws::connect(url, headers, true).await
+}
+
+/// What a close from the server says.
+pub fn closed_text(code: Option<u16>, words: &str) -> String {
+    match code {
+        None => "连接结束".into(),
+        Some(code) if words.is_empty() => format!("连接结束（服务器关闭：{code}）"),
+        Some(code) => format!("连接结束（服务器关闭：{code} {}）", words.chars().take(80).collect::<String>()),
+    }
+}
+
+/// A notice Predict put on a subscription's answer ({"notice": {"code", "message", "requiredFromMs"}}), in words: "" when
+/// there is none.
+pub fn notice_text(answer: &Value) -> String {
+    let Some(notice) = answer.get("notice").filter(|n| crate::util::truthy(n)) else { return String::new() };
+    let Some(n) = notice.as_object() else { return clean_error(crate::util::py_str(notice)) };
+    let part = |k: &str| n.get(k).filter(|v| crate::util::truthy(v)).map(crate::util::py_str).unwrap_or_default();
+    let mut said: Vec<String> = [part("code"), part("message")].into_iter().filter(|p| !p.is_empty()).collect();
+    if let Some(from) = n.get("requiredFromMs").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|x| x as i64))) {
+        said.push(format!("自北京时间 {} 起", crate::util::bj(from, true)));
+    }
+    clean_error(said.join("："))
 }
 
 pub struct Book {
@@ -99,6 +101,13 @@ pub struct ConnState {
     pub frames: Cell<u64>,
     pub last_frame: Cell<f64>,
     pub error: RefCell<String>,
+    /// the compression the connection agreed to when it last opened, in the server's words: None before it ever opened,
+    /// "" opened without (Predict refuses such a connection from 2026-12-14 22:00 on)
+    pub agreed: RefCell<Option<String>>,
+    /// the messages that came compressed on the connection as it is: how many, their bytes as they came and inflated
+    pub packed: Cell<crate::ws::Packed>,
+    /// a notice Predict put on a subscription's answer (compression_required…), in words; "" none
+    pub notice: RefCell<String>,
     backoff: Cell<f64>,
     wake: Event,
 }
@@ -230,6 +239,33 @@ impl BookStream {
 
     pub fn connects(&self) -> u64 {
         self.conns.iter().map(|c| c.connects.get()).sum()
+    }
+
+    /// What is amiss with the connections' compression, in words: a connection that opened without it, a notice Predict put
+    /// on a subscription's answer. None: nothing (every connection that opened agreed to it, or none has opened yet).
+    pub fn compression_trouble(&self) -> Option<String> {
+        let notice = self.conns.iter().map(|c| c.notice.borrow().clone()).find(|n| !n.is_empty());
+        let plain = self.conns.iter().filter(|c| c.agreed.borrow().as_deref() == Some("")).count();
+        let mut said = vec![];
+        if plain > 0 {
+            said.push(format!(
+                "{plain} 条推送连接没有压缩（permessage-deflate）：Predict 从 12-14 22:00（北京时间）起拒绝这样的连接"
+            ));
+        }
+        if let Some(n) = notice {
+            said.push(format!("Predict 的提醒：{n}"));
+        }
+        if said.is_empty() { None } else { Some(said.join("；")) }
+    }
+
+    /// The compression of the connections that have opened: (how many agreed to it, how many opened, bytes as they came,
+    /// bytes inflated).
+    pub fn compression(&self) -> (usize, usize, u64, u64) {
+        let opened = self.conns.iter().filter(|c| c.agreed.borrow().is_some()).count();
+        let agreed = self.conns.iter().filter(|c| c.agreed.borrow().as_deref().is_some_and(|a| !a.is_empty())).count();
+        let wire = self.conns.iter().map(|c| c.packed.get().wire).sum();
+        let inflated = self.conns.iter().map(|c| c.packed.get().inflated).sum();
+        (agreed, opened, wire, inflated)
     }
 
     /// (bids, asks) as last pushed while a connection that has it lives, None when there is none fresh.
@@ -506,12 +542,22 @@ impl BookStream {
                 Ok(ws) => ws,
                 Err(error) => {
                     *c.error.borrow_mut() = clean_error(&error);
+                    if error.starts_with(REFUSED) {
+                        // (refused: no retry mends it soon — and Predict asks for none)
+                        crate::warn!("Predict 推送连接 {n} 握手被拒：{}", c.error.borrow());
+                        c.backoff.set(c.backoff.get().max(REFUSED_WAIT_S));
+                    }
                     self.pause(c.backoff.get()).await;
                     c.backoff.set((c.backoff.get() * 2.0).min(Self::BACKOFF.1));
                     continue;
                 }
             };
             let since = mono();
+            if ws.agreed.is_empty() && c.agreed.borrow().as_deref() != Some("") {
+                crate::warn!("Predict 推送连接 {n} 没有协商到压缩：Predict 从 12-14 22:00（北京时间）起拒绝这样的连接");
+            }
+            *c.agreed.borrow_mut() = Some(ws.agreed.clone());
+            c.packed.set(crate::ws::Packed::default());
             self.connected_anew(n);
             let why = self.session(n, ws).await;
             c.connected.set(false);
@@ -550,42 +596,47 @@ impl BookStream {
         let _ = self.stopping.wait_for(seconds).await;
     }
 
-    async fn sync(&self, n: usize, sink: &mut SplitSink<Ws, Message>) -> Result<(), String> {
+    async fn sync(&self, n: usize, ws: &mut Ws) -> Result<(), String> {
         let c = &self.conns[n];
         c.wake.clear();
         let wanted = self.wanted.borrow().clone();
         let add: Vec<String> = wanted.difference(&c.subscribed.borrow()).cloned().collect();
         for mid in add {
-            self.request(n, sink, "subscribe", &mid).await?;
+            self.request(n, ws, "subscribe", &mid).await?;
             c.subscribed.borrow_mut().insert(mid);
         }
         let drop: Vec<String> = c.subscribed.borrow().difference(&wanted).cloned().collect();
         for mid in drop {
-            self.request(n, sink, "unsubscribe", &mid).await?;
+            self.request(n, ws, "unsubscribe", &mid).await?;
             c.subscribed.borrow_mut().remove(&mid);
             self.forget(&mid);
         }
         Ok(())
     }
 
-    async fn request(&self, n: usize, sink: &mut SplitSink<Ws, Message>, method: &str, mid: &str) -> Result<(), String> {
+    async fn request(&self, n: usize, ws: &mut Ws, method: &str, mid: &str) -> Result<(), String> {
         let c = &self.conns[n];
         let id = c.request_id.get() + 1;
         c.request_id.set(id);
         c.pending.borrow_mut().insert(id, (method.to_string(), mid.to_string()));
         let text = json!({"method": method, "requestId": id, "params": [format!("{TOPIC}{mid}")]}).to_string();
-        sink.send(Message::text(text)).await.map_err(|e| clean_error(e.to_string()))
+        ws.send_text(&text).await.map_err(|e| clean_error(&e))
     }
 
-    async fn session(&self, n: usize, ws: Ws) -> String {
+    async fn session(&self, n: usize, mut ws: Ws) -> String {
         let c = &self.conns[n];
-        let (mut sink, mut source): (SplitSink<Ws, Message>, SplitStream<Ws>) = ws.split();
         let mut last_sync = mono();
         let mut ping_at = mono() + Self::PING_S;
         let mut pong_due: Option<f64> = None;
         let mut last_message = mono();
-        if let Err(e) = self.sync(n, &mut sink).await {
+        if let Err(e) = self.sync(n, &mut ws).await {
             return e;
+        }
+        enum Got {
+            Frame(Option<Result<Msg, String>>),
+            Wake,
+            Stop,
+            Tick,
         }
         let why = loop {
             if self.stopping.is_set() {
@@ -596,62 +647,78 @@ impl BookStream {
             let next_sync = last_sync + Self::SYNC_S - now;
             let next_ping = pong_due.unwrap_or(ping_at) - now;
             let wait = silent.min(next_sync).min(next_ping).max(0.0);
-            tokio::select! {
-                frame = source.next() => {
-                    let Some(frame) = frame else { break "连接结束".to_string() };
-                    let frame = match frame { Ok(f) => f, Err(e) => break clean_error(e.to_string()) };
-                    match frame {
-                        Message::Text(text) => {
-                            // (a data frame alone vouches for the books in hand: a pong says the line is up, not that the
-                            // server still pushes — Python's recv() sees data frames only)
-                            c.frames.set(c.frames.get() + 1);
-                            c.last_frame.set(mono());
-                            last_message = mono();
-                            if let Err(e) = self.handle(n, &mut sink, text.as_str()).await { break e; }
-                        }
-                        Message::Binary(bytes) => {
-                            c.frames.set(c.frames.get() + 1);
-                            c.last_frame.set(mono());
-                            last_message = mono();
-                            if let Ok(text) = std::str::from_utf8(&bytes) {
-                                if let Err(e) = self.handle(n, &mut sink, text).await { break e; }
-                            }
-                        }
-                        Message::Pong(_) => { pong_due = None; }
-                        Message::Ping(_) => {}
-                        Message::Close(_) => break "连接结束".to_string(),
-                        Message::Frame(_) => {}
+            // (the read may be given up when another branch wins: nothing read is lost — crate::ws)
+            let got = tokio::select! {
+                frame = ws.recv() => Got::Frame(frame),
+                _ = c.wake.wait() => Got::Wake,
+                _ = self.stopping.wait() => Got::Stop,
+                _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => Got::Tick,
+            };
+            match got {
+                Got::Frame(None) => break "连接结束".to_string(),
+                Got::Frame(Some(Err(e))) => break clean_error(&e),
+                Got::Frame(Some(Ok(Msg::Text(text)))) => {
+                    // (a data frame alone vouches for the books in hand: a pong says the line is up, not that the server
+                    // still pushes — Python's recv() sees data frames only)
+                    c.frames.set(c.frames.get() + 1);
+                    c.last_frame.set(mono());
+                    last_message = mono();
+                    c.packed.set(ws.packed);
+                    if let Err(e) = self.handle(n, &mut ws, &text).await {
+                        break e;
                     }
                 }
-                _ = c.wake.wait() => {
-                    if let Err(e) = self.sync(n, &mut sink).await { break e; }
+                Got::Frame(Some(Ok(Msg::Binary(bytes)))) => {
+                    c.frames.set(c.frames.get() + 1);
+                    c.last_frame.set(mono());
+                    last_message = mono();
+                    c.packed.set(ws.packed);
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        if let Err(e) = self.handle(n, &mut ws, text).await {
+                            break e;
+                        }
+                    }
+                }
+                Got::Frame(Some(Ok(Msg::Pong(_)))) => pong_due = None,
+                Got::Frame(Some(Ok(Msg::Ping(_)))) => {}
+                Got::Frame(Some(Ok(Msg::Close(code, words)))) => break closed_text(code, &words),
+                Got::Wake => {
+                    if let Err(e) = self.sync(n, &mut ws).await {
+                        break e;
+                    }
                     last_sync = mono();
                 }
-                _ = self.stopping.wait() => break String::new(),
-                _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {
+                Got::Stop => break String::new(),
+                Got::Tick => {
                     let now = mono();
                     if now - last_message >= Self::SILENT_S {
                         break format!("{:.0} 秒没有收到任何帧", Self::SILENT_S);
                     }
                     if let Some(due) = pong_due {
-                        if now >= due { break "keepalive ping timeout".to_string(); }
+                        if now >= due {
+                            break "keepalive ping timeout".to_string();
+                        }
                     } else if now >= ping_at {
-                        if let Err(e) = sink.send(Message::Ping(Vec::new().into())).await { break clean_error(e.to_string()); }
+                        if let Err(e) = ws.ping().await {
+                            break clean_error(&e);
+                        }
                         pong_due = Some(now + Self::PING_S);
                         ping_at = now + Self::PING_S;
                     }
                     if now - last_sync >= Self::SYNC_S {
-                        if let Err(e) = self.sync(n, &mut sink).await { break e; }
+                        if let Err(e) = self.sync(n, &mut ws).await {
+                            break e;
+                        }
                         last_sync = mono();
                     }
                 }
             }
         };
-        let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close()).await;
         why
     }
 
-    async fn handle(&self, n: usize, sink: &mut SplitSink<Ws, Message>, raw: &str) -> Result<(), String> {
+    async fn handle(&self, n: usize, ws: &mut Ws, raw: &str) -> Result<(), String> {
         let Ok(msg) = serde_json::from_str::<Value>(raw) else { return Ok(()) };
         let Some(obj) = msg.as_object() else { return Ok(()) };
         let c = &self.conns[n];
@@ -666,10 +733,15 @@ impl BookStream {
                 } else if topic == HEARTBEAT {
                     let echo =
                         json!({"method": "heartbeat", "data": obj.get("data").cloned().unwrap_or(Value::Null)}).to_string();
-                    sink.send(Message::text(echo)).await.map_err(|e| clean_error(e.to_string()))?;
+                    ws.send_text(&echo).await.map_err(|e| clean_error(&e))?;
                 }
             }
             Some("R") => {
+                let notice = notice_text(&msg);
+                if !notice.is_empty() && *c.notice.borrow() != notice {
+                    crate::warn!("Predict 推送连接 {n} 收到提醒：{notice}");
+                    *c.notice.borrow_mut() = notice;
+                }
                 let id = obj.get("requestId").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
                 if let Some(id) = id {
                     let found = c.pending.borrow_mut().remove(&id);
@@ -771,8 +843,13 @@ impl WalletFeed {
     }
 
     pub fn open(url: &str, headers: Vec<(String, String)>, jwt: &str) -> Rc<WalletFeed> {
+        WalletFeed::open_within(url, headers, jwt, WALLET_LIMITS)
+    }
+
+    /// open, the connection's time limits as given (s: the subscription's answer, a frame, a ping's answer).
+    pub fn open_within(url: &str, headers: Vec<(String, String)>, jwt: &str, limits: [f64; 3]) -> Rc<WalletFeed> {
         let feed = WalletFeed::detached("");
-        let task = tokio::task::spawn_local(WalletFeed::session(feed.clone(), url.to_string(), headers, jwt.to_string()));
+        let task = tokio::task::spawn_local(WalletFeed::session(feed.clone(), url.to_string(), headers, jwt.to_string(), limits));
         *feed.task.borrow_mut() = Some(task);
         feed
     }
@@ -796,40 +873,75 @@ impl WalletFeed {
         }
     }
 
-    async fn session(feed: Rc<WalletFeed>, url: String, headers: Vec<(String, String)>, jwt: String) {
-        // (whatever is said of this connection goes to the operator: the token is never in it)
-        let hide = |text: String| if jwt.is_empty() { text } else { text.replace(&jwt, "…") };
-        let ws = match ws_connect(&url, &headers).await {
+    async fn session(feed: Rc<WalletFeed>, url: String, headers: Vec<(String, String)>, jwt: String, limits: [f64; 3]) {
+        let [answer_s, silent_s, ping_s] = limits;
+        // (whatever is said of this connection goes to the operator: the token is never in it — taken out before the words
+        // are cut short, so no part of it is left either)
+        let hide = |text: &str| clean_error(&if jwt.is_empty() { text.to_string() } else { text.replace(&jwt, "…") });
+        let mut ws = match ws_connect(&url, &headers).await {
             Ok(ws) => ws,
             Err(error) => {
-                *feed.state.borrow_mut() = hide(format!("没连上：{}", clean_error(&error)));
+                *feed.state.borrow_mut() = format!("没连上：{}", hide(&error));
                 return;
             }
         };
-        let (mut sink, mut source): (SplitSink<Ws, Message>, SplitStream<Ws>) = ws.split();
         let topic = format!("{WALLET_TOPIC}{jwt}");
         let ask = json!({"method": "subscribe", "requestId": 1, "params": [topic]}).to_string();
-        let mut why = match sink.send(Message::text(ask)).await {
+        let mut why = match ws.send_text(&ask).await {
             Ok(()) => String::new(),
-            Err(e) => hide(format!("订阅没发出去：{}", clean_error(e.to_string()))),
+            Err(e) => format!("订阅没发出去：{}", hide(&e)),
         };
+        // a subscription unanswered, a line gone quiet (Predict's heartbeat comes every 15 s), a ping unanswered: the feed
+        // says so — never "still opening" for good, never "ok" over a dead line
+        let asked = mono();
+        let mut last_message = mono();
+        let mut ping_at = mono() + ping_s;
+        let mut pong_due: Option<f64> = None;
         while why.is_empty() {
-            let text = match source.next().await {
-                Some(Ok(Message::Text(text))) => text.as_str().to_string(),
-                Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
-                Some(Ok(Message::Close(_))) | None => break,
-                Some(Ok(_)) => continue,
-                Some(Err(e)) => {
-                    why = hide(format!("连接断了：{}", clean_error(e.to_string())));
+            let now = mono();
+            let mut wait = (last_message + silent_s - now).min(pong_due.unwrap_or(ping_at) - now);
+            if feed.state.borrow().is_empty() {
+                wait = wait.min(asked + answer_s - now);
+            }
+            let got = tokio::time::timeout(Duration::from_secs_f64(wait.max(0.0)), ws.recv()).await;
+            let text = match got {
+                Ok(Some(Ok(Msg::Text(text)))) => text,
+                Ok(Some(Ok(Msg::Binary(bytes)))) => String::from_utf8_lossy(&bytes).into_owned(),
+                Ok(Some(Ok(Msg::Pong(_)))) => {
+                    pong_due = None;
+                    continue;
+                }
+                Ok(Some(Ok(Msg::Ping(_)))) => continue,
+                Ok(Some(Ok(Msg::Close(..)))) | Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    why = format!("连接断了：{}", hide(&e));
                     break;
                 }
+                Err(_) => {
+                    let now = mono();
+                    if feed.state.borrow().is_empty() && now - asked >= answer_s {
+                        why = format!("订阅 {} 秒没有应答", crate::util::g(answer_s));
+                    } else if now - last_message >= silent_s {
+                        why = format!("{} 秒没有收到任何帧", crate::util::g(silent_s));
+                    } else if pong_due.is_some_and(|due| now >= due) {
+                        why = "keepalive ping timeout".into();
+                    } else if pong_due.is_none() && now >= ping_at {
+                        if let Err(e) = ws.ping().await {
+                            why = format!("连接断了：{}", hide(&e));
+                        }
+                        pong_due = Some(now + ping_s);
+                        ping_at = now + ping_s;
+                    }
+                    continue;
+                }
             };
+            last_message = mono();
             match wallet_frame(&text, &topic) {
                 WalletFrame::Subscribed => *feed.state.borrow_mut() = "ok".into(),
-                WalletFrame::Refused(said) => why = hide(format!("订阅被拒绝：{}", clean_error(&said))),
+                WalletFrame::Refused(said) => why = format!("订阅被拒绝：{}", hide(&said)),
                 WalletFrame::Heartbeat(echo) => {
-                    if let Err(e) = sink.send(Message::text(echo)).await {
-                        why = hide(format!("连接断了：{}", clean_error(e.to_string())));
+                    if let Err(e) = ws.send_text(&echo).await {
+                        why = format!("连接断了：{}", hide(&e));
                     }
                 }
                 WalletFrame::Event(data) => feed.events.borrow_mut().push((now_ms(), data)),
@@ -837,13 +949,205 @@ impl WalletFeed {
             }
         }
         *feed.state.borrow_mut() = if why.is_empty() { "连接断了".into() } else { why };
-        let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close()).await;
     }
 }
+
+/// The wallet events' connection: its subscription answered within 10 s, some frame within 45 s (Predict's heartbeat comes
+/// every 15 s), a ping every 20 s answered within as long.
+pub const WALLET_LIMITS: [f64; 3] = [10.0, 45.0, 20.0];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for Predict's WebSocket: each handshake answered ``answer`` (ACCEPT made right in it) — a refusal ends
+    /// there —, the subscription answered with ``notice`` on it (none when null), one book pushed: compressed when the
+    /// answer agreed to it. What each handshake offered is kept.
+    async fn stand_in(answer: String, notice: Value) -> (u16, Rc<RefCell<Vec<String>>>) {
+        use crate::ws::tests::{Deflater, frame, read_request, written};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let offered = Rc::new(RefCell::new(vec![]));
+        let kept = offered.clone();
+        tokio::task::spawn_local(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let asked = read_request(&mut tcp).await;
+                let said = |name: &str| asked.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").to_string();
+                kept.borrow_mut().push(said("Sec-WebSocket-Extensions: "));
+                let head = answer.replace("ACCEPT", &crate::ws::accept_of(&said("Sec-WebSocket-Key: ")));
+                tcp.write_all(head.as_bytes()).await.unwrap();
+                if !head.starts_with("HTTP/1.1 101") {
+                    continue;
+                }
+                let packed = head.contains("permessage-deflate");
+                let mut d = Deflater::new();
+                let ask: Value = serde_json::from_slice(&written(&mut tcp, 1).await[0].2).unwrap();
+                let mut reply = json!({"type": "R", "requestId": ask["requestId"], "success": true});
+                if !notice.is_null() {
+                    reply["notice"] = notice.clone();
+                }
+                let book = json!({"type": "M", "topic": ask["params"][0], "data": {"version": 1, "updateTimestampMs": now_ms(),
+                                  "asks": [[0.55, 10]], "bids": [[0.45, 5]]}});
+                for m in [reply, book] {
+                    let text = m.to_string();
+                    let f = if packed {
+                        frame(true, true, 0x1, &d.pack(text.as_bytes()))
+                    } else {
+                        frame(true, false, 0x1, text.as_bytes())
+                    };
+                    tcp.write_all(&f).await.unwrap();
+                }
+                // (held open until the stream lets go)
+                let mut rest = [0u8; 1024];
+                while matches!(tcp.read(&mut rest).await, Ok(n) if n > 0) {}
+            }
+        });
+        (port, offered)
+    }
+
+    #[test]
+    fn the_connections_offer_compression_read_compressed_books_and_keep_predict_s_notice() {
+        crate::tests::run(async {
+            let ok = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ACCEPT\r\n";
+            let watch = |port: u16| {
+                let s = Rc::new(BookStream::with_url("k", 1, &format!("ws://127.0.0.1:{port}/ws")));
+                s.want(&BTreeSet::from(["m1".to_string()]));
+                let task = tokio::task::spawn_local(s.clone().run());
+                (s, task)
+            };
+            async fn wait_for(done: impl Fn() -> bool) -> bool {
+                let began = mono();
+                while !done() && mono() - began < 5.0 {
+                    crate::sync::sleep(0.005).await;
+                }
+                done()
+            }
+            // compression agreed: the books read inflated; Predict's notice on the subscription's answer kept, in words
+            let notice = json!({"code": "compression_required", "message": "enable permessage-deflate", "requiredFromMs": 1_797_256_800_000i64});
+            let (port, offered) = stand_in(format!("{ok}Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"), notice).await;
+            let (s, task) = watch(port);
+            assert!(wait_for(|| s.books.borrow().contains_key("m1")).await);
+            let asks: Vec<String> = s.books.borrow()["m1"].asks.iter().map(|l| format!("{}×{}", l.0, l.1)).collect();
+            assert_eq!(asks, ["0.55×10"]);
+            assert_eq!(*offered.borrow(), ["permessage-deflate; client_max_window_bits"]);
+            assert_eq!(s.conns[0].agreed.borrow().as_deref(), Some("permessage-deflate"));
+            assert_eq!(s.conns[0].packed.get().messages, 2);
+            assert_eq!(*s.conns[0].notice.borrow(), "compression_required：enable permessage-deflate：自北京时间 12-14 22:00 起");
+            assert_eq!(s.compression().0..=s.compression().1, 1..=1);
+            assert_eq!(
+                s.compression_trouble().as_deref(),
+                Some("Predict 的提醒：compression_required：enable permessage-deflate：自北京时间 12-14 22:00 起")
+            );
+            s.stop();
+            task.await.unwrap();
+            // not agreed: the books read as they come, and said to be at risk
+            let (port, _) = stand_in(format!("{ok}\r\n"), Value::Null).await;
+            let (s, task) = watch(port);
+            assert!(wait_for(|| s.books.borrow().contains_key("m1")).await);
+            assert_eq!(s.conns[0].agreed.borrow().as_deref(), Some(""));
+            assert_eq!((s.compression().0, s.compression().1, s.conns[0].packed.get().messages), (0, 1, 0));
+            let trouble = s.compression_trouble().unwrap_or_default();
+            assert!(trouble.starts_with("1 条推送连接没有压缩（permessage-deflate）"), "{trouble}");
+            s.stop();
+            task.await.unwrap();
+            // refused (as Predict refuses a handshake with no compression from 12-14 22:00 on): said why, not asked again
+            // for REFUSED_WAIT_S at the least
+            let (port, offered) = stand_in("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".into(), Value::Null).await;
+            let (s, task) = watch(port);
+            assert!(wait_for(|| !s.conns[0].error.borrow().is_empty()).await);
+            assert_eq!(*s.conns[0].error.borrow(), "握手被拒：HTTP 400 Bad Request");
+            assert!(s.conns[0].backoff.get() >= REFUSED_WAIT_S);
+            crate::sync::sleep(0.3).await;
+            assert_eq!(offered.borrow().len(), 1);
+            assert!(s.conns[0].agreed.borrow().is_none() && s.compression_trouble().is_none());
+            s.stop();
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn the_wallet_s_feed_says_so_when_its_line_goes_unanswered_or_quiet() {
+        use crate::ws::tests::{frame, read_request, written};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::tests::run(async {
+            // (a server per case: "mute" answers no subscription; "quiet" answers it and says nothing more, though it
+            // answers pings; "deaf" answers it and sends heartbeats, but reads nothing — no ping answered)
+            async fn serve(how: &'static str) -> u16 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                tokio::task::spawn_local(async move {
+                    let (mut tcp, _) = listener.accept().await.unwrap();
+                    let asked = read_request(&mut tcp).await;
+                    let key = asked.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap_or("").to_string();
+                    let head = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                        crate::ws::accept_of(&key)
+                    );
+                    tcp.write_all(head.as_bytes()).await.unwrap();
+                    let _ = written(&mut tcp, 1).await;
+                    if how != "mute" {
+                        let yes = json!({"type": "R", "requestId": 1, "success": true}).to_string();
+                        tcp.write_all(&frame(true, false, 0x1, yes.as_bytes())).await.unwrap();
+                    }
+                    match how {
+                        "quiet" => {
+                            // (each ping answered)
+                            while let Some((_, op, data)) = written(&mut tcp, 1).await.pop() {
+                                if op == 0x9 && tcp.write_all(&frame(true, false, 0xA, &data)).await.is_err() {
+                                    break;
+                                }
+                                if op == 0x8 {
+                                    break;
+                                }
+                            }
+                        }
+                        "deaf" => loop {
+                            let beat = json!({"type": "M", "topic": "heartbeat", "data": 1}).to_string();
+                            if tcp.write_all(&frame(true, false, 0x1, beat.as_bytes())).await.is_err() {
+                                break;
+                            }
+                            crate::sync::sleep(0.05).await;
+                        },
+                        _ => {
+                            let mut rest = [0u8; 1024];
+                            while matches!(tcp.read(&mut rest).await, Ok(n) if n > 0) {}
+                        }
+                    }
+                });
+                port
+            }
+            async fn ends(how: &'static str, limits: [f64; 3]) -> String {
+                let feed = WalletFeed::open_within(&format!("ws://127.0.0.1:{}/ws", serve(how).await), vec![], "tok", limits);
+                let began = mono();
+                while (feed.state.borrow().is_empty() || feed.ok()) && mono() - began < 5.0 {
+                    crate::sync::sleep(0.01).await;
+                }
+                let said = feed.state.borrow().clone();
+                feed.close();
+                said
+            }
+            assert_eq!(ends("mute", [0.2, 45.0, 20.0]).await, "订阅 0.2 秒没有应答");
+            assert_eq!(ends("quiet", [10.0, 0.4, 0.1]).await, "0.4 秒没有收到任何帧");
+            assert_eq!(ends("deaf", [10.0, 45.0, 0.2]).await, "keepalive ping timeout");
+        });
+    }
+
+    #[test]
+    fn what_a_close_and_a_notice_say() {
+        assert_eq!(closed_text(None, ""), "连接结束");
+        assert_eq!(closed_text(Some(1001), ""), "连接结束（服务器关闭：1001）");
+        assert_eq!(closed_text(Some(4000), "compression required"), "连接结束（服务器关闭：4000 compression required）");
+        assert_eq!(notice_text(&json!({"type": "R", "success": true})), "");
+        assert_eq!(notice_text(&json!({"type": "R", "notice": null})), "");
+        assert_eq!(notice_text(&json!({"notice": "turn on compression"})), "turn on compression");
+        assert_eq!(notice_text(&json!({"notice": {"code": "compression_required"}})), "compression_required");
+        assert_eq!(
+            notice_text(&json!({"notice": {"code": "compression_required", "requiredFromMs": 1_797_256_800_000i64}})),
+            "compression_required：自北京时间 12-14 22:00 起"
+        );
+    }
 
     #[test]
     fn the_wallet_s_frames() {

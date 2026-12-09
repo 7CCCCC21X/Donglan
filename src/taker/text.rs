@@ -180,6 +180,17 @@ impl Taker {
         if self.first_ticks != 0 {
             parts.push(format!("推送当场处理 {} 次", self.first_ticks));
         }
+        let (agreed, opened, wire, inflated) = self.stream.compression();
+        if opened > 0 {
+            parts.push(format!(
+                "推送压缩：{agreed}/{opened} 条连接已协商{}",
+                if wire > 0 && inflated > 0 {
+                    format!("，盘口压到原来的 {:.0}%", wire as f64 * 100.0 / inflated as f64)
+                } else {
+                    String::new()
+                }
+            ));
+        }
         if let Some((firsts, behind, copies)) = self.stream.hedge() {
             let each: Vec<String> = firsts.iter().map(u64::to_string).collect();
             parts.push(format!(
@@ -380,6 +391,9 @@ impl Taker {
             );
         }
         let mut lines = vec![head];
+        if let Some(trouble) = self.stream.compression_trouble() {
+            lines.push(format!("⚠ {trouble}"));
+        }
         if s.mode == "on" {
             let why = self.block(0.0, None);
             if !why.is_empty() {

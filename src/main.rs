@@ -29,9 +29,9 @@ pub mod telegram;
 mod tests;
 pub mod util;
 pub mod wallet;
+pub mod ws;
 
 use config::{Config, Env, load_env_file};
-use futures_util::{SinkExt, StreamExt};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -405,19 +405,19 @@ pub(crate) async fn probe(config: Config, rounds: usize, base: &str, ws_url: &st
                 watched_out.set(true);
                 say.line(format!("推送连接失败：{}", clean_error(&e)))
             }
-            Ok(ws) => {
+            Ok(mut ws) => {
                 let open = (mono() - began) * 1000.0;
-                let (mut sink, mut source) = ws.split();
                 let mut pings = vec![];
                 let mut book_ms = None;
+                let mut notices: Vec<String> = vec![];
                 for _ in 0..5 {
                     let began = mono();
-                    if sink.send(tokio_tungstenite::tungstenite::Message::Ping(Vec::new().into())).await.is_err() {
+                    if ws.ping().await.is_err() {
                         break;
                     }
                     let pong = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        while let Some(Ok(frame)) = source.next().await {
-                            if matches!(frame, tokio_tungstenite::tungstenite::Message::Pong(_)) {
+                        while let Some(Ok(frame)) = ws.recv().await {
+                            if matches!(frame, crate::ws::Msg::Pong(_)) {
                                 return true;
                             }
                         }
@@ -433,12 +433,11 @@ pub(crate) async fn probe(config: Config, rounds: usize, base: &str, ws_url: &st
                 // every change of the watched books for push_seconds: its delay from Predict's own timestamp to here (the first
                 // book of a market is the book as it stands, not a change: not timed — as the service times its pushes)
                 if !watched.is_empty() {
-                    use tokio_tungstenite::tungstenite::Message;
                     let began = mono();
                     let mut subscribed = true;
                     for (i, mid) in watched.iter().enumerate() {
                         let ask = serde_json::json!({"method": "subscribe", "requestId": i + 1, "params": [format!("predictOrderbook/{mid}")]});
-                        subscribed &= sink.send(Message::text(ask.to_string())).await.is_ok();
+                        subscribed &= ws.send_text(&ask.to_string()).await.is_ok();
                     }
                     say.line(format!("看 {} 个 BTC 15 分钟盘口 {push_seconds:.0} 秒，量推送延迟…", watched.len()));
                     watching.set(true);
@@ -448,20 +447,25 @@ pub(crate) async fn probe(config: Config, rounds: usize, base: &str, ws_url: &st
                         if left <= 0.0 {
                             break;
                         }
-                        let Ok(Some(Ok(frame))) =
-                            tokio::time::timeout(std::time::Duration::from_secs_f64(left), source.next()).await
+                        let Ok(Some(Ok(frame))) = tokio::time::timeout(std::time::Duration::from_secs_f64(left), ws.recv()).await
                         else {
                             break;
                         };
-                        let Message::Text(text) = frame else { continue };
-                        let v: serde_json::Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+                        let crate::ws::Msg::Text(text) = frame else { continue };
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                        if v["type"] == "R" {
+                            let notice = stream::notice_text(&v);
+                            if !notice.is_empty() && !notices.contains(&notice) {
+                                notices.push(notice);
+                            }
+                        }
                         if v["type"] != "M" {
                             continue;
                         }
                         let topic = v["topic"].as_str().unwrap_or("");
                         if topic == stream::HEARTBEAT {
                             let echo = serde_json::json!({"method": "heartbeat", "data": v["data"].clone()});
-                            let _ = sink.send(Message::text(echo.to_string())).await;
+                            let _ = ws.send_text(&echo.to_string()).await;
                             continue;
                         }
                         let Some(mid) = topic.strip_prefix("predictOrderbook/") else { continue };
@@ -482,12 +486,16 @@ pub(crate) async fn probe(config: Config, rounds: usize, base: &str, ws_url: &st
                     }
                 }
                 watched_out.set(true);
-                let _ = sink.close().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws.close()).await;
                 say.line(format!(
-                    "推送连接：握手 {open:.0} ms｜ping 来回 {}{}",
+                    "推送连接：握手 {open:.0} ms｜ping 来回 {}{}｜{}",
                     spread(&pings),
-                    book_ms.map(|b| format!("｜订阅到第一份盘口 {b:.0} ms")).unwrap_or_default()
+                    book_ms.map(|b| format!("｜订阅到第一份盘口 {b:.0} ms")).unwrap_or_default(),
+                    compression_words(&ws.agreed, ws.packed)
                 ));
+                for notice in &notices {
+                    say.line(format!("Predict 的提醒：{notice}"));
+                }
                 say.line(match lags.len() {
                     0 => "推送延迟：没量到（盘口这段时间没变，或推送没连上）：换个时段再量".to_string(),
                     n if n < 5 => format!("推送延迟：盘口只变了 {n} 次，量不准（{}）：换个时段再量", delays(&lags)),
@@ -571,23 +579,33 @@ pub(crate) async fn probe(config: Config, rounds: usize, base: &str, ws_url: &st
     Probe { reads, lags, index: index.unwrap_or_default(), rest_ages, rest_ahead, push_ahead, limited: limited.get() }
 }
 
+/// A connection's compression in words: what it agreed to, and what the compressed messages came to.
+pub(crate) fn compression_words(agreed: &str, packed: crate::ws::Packed) -> String {
+    if agreed.is_empty() {
+        return "没有协商到压缩（permessage-deflate）：Predict 从 12-14 22:00（北京时间）起拒绝这样的连接".into();
+    }
+    if packed.messages == 0 {
+        return "压缩已协商（permessage-deflate）".into();
+    }
+    format!("压缩已协商（permessage-deflate），{} 条压缩消息 {} 字节→解压 {} 字节", packed.messages, packed.wire, packed.inflated)
+}
+
 /// The index the in-play rules buy on (Binance XAUUSDT markPrice, pushed every second) for ``seconds``: each push's delay from
 /// Binance's own event time to here. Err: why no connection was had.
 async fn index_delays(url: &str, seconds: f64) -> Result<Vec<f64>, String> {
-    use tokio_tungstenite::tungstenite::Message;
     let began = mono();
-    let mut ws = stream::ws_connect(url, &[]).await.map_err(|e| clean_error(&e))?;
+    let mut ws = crate::ws::connect(url, &[], false).await.map_err(|e| clean_error(&e))?;
     let mut lags = vec![];
     loop {
         let left = began + seconds - mono();
         if left <= 0.0 {
             break;
         }
-        let Ok(Some(Ok(frame))) = tokio::time::timeout(std::time::Duration::from_secs_f64(left), ws.next()).await else {
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(std::time::Duration::from_secs_f64(left), ws.recv()).await else {
             break;
         };
-        let Message::Text(text) = frame else { continue };
-        let v: serde_json::Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+        let crate::ws::Msg::Text(text) = frame else { continue };
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         let data = if v["data"].is_object() { &v["data"] } else { &v };
         let stamp = data["E"].as_f64().unwrap_or(0.0);
         if data["e"] == "markPriceUpdate" && stamp > 0.0 {
@@ -597,7 +615,7 @@ async fn index_delays(url: &str, seconds: f64) -> Result<Vec<f64>, String> {
             }
         }
     }
-    let _ = ws.close(None).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws.close()).await;
     Ok(lags)
 }
 

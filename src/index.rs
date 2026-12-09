@@ -5,18 +5,16 @@
 //! the push is late, and each window's start line is the close of the index's 1-minute candle that ends at the start
 //! (indexPriceKlines). An index is as fresh as its own event time (E), not its arrival.
 use crate::predict::dec_of;
-use crate::stream::ws_connect;
 use crate::sync::Event;
 use crate::util::{RemoteError, Res, as_i64, clean_error, mono, now_ms};
+use crate::ws::Msg;
 use futures_util::future::LocalBoxFuture;
-use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::protocol::Message;
 
 pub const CANDLE_GRACE_MS: i64 = 1_500;
 pub const TRADE_STALE_SHARE: f64 = 0.02;
@@ -258,7 +256,8 @@ impl IndexFeed {
                 let _ = self.stopping.wait_for(3.0).await;
                 continue;
             }
-            let ws = match ws_connect(&url, &[]).await {
+            // (Binance: no compression asked for — a frame is read the moment it lands)
+            let mut ws = match crate::ws::connect(&url, &[], false).await {
                 Ok(ws) => ws,
                 Err(error) => {
                     *self.error.borrow_mut() = format!("币安推送连不上：{}", clean_error(&error));
@@ -270,26 +269,25 @@ impl IndexFeed {
             let began = mono();
             self.connected.set(true);
             self.error.borrow_mut().clear();
-            let (mut sink, mut source) = ws.split();
             let why: String = loop {
                 if self.stopping.is_set() || !self.wanted() {
                     break String::new();
                 }
                 let frame = tokio::select! {
-                    f = tokio::time::timeout(Duration::from_secs(30), source.next()) => f,
+                    f = tokio::time::timeout(Duration::from_secs(30), ws.recv()) => f,
                     _ = self.stopping.wait() => break String::new(),
                 };
                 match frame {
                     Err(_) => break "TimeoutError".into(),
                     Ok(None) => break "连接结束".into(),
-                    Ok(Some(Err(e))) => break clean_error(e.to_string()),
-                    Ok(Some(Ok(Message::Text(text)))) => self.take(text.as_str()),
-                    Ok(Some(Ok(Message::Close(_)))) => break "连接结束".into(),
+                    Ok(Some(Err(e))) => break clean_error(&e),
+                    Ok(Some(Ok(Msg::Text(text)))) => self.take(&text),
+                    Ok(Some(Ok(Msg::Close(code, words)))) => break crate::stream::closed_text(code, &words),
                     Ok(Some(Ok(_))) => {}
                 }
             };
             self.connected.set(false);
-            let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), ws.close()).await;
             if !why.is_empty() {
                 *self.error.borrow_mut() = format!("币安推送断开：{why}");
                 crate::warn!("{}", self.error.borrow());

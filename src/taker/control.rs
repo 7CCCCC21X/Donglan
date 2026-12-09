@@ -689,10 +689,12 @@ pub async fn self_check(me: &Me) -> String {
         if t.stream.connected() && t.stream.alive() {
             let mut lags: Vec<f64> = t.stream.lags.borrow().iter().map(|x| *x as f64).collect();
             let lag = median(&mut lags);
+            let (agreed, opened, _, _) = t.stream.compression();
             r.ok(format!(
-                "推送：已连接（共连接过 {} 次）{}",
+                "推送：已连接（共连接过 {} 次）{}{}",
                 t.stream.connects(),
-                lag.map(|l| format!("，推送延迟中位 {l:.0} ms")).unwrap_or_default()
+                lag.map(|l| format!("，推送延迟中位 {l:.0} ms")).unwrap_or_default(),
+                if opened > 0 && agreed == opened { "，压缩已协商（permessage-deflate）" } else { "" }
             ));
         } else {
             let error = t.stream.error();
@@ -706,6 +708,9 @@ pub async fn self_check(me: &Me) -> String {
         }
     } else if s.mode != "off" {
         r.warn("推送：还没有已发布的规则场次要订阅（场次在开场前约 24 小时发布）");
+    }
+    if let Some(trouble) = t.stream.compression_trouble() {
+        r.warn(trouble);
     }
     if let Some(tg) = &t.telegram {
         let (fine, text) = tg.health();
@@ -1477,6 +1482,7 @@ impl Taker {
         let wait = s.fast_in(now);
         let floor = self.loss_floor();
         let mut stream_lags: Vec<f64> = self.stream.lags.borrow().iter().map(|x| *x as f64).collect();
+        let packed_conns = self.stream.compression();
         let mut connect: Vec<f64> = net.connect.iter().copied().collect();
         let lag_max = lags.iter().copied().reduce(f64::max).map(|m| jf(round_to(m, 1))).unwrap_or(Value::Null);
         json!({
@@ -1493,7 +1499,9 @@ impl Taker {
                 "signed_in": self.api.usable(),
             },
             "stream": {"connected": self.stream.connected(), "alive": self.stream.alive(), "error": self.stream.error(),
-                       "connects": self.stream.connects(), "lag_ms": mid(&mut stream_lags), "wanted": self.stream.wanted.borrow().len()},
+                       "connects": self.stream.connects(), "lag_ms": mid(&mut stream_lags), "wanted": self.stream.wanted.borrow().len(),
+                       "compressed": {"agreed": packed_conns.0, "opened": packed_conns.1},
+                       "compression_trouble": self.stream.compression_trouble()},
             "index": match &self.index {
                 Some(i) if self.index_wanted() => json!({"connected": i.connected.get(), "error": *i.error.borrow(), "pushes": i.pushes.get()}),
                 _ => Value::Null,
