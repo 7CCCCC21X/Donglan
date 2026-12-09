@@ -484,11 +484,31 @@ pub fn recordings(dir: &Path) -> Vec<Found> {
 pub fn read_text(path: &Path) -> Vec<(String, Value)> {
     let all = std::fs::read(path).unwrap_or_default();
     let all = String::from_utf8_lossy(&all);
-    all.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object).map(|v| (l.to_string(), v))).collect()
+    all.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object).map(|v| (l.to_string(), v)))
+        .collect()
 }
 
+/// … as parsed only, line by line (the text neither kept nor read whole: a timeline needs only what the lines say, and a
+/// recording's lines take a few times their size once parsed). The same lines as read_text: a line ends at its '\n', and a
+/// character cut short there is one no other line shares.
 pub fn read(path: &Path) -> Vec<Value> {
-    read_text(path).into_iter().map(|(_, v)| v).collect()
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    std::io::BufReader::new(file)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str::<Value>(&String::from_utf8_lossy(&l)).ok().filter(Value::is_object))
+        .collect()
+}
+
+/// The first and the last time a recording's lines carry.
+fn span<'a>(lines: impl Iterator<Item = &'a Value> + Clone) -> (i64, i64) {
+    let first = lines.clone().map(|v| int(v, "t")).filter(|t| *t > 0).min().unwrap_or(0);
+    let last = lines.map(|v| int(v, "t")).max().unwrap_or(0);
+    (first, last)
 }
 
 /// A recording as a command to tap in a chat (Telegram makes a link of /replay_1209_0630_gold): its start in Beijing time,
@@ -706,18 +726,19 @@ pub fn run_as(dir: Option<&Path>, args: &[String], chat: bool) -> (i32, String) 
     }
     let mut out = String::new();
     for (n, f) in picked.iter().enumerate() {
-        let texts = read_text(&f.path);
         let mut o = opts.clone();
-        let first = texts.iter().map(|(_, v)| int(v, "t")).filter(|t| *t > 0).min().unwrap_or(0);
-        let last = texts.iter().map(|(_, v)| int(v, "t")).max().unwrap_or(0);
-        o.at = at.map(|c| at_of(&f.head, c, first, last));
         if opts.raw {
+            let texts = read_text(&f.path);
+            let (first, last) = span(texts.iter().map(|(_, v)| v));
+            o.at = at.map(|c| at_of(&f.head, c, first, last));
             out.push_str(&raw(&texts, &o));
         } else {
+            let lines = read(&f.path);
+            let (first, last) = span(lines.iter());
+            o.at = at.map(|c| at_of(&f.head, c, first, last));
             if n > 0 {
                 out.push('\n');
             }
-            let lines: Vec<Value> = texts.into_iter().map(|(_, v)| v).collect();
             out.push_str(&timeline(&lines, &o));
         }
     }

@@ -1099,4 +1099,72 @@ pub(crate) mod tests {
         // (RFC 6455 1.3: the key "dGhlIHNhbXBsZSBub25jZQ==" is answered "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
         assert_eq!(accept_of("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     }
+
+    /// How long one book takes to come out of the connection — its frame read, inflated or not — beside the parse of its JSON
+    /// that follows it either way: `cargo test --release bench_a_book_s_way_in -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_a_book_s_way_in() {
+        block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let n = 3_000usize;
+            // (books as Predict pushes them: 15 levels a side, every one another)
+            let books: Vec<String> = (0..n)
+                .map(|k| {
+                    let side = |base: f64, step: f64| -> Vec<serde_json::Value> {
+                        (0..15)
+                            .map(|i| {
+                                serde_json::json!([
+                                    ((base + step * i as f64) * 100.0).round() / 100.0,
+                                    10.0 + ((k * 7 + i * 13) % 97) as f64 / 10.0
+                                ])
+                            })
+                            .collect()
+                    };
+                    serde_json::json!({"type": "M", "topic": "predictOrderbook/77001", "data": {"marketId": 77001,
+                        "bids": side(0.48, -0.01), "asks": side(0.51, 0.01), "updateTimestampMs": 1_765_215_007_801u64 + k as u64,
+                        "version": 100_000 + k}})
+                    .to_string()
+                })
+                .collect();
+            for agreed in ["", "permessage-deflate"] {
+                let (mut ws, mut server) = pair(agreed);
+                let mut deflater = Deflater::new();
+                let mut wire = 0usize;
+                let mut frames = Vec::new();
+                for b in &books {
+                    let f = if agreed.is_empty() {
+                        frame(true, false, 0x1, b.as_bytes())
+                    } else {
+                        frame(true, true, 0x1, &deflater.pack(b.as_bytes()))
+                    };
+                    wire += f.len();
+                    frames.extend_from_slice(&f);
+                }
+                server.write_all(&frames).await.unwrap();
+                let began = std::time::Instant::now();
+                let mut texts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match ws.recv().await {
+                        Some(Ok(Msg::Text(t))) => texts.push(t),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                let recv = began.elapsed().as_secs_f64() / n as f64 * 1e6;
+                let began = std::time::Instant::now();
+                for t in &texts {
+                    std::hint::black_box(serde_json::from_str::<serde_json::Value>(t).unwrap());
+                }
+                let parse = began.elapsed().as_secs_f64() / n as f64 * 1e6;
+                eprintln!(
+                    "{:<20} {:>6.1} µs a book out of the connection, {:>5.1} µs its JSON parsed ({} bytes a book on the wire, {} as text)",
+                    if agreed.is_empty() { "no compression" } else { agreed },
+                    recv,
+                    parse,
+                    wire / n,
+                    books[0].len()
+                );
+            }
+        });
+    }
 }

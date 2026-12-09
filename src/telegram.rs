@@ -20,6 +20,11 @@ use std::rc::Rc;
 pub const API: &str = "https://api.telegram.org";
 pub const LIMIT: usize = 3900;
 pub const CONFIRM_S: i64 = 60;
+/// whoever is not the admin is answered (their /id, that the bot is the admin's) this far apart at the most, all of them
+/// together (s): many never fill the queue the alarms wait in, nor hold them up
+pub const STRANGER_GAP_S: f64 = 10.0;
+/// the distinct users not the admin kept count of (since the start), for the self-check
+pub const STRANGERS_KEPT: usize = 16;
 pub const COMMANDS: [(&str, &str); 12] = [
     ("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘、回放）"),
     ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值）"),
@@ -159,11 +164,12 @@ pub fn chunks(text: &str, limit: usize) -> Vec<String> {
         }
         let line: String = line.iter().collect();
         let n = line.chars().count();
-        if part_len + n + 1 > limit {
-            out.push(std::mem::replace(&mut part, line));
-            part_len = n;
-        } else if part.is_empty() {
+        // (a part begun with the line when there is none — never an empty one sent ahead of a line of the limit's length)
+        if part.is_empty() {
             part = line;
+            part_len = n;
+        } else if part_len + n + 1 > limit {
+            out.push(std::mem::replace(&mut part, line));
             part_len = n;
         } else {
             part.push('\n');
@@ -208,6 +214,10 @@ pub struct Telegram {
     /// The last command from someone not ADMIN_USER_ID (their user id, the command); whether the admin's own came since.
     pub stranger: RefCell<Option<(i64, String)>>,
     pub admin_seen: Cell<bool>,
+    /// the users not the admin who sent a command since the start (STRANGERS_KEPT at the most), and when one was last answered
+    /// (mono s)
+    pub strangers: RefCell<std::collections::BTreeSet<i64>>,
+    stranger_told: Cell<f64>,
     logged: RefCell<String>,
     /// the confirm cards whose ✅ was pressed (chat, message, the card's own time and command): a card's yes runs its command
     /// once, however often it is tapped (the menu's message shows a new card, with its own time, for the next one)
@@ -252,6 +262,8 @@ impl Telegram {
             webhook: RefCell::new(String::new()),
             stranger: RefCell::new(None),
             admin_seen: Cell::new(false),
+            strangers: RefCell::new(Default::default()),
+            stranger_told: Cell::new(f64::NEG_INFINITY),
             logged: RefCell::new(String::new()),
             used_yes: RefCell::new(VecDeque::new()),
             started_s: Cell::new(crate::util::now_ms() / 1000),
@@ -446,6 +458,17 @@ impl Telegram {
             );
         }
         if let Some((user, command)) = self.stranger.borrow().clone() {
+            let many = self.strangers.borrow().len();
+            if !self.admin_seen.get() && many > 1 {
+                // (not one of them named: anyone may write to the bot, and the last of many is no more likely the admin)
+                return (
+                    false,
+                    format!(
+                        "Telegram：有 {many} 个不是 ADMIN_USER_ID（{}）的用户发过命令，管理员自己还没发过：给机器人发 /id，看回的用户 ID 和 ADMIN_USER_ID 是否一样（bash deploy/gcp/rt.sh edit 改）{notes}",
+                        self.admin
+                    ),
+                );
+            }
             if !self.admin_seen.get() {
                 return (
                     false,
@@ -457,6 +480,16 @@ impl Telegram {
             }
         }
         (failed == 0, format!("Telegram：机器人 {bot} 在收命令（管理员 {}；发 /menu 出按钮菜单）{notes}", self.admin))
+    }
+
+    /// Whether someone not the admin may be answered now: STRANGER_GAP_S since the last of them was, whoever they were.
+    fn stranger_may_be_told(&self) -> bool {
+        let now = mono();
+        if now - self.stranger_told.get() < STRANGER_GAP_S {
+            return false;
+        }
+        self.stranger_told.set(now);
+        true
     }
 
     /// The commands' polling failed: kept for the self-check, logged when it changed.
@@ -647,17 +680,26 @@ impl Telegram {
             }
             return;
         }
+        let admin = self.admin != 0 && user == self.admin;
         if command == "/id" {
+            if !admin && !self.stranger_may_be_told() {
+                return;
+            }
             let shown = if thread != 0 { format!("{chat}:{thread}") } else { chat.to_string() };
             self.reply(&format!("你的用户 ID：{user}\n这个聊天：{shown}"), (chat, thread));
             return;
         }
-        if self.admin == 0 || user != self.admin {
+        if !admin {
             // someone not the admin: kept for the self-check; in a private chat told their own id (a wrong ADMIN_USER_ID found
             // at once, by whoever it is)
             crate::info!("Telegram：用户 {user} 发了 {command}，不是 ADMIN_USER_ID（{}），不理", self.admin);
             *self.stranger.borrow_mut() = Some((user, command.clone()));
-            if chat == user {
+            let mut strangers = self.strangers.borrow_mut();
+            if strangers.len() < STRANGERS_KEPT {
+                strangers.insert(user);
+            }
+            drop(strangers);
+            if chat == user && self.stranger_may_be_told() {
                 self.reply(
                     &format!("这个机器人只听管理员的命令。你的用户 ID 是 {user}：要是你就是管理员，把设置里的 ADMIN_USER_ID 改成它（bash deploy/gcp/rt.sh edit）"),
                     (chat, thread),
@@ -834,6 +876,11 @@ mod tests {
         let text = format!("{}\n{}\n{}", "a".repeat(10), "b".repeat(10), "c".repeat(25));
         assert_eq!(chunks(&text, 22), vec!["a".repeat(10) + "\n" + &"b".repeat(10), "c".repeat(22), "c".repeat(3)]);
         assert_eq!(chunks("", 10), vec![String::new()]);
+        // a line of the limit's length: a part of its own, no empty one before it — first, after a long one cut, after others
+        assert_eq!(chunks(&"d".repeat(10), 10), vec!["d".repeat(10)]);
+        assert_eq!(chunks(&"e".repeat(20), 10), vec!["e".repeat(10), "e".repeat(10)]);
+        assert_eq!(chunks(&format!("ab\n{}", "f".repeat(10)), 10), vec!["ab".to_string(), "f".repeat(10)]);
+        assert!(chunks(&format!("{}\n{}\nx", "g".repeat(10), "h".repeat(25)), 10).iter().all(|c| !c.is_empty()));
         assert_eq!(chunks("x\ny", 10), vec!["x\ny".to_string()]);
     }
 

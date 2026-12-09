@@ -29,7 +29,9 @@ loaded() { "$NFT" list table "${TABLE[@]}" >/dev/null 2>&1; }
 case "${1:-}" in
   arm)
     if ! command -v "$NFT" >/dev/null 2>&1; then
-      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq nftables >/dev/null 2>&1 \
+      # (the package lists as the machine has them first; read again when they do not have it — a new machine's may be none)
+      apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 "$@" >/dev/null 2>&1; }
+      apt_get install -y -qq nftables || { apt_get update -qq && apt_get install -y -qq nftables; } \
         || { echo "❌ 装不上 nftables：机器防火墙没加（Google Cloud 的防火墙照旧）"; exit 1; }
     fi
     install -d -m 750 "$FW_DIR"

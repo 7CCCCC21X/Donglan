@@ -7,7 +7,8 @@
 use super::control::SPEED_CLEAR_MS;
 use super::look::{Placed, sent_or_not};
 use super::*;
-use crate::predict::{FINAL_STATUSES, Gate, MarketInfo, Pacer, delay_fields, order_execution, order_hash_of, outcome_for_side};
+use crate::predict::outcome_for_side;
+use crate::predict::{FINAL_STATUSES, Gate, MarketInfo, Pacer, book_up_first, delay_fields, order_execution, order_hash_of};
 use crate::predict::{parse_market, wei_units};
 use crate::stream::WalletFeed;
 use crate::util::{bj, brief_error, g, py_str, stamp_ms, truthy};
@@ -849,16 +850,37 @@ async fn withdraw_open(ctx: &Ctx, orders: &[Obj]) -> (String, bool) {
 pub fn matched(order: &Obj) -> bool {
     order.sv("final") == "FILLED"
         || order.f("filled") > 0.0
-        || order.arr("events").iter().any(|e| e.sv("type").starts_with("orderTransaction") || e.sv("type") == "orderMarketMatchPlan")
+        || order
+            .arr("events")
+            .iter()
+            .any(|e| e.sv("type").starts_with("orderTransaction") || e.sv("type") == "orderMarketMatchPlan")
+}
+
+/// Why a step stopped: its order could not be made.
+fn unmade(e: String) -> String {
+    format!("测试单做不出来（{e}）")
+}
+
+/// Why ten cent orders must not go now ("" when they may): the book read again, as before the first — a market that fell to
+/// a cent since (half a minute is enough in a crash) would fill every one of them.
+async fn book_moved(ctx: &Ctx) -> String {
+    match ctx.api.orderbook(&ctx.info.market_id).await {
+        Ok((_, asks)) => match asks.first().map(|l| crate::rules::dec_f64(l.0)) {
+            Some(ask) if ask >= TRIAL_MIN_ASK => String::new(),
+            Some(ask) => format!("盘口变了：涨的最低卖价降到 {}¢，离 {}¢ 的测试单太近", g(ask * 100.0), g(TRIAL_CENT * 100.0)),
+            None => "盘口变了：上面没有卖单了".into(),
+        },
+        Err(e) => format!("发测试单前读不到盘口（{}）", brief_error(&scrub(&clean(&e)), 60)),
+    }
 }
 
 /// Step A: one cent order, followed.
 async fn step_one(ctx: &Ctx) -> Result<Obj, String> {
     budget_wait(&ctx.api, TRIAL_BUDGET_WAIT_S).await;
-    let (body, hash) = ctx.order(TRIAL_CENT, TRIAL_SHARES, false)?;
+    let (body, hash) = ctx.order(TRIAL_CENT, TRIAL_SHARES, false).map_err(unmade)?;
     let mut order = send(&ctx.me, &ctx.api, &ctx.pace, body, &hash).await;
     let mut step = crate::obj! {"kind" => "one", "skip" => false, "reads" => json!([]), "lists" => json!([]), "fields" => "",
-                                "withdrawn" => "", "resting" => false};
+    "withdrawn" => "", "resting" => false};
     if matches!(order.sv("result"), "ok" | "lost") {
         let (reads, lists, fields) = follow(ctx, &mut order, true).await;
         order.insert("events".into(), ctx.events(&order));
@@ -877,12 +899,16 @@ async fn step_one(ctx: &Ctx) -> Result<Obj, String> {
 /// TRIAL_SETTLE_MS after the last of them.
 async fn step_burst(ctx: &Ctx, skip: bool) -> Result<Obj, String> {
     budget_wait(&ctx.api, TRIAL_BUDGET_WAIT_S).await;
+    let moved = book_moved(ctx).await;
+    if !moved.is_empty() {
+        return Err(moved);
+    }
     let begin = ctx.pace.ms();
     let slots: Rc<RefCell<Vec<Option<Obj>>>> = Rc::new(RefCell::new(vec![None; TRIAL_BURST]));
     let mut tasks = vec![];
     for k in 0..TRIAL_BURST {
         ctx.pace.until(begin + k as i64 * TRIAL_GAP_MS).await;
-        let (body, hash) = ctx.order(TRIAL_CENT, TRIAL_SHARES, skip)?;
+        let (body, hash) = ctx.order(TRIAL_CENT, TRIAL_SHARES, skip).map_err(unmade)?;
         let (me, api, pace, slots) = (ctx.me.clone(), ctx.api.clone(), ctx.pace.clone(), slots.clone());
         tasks.extend(crate::sync::start_now(async move {
             let order = send(&me, &api, &pace, body, &hash).await;
@@ -933,7 +959,7 @@ async fn step_buy(ctx: &Ctx) -> Result<Obj, String> {
     step.insert("cap".into(), json!(cap));
     step.insert("ask".into(), json!(ask));
     step.insert("shares".into(), jf(shares));
-    let (body, hash) = ctx.order(cap as f64 / 100.0, shares, false)?;
+    let (body, hash) = ctx.order(cap as f64 / 100.0, shares, false).map_err(unmade)?;
     let mut order = send(&ctx.me, &ctx.api, &ctx.pace, body, &hash).await;
     if matches!(order.sv("result"), "ok" | "lost") {
         let (reads, _, fields) = follow(ctx, &mut order, false).await;
@@ -1100,9 +1126,15 @@ async fn run_trial(me: &Me, buy: bool) -> String {
     if market.s("tradingStatus").to_uppercase() != "OPEN" {
         return format!("❌ 这个市场的撮合没开启（{}），稍后再发 /trial", plain(&market.s("tradingStatus")));
     }
+    // (the book read below is quoted for the first outcome: Up's only when Up is listed first)
+    if !book_up_first(&market) {
+        return format!("❌ 这个市场把“跌”列在第一个结果：盘口方向未确认，不做{TRIAL_NAME}");
+    }
     let info = parse_market(&market, fee);
     let (outcome, assumed) = outcome_for_side("up", &info.outcomes);
-    let (Some(outcome), true) = (outcome, assumed.is_empty()) else { return "❌ 认不出这个市场里“涨”的代币".into() };
+    let (Some(outcome), true) = (outcome, assumed.is_empty()) else {
+        return "❌ 认不出这个市场里“涨”的代币".into();
+    };
     let (bids, asks) = match api.orderbook(&info.market_id).await {
         Ok(book) => book,
         Err(e) => return format!("❌ 读不到盘口：{}", clean(&e)),
@@ -1118,6 +1150,14 @@ async fn run_trial(me: &Me, buy: bool) -> String {
         );
     }
     let need = if buy { TRIAL_BUY_USD } else { TRIAL_USD };
+    // (the balance is kept read while trading is on; paper and off read none: read now, an old one again)
+    let stale = {
+        let t = me.borrow();
+        t.settings.mode != "on" && (t.usdt.is_none() || super::flow::balance_due(&t, t.now(), BALANCE_IDLE_MS))
+    };
+    if stale {
+        super::flow::refresh_balance(me).await;
+    }
     let usd = match me.borrow().usd(None) {
         Some(usd) => usd,
         None => return "❌ 还没读到账户余额，稍后再发 /trial".into(),
@@ -1173,7 +1213,7 @@ async fn run_trial(me: &Me, buy: bool) -> String {
         let step = match step {
             Ok(step) => step,
             Err(e) => {
-                stopped = format!("测试单做不出来（{e}）");
+                stopped = e;
                 break;
             }
         };
@@ -1210,6 +1250,9 @@ async fn run_trial(me: &Me, buy: bool) -> String {
         }
     }
     drop(open);
+    if steps.iter().any(|s| s.arr("orders").iter().filter_map(Value::as_object).any(matched)) {
+        me.borrow_mut().balance_ms = 0; // (the balance read again at once: the trial spent some of it)
+    }
     found.insert("steps".into(), json!(steps));
     found.insert("stopped".into(), json!(stopped));
     let lines = trial_report(&Value::Object(found.clone()));

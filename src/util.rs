@@ -295,12 +295,14 @@ fn redact_with(text: &str, urls: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        // https?://\S+
+        // (https?|wss?)://\S+
         let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
         let scheme = if rest.starts_with("https://") {
             8
-        } else if rest.starts_with("http://") {
-            7
+        } else if rest.starts_with("http://") || rest.starts_with("wss://") {
+            rest.find("://").map_or(0, |at| at + 3)
+        } else if rest.starts_with("ws://") {
+            5
         } else {
             0
         };
@@ -333,8 +335,10 @@ fn redact_with(text: &str, urls: bool) -> String {
             i = j;
             continue;
         }
-        // \b\d{5,}:[A-Za-z0-9_-]{15,}\b
-        if chars[i].is_ascii_digit() && (i == 0 || !is_word(chars[i - 1])) {
+        // \b\d{5,}:[A-Za-z0-9_-]{15,}\b — and one right after "bot" (a token in a Telegram path with no scheme before it:
+        // /bot<digits>:<secret>/sendMessage)
+        let after_bot = i >= 3 && chars[i - 3..i] == ['b', 'o', 't'];
+        if chars[i].is_ascii_digit() && (i == 0 || !is_word(chars[i - 1]) || after_bot) {
             let mut j = i;
             while j < chars.len() && chars[j].is_ascii_digit() {
                 j += 1;
@@ -373,7 +377,7 @@ pub fn clean_error(text: impl fmt::Display) -> String {
 
 /// Whether a text may hold what redact() takes out: a URL, or five digits and a colon (a bot token's head).
 fn may_hold_secret(text: &str) -> bool {
-    if text.contains("http://") || text.contains("https://") {
+    if text.contains("http://") || text.contains("https://") || text.contains("ws://") || text.contains("wss://") {
         return true;
     }
     let b = text.as_bytes();
@@ -773,7 +777,20 @@ mod tests {
         assert_eq!(clean_error_keep("https://user:pw@rpc.example/"), "[URL]");
         assert_eq!(clean_error_keep("https://rpc.example/?apikey=abc"), "[URL]");
         assert_eq!(clean_error_keep("状态：http://0.0.0.0:8080/status"), "状态：http://0.0.0.0:8080/status");
-        assert_eq!(clean_error_keep("http://localhost:8080/status 和 https://api.predict.fun/"), "http://localhost:8080/status 和 https://api.predict.fun/");
+        assert_eq!(
+            clean_error_keep("http://localhost:8080/status 和 https://api.predict.fun/"),
+            "http://localhost:8080/status 和 https://api.predict.fun/"
+        );
+        // a Telegram path with no scheme before it; a WebSocket address as any other
+        assert_eq!(
+            clean_error("POST /bot1234567:ABCDEFGHIJKLMNOPQRS/sendMessage 失败"),
+            "POST /bot[TOKEN REDACTED]/sendMessage 失败"
+        );
+        assert_eq!(clean_error("robot12345 here"), "robot12345 here");
+        assert_eq!(clean_error("wss://ws.example/ws?token=abc 断了"), "[URL] 断了");
+        assert_eq!(clean_error_keep("wss://ws.predict.fun/ws"), "wss://ws.predict.fun/[…]"); // (as an https one: to its host)
+        assert_eq!(clean_error_keep("wss://ws.predict.fun/"), "wss://ws.predict.fun/");
+        assert_eq!(clean_error_keep("ws://node.example:8546/v2/SUPER_SECRET_KEY"), "ws://node.example:8546/[…]");
     }
 
     #[test]

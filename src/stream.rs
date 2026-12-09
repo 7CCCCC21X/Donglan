@@ -423,7 +423,7 @@ impl BookStream {
         // the book in hand again, but it was in hand earlier within its stamp too (back to what it was within a millisecond):
         // which of the two this connection brings cannot be told — it is not counted among those that brought the book in
         // hand (what it brings next is judged by the clock)
-        let twice = same && stamp > 0 && stamp == in_hand && self.replaced_within(mid, stamp, Book::digest(&bids, &asks));
+        let twice = same && stamp > 0 && stamp == in_hand && self.replaced_within(mid, stamp, || Book::digest(&bids, &asks));
         if by_version || by_clock {
             self.clock_arrival(n, mid, stamp, sight.version, false);
             if let Some(recorder) = self.recorder.borrow().clone() {
@@ -488,12 +488,13 @@ impl BookStream {
         if stamp <= 0 || stamp > in_hand || in_hand > wall + AHEAD_MS {
             return false;
         }
-        stamp < in_hand || (!same && self.replaced_within(mid, stamp, digest()))
+        stamp < in_hand || (!same && self.replaced_within(mid, stamp, digest))
     }
 
-    /// Whether a book of ``digest`` was in hand within ``stamp`` and replaced since.
-    fn replaced_within(&self, mid: &str, stamp: i64, digest: u64) -> bool {
-        self.replaced.borrow().get(mid).is_some_and(|(at, gone)| *at == stamp && gone.contains(&digest))
+    /// Whether a book of ``digest`` was in hand within ``stamp`` and replaced since. (The digest worked out only when a book
+    /// was: the other connections' copies of the book in hand — two of every three frames — pass with a look-up.)
+    fn replaced_within(&self, mid: &str, stamp: i64, digest: impl Fn() -> u64) -> bool {
+        self.replaced.borrow().get(mid).is_some_and(|(at, gone)| *at == stamp && gone.contains(&digest()))
     }
 
     /// The book in hand (``old``) about to be replaced by another Predict stamped ``stamp``: remembered when the two share

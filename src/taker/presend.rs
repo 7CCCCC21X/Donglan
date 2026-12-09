@@ -370,6 +370,15 @@ impl Taker {
         let info = parse_market(b.market.as_ref()?, self.config.fee_bps);
         let (outcome, assumed) = outcome_for_side(rule.side, &info.outcomes);
         let outcome = outcome.filter(|_| assumed.is_empty())?;
+        // (the exchange's allowance as last read — none read yet: sent, the real order's way reads it): one known short
+        // never sends orders Predict refuses
+        let exchange = crate::wallet::exchange_key(info.neg_risk, info.yield_bearing);
+        if self.allowance.get(exchange).is_some_and(|(_, amount)| *amount < to_wei(dec_f64(slice * limit))) {
+            drop(b);
+            w.borrow_mut().word =
+                "预发：交易所授权额度不足（在 Predict 网站用这个账户交易一次，或运行 huice 的 python main.py --approve）".into();
+            return None;
+        }
         let n = self.recs.get(&key).map(|r| r.i("presend_sent")).unwrap_or(0);
         let salt = self.presend_salt(&b, &info.market_id, &outcome.token, n, now);
         let expires = expiry_for(b.start, STOP_MS, now).min(now.div_euclid(1000) + PRESEND_EXPIRY_S);

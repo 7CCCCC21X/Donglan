@@ -4,7 +4,7 @@ use super::*;
 use crate::clock::day_spans_text;
 use crate::predict::Gate;
 use crate::predict::{order_fill, outcome_for_side, parse_market};
-use crate::rules::{RULES, live_rule, open_cost, speed_stats, spent_on};
+use crate::rules::{RULES, live_rule, open_cost, spent_on};
 use crate::util::{Res, bj, comma, fmt_amount, g, median, round_to};
 use crate::wallet::{build_order, limit_amounts, order_body, to_wei};
 
@@ -294,6 +294,14 @@ pub async fn command(me: &Me, command: &str, args: &str) -> String {
 /// orders go out on — and once the race's seconds are over (the machine's other core is the recorder's and the system's).
 pub async fn replay_chat(me: &Me, args: &str) -> String {
     let words: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+    // (the listing reads each recording's first line only: never kept waiting)
+    let _done = if words.is_empty() {
+        None
+    } else if std::mem::replace(&mut me.borrow_mut().replaying, true) {
+        return "⏳ 上一个回放还在读：等它发出来再发（这次没读）".into();
+    } else {
+        Some(ReplayUnderWay(me.clone()))
+    };
     after_the_race(me).await;
     let dir = {
         let t = me.borrow();
@@ -303,6 +311,28 @@ pub async fn replay_chat(me: &Me, args: &str) -> String {
     match tokio::task::spawn_blocking(move || crate::replay::run_chat(dir.as_deref(), &words)).await {
         Ok(text) => text,
         Err(_) => "回放没做成（内部出错）：在 Cloud Shell 里试 bash deploy/gcp/rt.sh replay".into(),
+    }
+}
+
+/// The self-check's mark, taken off however it ends.
+struct CheckUnderWay(Me);
+
+impl Drop for CheckUnderWay {
+    fn drop(&mut self) {
+        if let Ok(mut t) = self.0.try_borrow_mut() {
+            t.checking = false;
+        }
+    }
+}
+
+/// A replay's mark, taken off however it ends (its answer, the task dropped).
+struct ReplayUnderWay(Me);
+
+impl Drop for ReplayUnderWay {
+    fn drop(&mut self) {
+        if let Ok(mut t) = self.0.try_borrow_mut() {
+            t.replaying = false;
+        }
     }
 }
 
@@ -370,6 +400,11 @@ fn short(addr: &str) -> String {
 
 /// Everything a real order needs, looked at now and said in one message, with a conclusion.
 pub async fn self_check(me: &Me) -> String {
+    // (one at a time: each asks Predict and the chain a handful of times, the spare keys among them)
+    if std::mem::replace(&mut me.borrow_mut().checking, true) {
+        return "⏳ 自检正在进行，等它的结果（同一时间只做一次）".into();
+    }
+    let _done = CheckUnderWay(me.clone());
     let (now, s, region, env_mode, allowed, paused, api, wallet, chain, api_key) = {
         let t = me.borrow();
         (
@@ -547,20 +582,11 @@ pub async fn self_check(me: &Me) -> String {
                 let body = Rc::new(br#"{"data":{}}"#.to_vec());
                 match api.authed("POST", "/orders", Some(body), crate::predict::API_TIMEOUT, true, None).await {
                     Ok(_) => r.warn("下单接口对空订单没有报错（意外），请用 /test 挂单测试确认"),
-                    Err(e) => {
-                        let status = e.status();
-                        if status == 403 {
-                            r.no(format!("下单接口 403：这个区域可能不允许交易（{}）", clean(&e)));
-                        } else if status == 401 {
-                            r.no(format!("下单接口 401：登录被拒（{}）", clean(&e)));
-                        } else if (400..500).contains(&status) {
-                            r.ok(format!(
-                                "下单接口在这个区域可用（空订单被拒为无效：HTTP {status}，这是预期的；要连签名一起验证用 /test）"
-                            ));
-                        } else {
-                            r.warn(format!("下单接口没回答清楚：{}", clean(&e)));
-                        }
-                    }
+                    Err(e) => match order_probe(&e) {
+                        (Probe::Usable, text) => r.ok(format!("{text}；要连签名一起验证用 /test")),
+                        (Probe::Refused, text) => r.no(text),
+                        (Probe::Unclear, text) => r.warn(text),
+                    },
                 }
             }
         }
@@ -614,6 +640,7 @@ pub async fn self_check(me: &Me) -> String {
     if api.keys.len() > 1 {
         let mut fine = vec![];
         let mut refused = vec![];
+        let mut untold = vec![];
         for k in 1..api.keys.len() {
             let name = format!("第 {} 把（…{}）", k + 1, key_tail(&api.keys[k]));
             let ours = if api.active.get() == k { api.pacer.borrow().last_minute() as i64 } else { 0 };
@@ -622,6 +649,20 @@ pub async fn self_check(me: &Me) -> String {
             match got {
                 Ok(ms) => fine.push(format!("{name}可用 {ms:.0} ms{quota}")),
                 Err(e) if e.status() == 404 => fine.push(format!("{name}可用{quota}")), // (that quarter not listed yet: the key passed)
+                Err(e) if e.status() == 429 => {
+                    // (a good key, its budget spent this minute — another program's on it, or the service's own: cooled as a
+                    // 429 of the service's own cools it, never taken for one Predict refuses)
+                    api.cool_key(k);
+                    fine.push(format!(
+                        "{name}可用，这一分钟的额度用完了（429，先冷却 {} 秒）{quota}",
+                        crate::predict::PredictApi::BACKOFF_SECONDS
+                    ));
+                }
+                Err(e) if e.status() == 0 || e.status() >= 500 => {
+                    // (no answer, the server's trouble: nothing told of the key)
+                    untold.push(format!("{name}：没测到（{}）", clean(&e)));
+                    continue;
+                }
                 Err(e) => {
                     refused.push(format!("{name}：{}", clean(&e)));
                     continue;
@@ -646,10 +687,15 @@ pub async fn self_check(me: &Me) -> String {
             if cooling.is_empty() { String::new() } else { format!("｜{}", cooling.join("、")) },
             if switched > 0 { format!("｜最近一天被限流换了 {switched} 次 Key") } else { String::new() }
         );
-        if refused.is_empty() {
+        if refused.is_empty() && untold.is_empty() {
             r.ok(text);
         } else {
             r.warn(text);
+        }
+        if !untold.is_empty() {
+            r.warn(format!("备用 API Key 这次没测到：{}（过一会儿再查）", untold.join("；")));
+        }
+        if !refused.is_empty() {
             r.no(format!("备用 API Key 被 Predict 拒绝：{}（rt.sh edit 改正或删掉这一行）", refused.join("；")));
         }
     }
@@ -664,6 +710,12 @@ pub async fn self_check(me: &Me) -> String {
         match got {
             Ok(ms) => r.ok(format!("{name}：这边没在用（RULE_API_KEY 优先）｜可用 {ms:.0} ms{quota}{used}")),
             Err(e) if e.status() == 404 => r.ok(format!("{name}：这边没在用（RULE_API_KEY 优先）｜可用{quota}{used}")),
+            Err(e) if e.status() == 429 => r.ok(format!(
+                "{name}：这边没在用（RULE_API_KEY 优先）｜可用，这一分钟的额度用完了（429）——别的程序在用（多半是 huice）{quota}"
+            )),
+            Err(e) if e.status() == 0 || e.status() >= 500 => {
+                r.warn(format!("{name}：这次没测到（{}）——这边没在用，不影响", clean(&e)))
+            }
             Err(e) => r.warn(format!("{name}：Predict 拒绝了（{}）——这边没在用，不影响", clean(&e))),
         }
         if let (Some((limit, _)), Some(main)) = (budget, main_limit) {
@@ -895,8 +947,32 @@ pub async fn order_test(me: &Me) -> String {
 /// How close to a race (a per-second stretch, the makers' moment, a window's last minutes) /speed still runs: it takes a quarter
 /// of the key's budget for about a minute.
 pub const SPEED_CLEAR_MS: i64 = 3 * 60_000;
+/// What the empty order's answer says of the order endpoint in this region (the self-check, ruletaker check).
+#[derive(Debug, PartialEq)]
+pub enum Probe {
+    Usable,
+    Refused,
+    Unclear,
+}
+
+/// The empty order (never placed) as Predict answered it: refused as invalid (a 4xx of its own) — the endpoint takes orders
+/// here; 403 or 451 — not from this region; 401 — the sign-in refused; a 429 — not tried at all (the key's budget); a 5xx, no
+/// answer — nothing told.
+pub fn order_probe(e: &crate::util::RemoteError) -> (Probe, String) {
+    let status = e.status();
+    match status {
+        403 | 451 => (Probe::Refused, format!("下单接口 {status}：这个区域可能不允许交易（{}）", clean(e))),
+        401 => (Probe::Refused, format!("下单接口 401：登录被拒（{}）", clean(e))),
+        429 => (Probe::Unclear, format!("下单接口这次被限流（429），没测到：过一分钟再查（{}）", clean(e))),
+        400..=499 => (Probe::Usable, format!("下单接口在这个区域可用（空订单被拒为无效：HTTP {status}，这是预期的）")),
+        _ => (Probe::Unclear, format!("下单接口没回答清楚：{}", clean(e))),
+    }
+}
+
 /// Review spans kept worked out (review_data): the page's and /review's few.
 pub const REVIEW_HELD: usize = 8;
+/// The last 30 days' order timing (speed_30d) worked out again this long after the last time at the soonest (ms).
+pub const SPEED_HELD_MS: i64 = 30_000;
 
 /// /speed: the measurement ``ruletaker latency`` makes, run here (read-only, about a minute) and its report sent back — the push
 /// delay, the REST reads against the pushes, Binance's index, the key's figures — and the service's own push connections beside
@@ -1420,6 +1496,11 @@ impl Taker {
                 self.paused
             );
         }
+        // (the day's loss stop holds every new order as the pause does: a test's too)
+        let loss = self.loss_stop_why();
+        if !loss.is_empty() {
+            return format!("{loss}——{name}也是真实的单，也不做");
+        }
         String::new()
     }
 
@@ -1454,6 +1535,20 @@ impl Taker {
     }
 
     /// The control page's view of now.
+    /// The last 30 days' order timing (rules::speed_stats) for the console, /status and /status.json: worked out again
+    /// SPEED_HELD_MS after the last time at the soonest, and never in the race's seconds — the one held then (the console asks
+    /// every 3 s while it is open: each time, 90 days of records looked through, the loop held up for milliseconds).
+    pub fn speed_30d(&self, now: i64) -> Option<Obj> {
+        if let Some((at, stats)) = self.speed_held.borrow().as_ref() {
+            if now - at < SPEED_HELD_MS || self.quiet_ms(now) > 0 {
+                return stats.clone();
+            }
+        }
+        let stats = crate::rules::speed_stats(&self.recs, now - 30 * DAY_MS);
+        *self.speed_held.borrow_mut() = Some((now, stats.clone()));
+        stats
+    }
+
     pub fn state(&self) -> Value {
         let now = self.now();
         let s = &self.settings;
@@ -1521,7 +1616,7 @@ impl Taker {
             "today": {"spent": jf(round_to(spent_on(self.recent_refs(), &day_of(now), &s.mode), 2)), "pnl": jf(round_to(self.today_pnl(), 4)),
                       "max_day_usd": jf(s.max_day_usd), "loss_cap": jf(self.loss_cap), "loss_floor": floor.map(jf),
                       "open_cost": jf(round_to(open_cost(&self.recs), 2))},
-            "rules": rules, "speed": speed_stats(&self.recs, now - 30 * DAY_MS).map(Value::Object).unwrap_or(Value::Null),
+            "rules": rules, "speed": self.speed_30d(now).map(Value::Object).unwrap_or(Value::Null),
             "net": {"region": self.region, "host": host, "edge": net.edge, "connect_ms": mid(&mut connect),
                     "read_ms": mid(&mut reads), "read_best_ms": read_best, "write_ms": mid(&mut writes), "write_best_ms": write_best},
             "process": {"loop_lag_ms": mid(&mut lags), "loop_lag_max_ms": lag_max,

@@ -160,7 +160,10 @@ pub const ALLOWANCE_MS: i64 = 60_000;
 /// the "approve max" allowance from any finite one an order could spend)
 pub const ALLOWANCE_UNLIMITED: u128 = 10_000_000_000_000_000_000_000_000_000_000_000_000;
 pub const ALLOWANCE_LONG_MS: i64 = 3_600_000;
-pub const RECHECKED: [&str; 2] = ["规则吃单的设置刚改过", "盘中："];
+/// The last check's refusals whose window is looked at again at once (HELD_BACK_MAX times in a row at the most) rather than
+/// REJECT_PAUSE_MS on: nothing wrong with the window — settings changed under the order, the course's guard, the order's
+/// signed expiry come too near on its way (signed again at the next look), the taker busy at that instant.
+pub const RECHECKED: [&str; 4] = ["规则吃单的设置刚改过", "盘中：", "距订单签的到期时间不足", "内部状态正忙"];
 pub const HELD_BACK_MAX: i64 = 3;
 pub const CONFLICT_GRACE_MS: i64 = 90_000;
 pub const CONFLICT_MISSES: i64 = 6;
@@ -302,6 +305,8 @@ pub struct Taker {
     pub saved_settings: Saved,
     pub settings_dropped: Vec<String>,
     pub review_held: HashMap<i64, (i64, Value)>,
+    /// the last 30 days' order timing as last worked out (when, what): speed_30d
+    pub speed_held: RefCell<Option<(i64, Option<Obj>)>>,
     pub wallet: Option<Rc<Wallet>>,
     pub api: Rc<PredictApi>,
     pub chain: Option<Rc<Chain>>,
@@ -397,6 +402,8 @@ pub struct Taker {
     /// The real orders (record id, hash) with a fill whose price is still to be read from Predict's match events, or still
     /// to be told (orders::executions).
     pub pricing: std::collections::BTreeSet<(String, String)>,
+    /// the orders a read of the match events asks about (MATCH_HASHES; fewer while a read's pages do not hold all of theirs)
+    pub exec_batch: usize,
     /// The fills told at one price and booked at another since: gathered for one line.
     pub repriced: Repriced,
     pub recent_keys: HashSet<String>,
@@ -415,6 +422,10 @@ pub struct Taker {
     pub speeding: bool,
     /// a /trial under way (one at a time, and neither the order test nor the speed test beside it)
     pub trialing: bool,
+    /// a recording read for /replay (one at a time: each takes a few times its size in memory while it is worked out)
+    pub replaying: bool,
+    /// a self-check under way (one at a time)
+    pub checking: bool,
     /// the last day of the CME holiday calendar (CME_CLOSED_DAYS / CME_EARLY_DAYS, as set at the start), and the Beijing day
     /// its running out was last told
     pub cal_last: Option<crate::util::Date>,
@@ -538,6 +549,7 @@ impl Taker {
             saved_settings,
             settings_dropped,
             review_held: HashMap::new(),
+            speed_held: RefCell::new(None),
             wallet,
             api,
             chain,
@@ -615,6 +627,7 @@ impl Taker {
             region,
             recs,
             pricing: Default::default(),
+            exec_batch: crate::predict::MATCH_HASHES,
             repriced: Repriced::default(),
             recent_keys: HashSet::new(),
             pnl_epoch: 0,
@@ -626,6 +639,8 @@ impl Taker {
             testing: false,
             speeding: false,
             trialing: false,
+            replaying: false,
+            checking: false,
             cal_last: crate::clock::calendar().last_day(),
             cal_told: String::new(),
         };
@@ -753,12 +768,18 @@ impl Taker {
                 continue;
             }
             for o in rec_orders(rec) {
-                if excluding.is_some_and(|h| !h.is_empty() && o.sv("hash") == h) || o.t("paper") || never_placed(o.state()) {
+                // (an order over that bought nothing — most pre-sent ones — counts nothing: passed over at once, before the
+                // fields the others are weighed by are read)
+                let state = o.state();
+                if is_final(state) && o.f("filled") <= 0.0 {
+                    continue;
+                }
+                if excluding.is_some_and(|h| !h.is_empty() && o.sv("hash") == h) || o.t("paper") || never_placed(state) {
                     continue;
                 }
                 let unseen = o.i("at") >= since || o.i("filled_ms") >= since;
                 let expired = o.i("expires") > 0 && since >= o.i("expires") * 1000 + GIVE_UP_MS;
-                spent += match (is_final(o.state()) || expired, unseen) {
+                spent += match (is_final(state) || expired, unseen) {
                     (true, true) => o.f("filled") * crate::rules::order_avg(o),
                     (true, false) => 0.0,
                     (false, true) => o.f("shares") * o.f("limit"),
@@ -894,18 +915,21 @@ impl Taker {
     /// The day's loss stop, once reached, holds for the rest of the (Beijing) day: a profit settled afterwards does not lift
     /// it — /resume does (another cap from the P&L then), and the next day. Latched and saved here: where the P&L or the
     /// floor changes (a settlement, a saved setting) and at every turn.
-    pub fn hold_loss_stop(&mut self) {
-        let Some(floor) = self.loss_floor() else { return };
+    /// True when it is reached now (latched here).
+    pub fn hold_loss_stop(&mut self) -> bool {
+        let Some(floor) = self.loss_floor() else { return false };
         let today = day_of(self.now());
         if self.loss_stop.s("day") == today {
-            return;
+            return false;
         }
         let pnl = self.today_pnl();
         if pnl <= floor {
             self.loss_stop = crate::obj! {"day" => today, "pnl" => jf(pnl), "floor" => jf(floor), "at" => self.now()};
             let saved = Value::Object(self.loss_stop.clone());
             self.store.put("control:loss_stop", &saved);
+            return true;
         }
+        false
     }
 
     /// Why the day's loss stop holds now ("" when it does not): the P&L at the floor, or there earlier today.

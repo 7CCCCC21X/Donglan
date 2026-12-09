@@ -116,15 +116,36 @@ bash "$APP/deploy/gcp/vm-key.sh" run plan --env /etc/ruletaker/ruletaker.env   #
 systemctl restart ruletaker
 sleep 3
 if ! systemctl is-active --quiet ruletaker; then
-  # (not started under the unit's sandbox — an older kernel or systemd refusing one of its lines, say: those lines undone
-  # by a drop-in, the rest as it is, so the service runs; said, with the log, for the next version to fix)
-  echo "!! 服务在新的沙箱设置下没起来：退回不加那几项限制再启动（其余加固和加密保存照旧）。把下面几行日志发给开发者："
+  # Not started. Under the unit's sandbox, a line an older kernel or systemd refuses fails the start before the program runs,
+  # with one of systemd's own exit codes (200 to 242), and a system call it filters kills the program with SIGSYS (31): those
+  # lines undone by a drop-in, the rest as it is, the service started again — and that undone too when it still does not
+  # start (it was not the sandbox). Any other end (the program's own: its settings passed plan above) has nothing to do with
+  # the sandbox: it stays whole. Said, with the log, for the next version to fix.
+  how="$(systemctl show -p ExecMainCode --value ruletaker 2>/dev/null || true)"   # (1: it exited; 2, 3: a signal ended it)
+  code="$(systemctl show -p ExecMainStatus --value ruletaker 2>/dev/null || true)"
   journalctl -u ruletaker -n 12 --no-pager 2>/dev/null | tail -12 || true
-  install -d -m 755 /etc/systemd/system/ruletaker.service.d
-  install -m 644 "$APP/deploy/gcp/ruletaker-relaxed.conf" /etc/systemd/system/ruletaker.service.d/relaxed.conf
-  systemctl daemon-reload
-  systemctl restart ruletaker
-  sleep 3
+  sandbox=""
+  if [[ "$code" =~ ^[0-9]+$ ]]; then
+    if [ "$how" = 1 ] && [ "$code" -ge 200 ] && [ "$code" -le 242 ]; then sandbox="systemd 退出码 $code"; fi
+    if { [ "$how" = 2 ] || [ "$how" = 3 ]; } && [ "$code" = 31 ]; then sandbox="被沙箱拦下的系统调用结束（SIGSYS）"; fi
+  fi
+  if [ -n "$sandbox" ]; then
+    echo "!! 服务在新的沙箱设置下没起来（$sandbox）：退回不加那几项限制再启动（其余加固和加密保存照旧）。把上面几行日志发给开发者"
+    install -d -m 755 /etc/systemd/system/ruletaker.service.d
+    install -m 644 "$APP/deploy/gcp/ruletaker-relaxed.conf" /etc/systemd/system/ruletaker.service.d/relaxed.conf
+    systemctl daemon-reload
+    systemctl restart ruletaker
+    sleep 3
+    if ! systemctl is-active --quiet ruletaker; then
+      rm -f /etc/systemd/system/ruletaker.service.d/relaxed.conf
+      systemctl daemon-reload
+      echo "!! 不加那几项限制也没起来：不是沙箱的问题，沙箱照旧。原因看日志：bash deploy/gcp/rt.sh logs"
+    fi
+  else
+    ended="退出码 ${code:-不明}"
+    if [ "$how" = 2 ] || [ "$how" = 3 ]; then ended="被信号 $code 结束"; fi
+    echo "!! 服务没起来（$ended，不是沙箱设置的问题，沙箱照旧）：原因看上面的日志，或 bash deploy/gcp/rt.sh logs"
+  fi
 fi
 systemctl --no-pager --lines=15 status ruletaker || true
 echo "== 现在运行的是：$([ "$IMPL" = rust ] && echo "Rust 版（$APP/bin/ruletaker）" || echo "Python 版（$APP/python）") =="

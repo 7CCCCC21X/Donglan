@@ -181,6 +181,8 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
             }
             o.insert("removed".into(), json!(0));
             o.insert("state".into(), json!("open"));
+            // (nor off the book since that answer: its late fills waited for from the moment it does leave)
+            o.remove("left_ms");
         }
         let id = o.s("id");
         if id.is_empty() {
@@ -271,13 +273,18 @@ pub async fn withdraw_all(me: &Me, why: &str) -> String {
     }
     let (api, out): (Rc<PredictApi>, Vec<(String, String, String, String)>) = {
         let t = me.borrow();
+        let now = t.now();
         let mut out = vec![];
         for (key, rec) in &t.recs {
             if rec.s("mode") != "on" {
                 continue;
             }
             for o in rec_orders(rec) {
-                if !o.t("paper") && !is_final(o.state()) {
+                // (a pre-sent order within PRESEND_READ_MS of going out: a MARKET one Predict ends itself — never resting, and
+                // its removal maybe still locked: never asked beside the resting ones, whose withdrawal it could take down
+                // with it)
+                let young_presend = o.t("presend") && now - o.i("at") < PRESEND_READ_MS;
+                if !o.t("paper") && !is_final(o.state()) && !young_presend {
                     out.push((key.clone(), o.s("hash"), o.s("id"), o.state().to_string()));
                 }
             }
@@ -456,11 +463,12 @@ pub async fn executions(me: &Me) {
         due.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (&a.1, &a.2).cmp(&(&b.1, &b.2))));
         // (more due than this read takes — or none taken while the key cools: the correction is told once, not by halves)
         let cooling = t.cooling() > 0.0;
-        let more = if cooling { !due.is_empty() } else { due.len() > MATCH_HASHES };
+        let batch = t.exec_batch.clamp(1, MATCH_HASHES);
+        let more = if cooling { !due.is_empty() } else { due.len() > batch };
         if cooling {
             due.clear();
         }
-        due.truncate(MATCH_HASHES);
+        due.truncate(batch);
         if !due.is_empty() {
             t.reads += 1;
         }
@@ -468,12 +476,28 @@ pub async fn executions(me: &Me) {
     };
     if !due.is_empty() {
         let hashes: Vec<String> = due.iter().map(|d| d.2.clone()).collect();
-        let read = api.matches(&hashes).await.map(|(rows, _)| rows);
+        let (read, cut) = match api.matches(&hashes).await {
+            Ok((rows, cut)) => (Ok(rows), cut),
+            Err(e) => (Err(e), false),
+        };
         let mut t = me.borrow_mut();
         let now = t.now();
+        // (more events than a read's pages hold: the orders asked about fewer at a time until a read holds all of theirs —
+        // and an order short of its fills in a read cut short is no order Predict has no more events of)
+        t.exec_batch = if cut { (hashes.len() / 2).max(1) } else { MATCH_HASHES };
+        let whole = !cut || hashes.len() == 1;
         for (_, key, hash) in &due {
-            price_order(&mut t, key, hash, &read, now);
+            price_order(&mut t, key, hash, &read, whole, now);
             t.save_key(key);
+        }
+        // (a P&L worked out again at the prices read may reach the day's loss stop: latched now, as a settlement's — a profit
+        // settled later in this turn does not lift it)
+        if t.hold_loss_stop() {
+            let today = t.today_pnl();
+            t.alarm(&format!(
+                "⛔ 按 Predict 的实际成交价重算后，规则吃单今日已结算 {}，到了 RULE_MAX_DAILY_LOSS_USD 的停机线：今天不再开新单（明天自动恢复；/resume 从现在的盈亏起再给一个额度）",
+                money(today)
+            ));
         }
     }
     let mut t = me.borrow_mut();
@@ -482,8 +506,8 @@ pub async fn executions(me: &Me) {
         tell_repriced(&mut t);
     }
     // (priced — or given up on —, or its record gone: nothing left to do for it; a fill is kept from being told above only
-    // while its price is being read)
-    let left = |o: Option<&Obj>| o.is_some_and(price_wanted);
+    // while its price is being read — and kept here while it is not told, as the start keeps it)
+    let left = |o: Option<&Obj>| o.is_some_and(|o| price_wanted(o) || crate::rules::untold(o) > DUST);
     let done: Vec<(String, String)> = t.pricing.iter().filter(|(key, hash)| !left(t.order_of(key, hash))).cloned().collect();
     for entry in &done {
         t.pricing.remove(entry);
@@ -491,8 +515,9 @@ pub async fn executions(me: &Me) {
 }
 
 /// One order's fills priced from a read of the match events (or the read's failure noted), the next read set, a settled
-/// record's P&L worked out again. The order is one whose price is wanted (`executions`).
-pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>, now: i64) {
+/// record's P&L worked out again. The order is one whose price is wanted (`executions`); ``whole``: the read held every
+/// event Predict has of it (no page was left unread — or it was read alone).
+pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>, whole: bool, now: i64) {
     let Some(o) = t.order_mut(key, hash) else { return };
     let (before, filled_now) = (order_avg(o), o.f("filled"));
     let since = if o.t("exec_since") { o.i("exec_since") } else { now };
@@ -524,7 +549,7 @@ pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>,
     let priced = stated.then(|| (o.f("filled"), o.f("avg"), o.f("fee")));
     if stated {
         o.insert("exec_ms".into(), json!(0));
-    } else if read.is_ok() && now - since >= EXEC_GIVE_UP_MS {
+    } else if read.is_ok() && whole && now - since >= EXEC_GIVE_UP_MS {
         // (Predict answered, and a day after the first try its events are still short of the fills: they will not come — a
         // read that failed says nothing of them, and is tried again however long it has been)
         o.insert("exec_gave_up".into(), json!(true));

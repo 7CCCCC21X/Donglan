@@ -155,10 +155,14 @@ impl Recorder {
             self.lost.set(self.lost.get() + 1);
             return;
         }
-        // (counted before it is handed over: the writer counts it off as it takes it)
+        // (counted before it is handed over: the writer counts it off as it takes it — and a writer gone, none ever will: the
+        // line counted lost at once, never as waiting for good)
         self.shared.waiting.fetch_add(1, Ordering::Relaxed);
         self.lines.set(self.lines.get() + 1);
-        let _ = self.tx.send(line);
+        if self.tx.send(line).is_err() {
+            self.shared.waiting.fetch_sub(1, Ordering::Relaxed);
+            self.lost.set(self.lost.get() + 1);
+        }
     }
 
     fn put(&self, file: &str, line: &Value) {
@@ -318,9 +322,11 @@ fn writer(dir: PathBuf, rx: Receiver<Msg>, keep_days: i64, cap_bytes: u64, share
                     (name, line.to_string())
                 }
             };
-            // (a full disk, a folder gone: this line is lost — counted —, the service goes on)
-            if write_line(&dir, &mut open, name, line).is_err() {
+            // (a full disk, a folder gone: this line is lost — counted —, the service goes on; the file let go of, opened again
+            // for the next line — one that went bad is never written to for good)
+            if write_line(&dir, &mut open, name.clone(), line).is_err() {
                 shared.failed.fetch_add(1, Ordering::Relaxed);
+                open.remove(&name);
             }
         }
         for done in waiting {
@@ -363,5 +369,28 @@ pub fn tidy(dir: &Path, keep_days: i64, cap_bytes: u64, busy: &[String]) {
         if (old || total > cap_bytes) && !is_busy(path) && std::fs::remove_file(path).is_ok() {
             total -= size;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_failed_a_write_is_opened_again_for_the_next_line() {
+        let dir = std::env::temp_dir().join(format!("rt-record-{}-{}", std::process::id(), crate::util::now_ms()));
+        let rec = Recorder::open(&dir, 14, CAP_BYTES).unwrap();
+        // (its name a way to a device that takes no byte: every write to it fails, as on a full disk)
+        std::os::unix::fs::symlink("/dev/full", dir.join("w.jsonl")).unwrap();
+        rec.put("w", &json!({"n": 1}));
+        assert!(rec.flush(5.0));
+        assert_eq!(rec.failed(), 1);
+        // room again (the name a file of its own): the next line opened anew, and written
+        std::fs::remove_file(dir.join("w.jsonl")).unwrap();
+        rec.put("w", &json!({"n": 2}));
+        assert!(rec.flush(5.0));
+        assert_eq!(rec.failed(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("w.jsonl")).unwrap(), "{\"n\":2}\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

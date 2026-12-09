@@ -9,7 +9,11 @@
 #
 #   bash vm-key.sh move       the settings file's PREDICT_PRIVATE_KEY, and its secrets (SECRETS), if it holds any, kept
 #                             encrypted and taken out of the file (vm-setup.sh runs it on every deploy / update / env)
-#   bash vm-key.sh apply      after the settings file was edited (rt.sh edit): move, check the settings, restart the service
+#   bash vm-key.sh apply      after the settings file was edited in place (rt.sh edit before 12-09): move, check the settings,
+#                             restart the service
+#   bash vm-key.sh edit       the settings file edited in a copy (rt.sh edit): the file in use, and what is kept encrypted,
+#                             left as they are until the copy passes the service's own check (plan); then put in its place
+#                             and applied as apply applies an edit; a copy that does not pass edited again or given up
 #   bash vm-key.sh set        a new key from standard input (rt.sh key): its address, and on chain whether it controls
 #                             PREDICT_ACCOUNT, checked before anything changes; kept encrypted; the service restarted on it
 #   bash vm-key.sh put NAME   one setting (its value from standard input; rt.sh set) replaced — every line of it — or added,
@@ -414,6 +418,21 @@ move() {  # the settings file's key kept encrypted, and taken out of it
   fi
 }
 
+stores_aside() {  # the kept key and secrets as they are, copied aside (STORE.prev, SSTORE.prev) to put back or drop after
+  local s
+  for s in "$STORE" "$SSTORE"; do
+    rm -f "$s.prev"
+    if [ -s "$s" ]; then cp -p "$s" "$s.prev" || return 1; fi
+  done
+}
+
+stores_back() {  # the kept key and secrets as stores_aside found them (none then: none now)
+  local s
+  for s in "$STORE" "$SSTORE"; do
+    if [ -f "$s.prev" ]; then mv -f "$s.prev" "$s"; else rm -f "$s"; fi
+  done
+}
+
 restart() {
   "$SYSTEMCTL" restart ruletaker
   sleep "$WAIT"
@@ -445,6 +464,57 @@ case "${1:-}" in
       restart && echo "已保存，服务按新设置运行"
     else
       echo "!! 设置文件有误（见上面），服务没有重启、还在按原来的设置运行：再运行 bash deploy/gcp/rt.sh edit 改正"
+      exit 1
+    fi
+    ;;
+  edit)
+    # (rt.sh edit) The settings file edited in a copy beside it (F.edit): the file in use — the one the service starts again
+    # with, after a crash or a reboot — and what is kept encrypted left as they are until the copy passes the check the
+    # service's own start makes (plan, run the way the service runs); then the copy takes the file's place and is applied as
+    # apply applies an edit (a key or a token pasted into it kept encrypted and taken out again), the service restarted. A
+    # copy that does not pass is opened again, or given up — its bytes overwritten: a key may have been pasted into it. A copy
+    # saved and left behind (a connection cut) is opened again the next time, unless the file changed since (rt.sh set).
+    [ -f "$F" ] || { echo "❌ 没有设置文件 $F：什么都没改"; exit 1; }
+    work="$F.edit"
+    if [ -s "$work" ] && ! [ "$work" -ef "$F" ] && [ "$work" -nt "$F" ]; then
+      echo "（打开上次改了还没生效的那份：它没通过检查，或者连接断了）"
+    else
+      if [ "$work" -ef "$F" ]; then rm -f "$work"; else drop_copy "$work"; fi
+      cp -p "$F" "$work" || { rm -f "$work"; echo "❌ 设置文件没复制成：什么都没改"; exit 1; }
+    fi
+    while :; do
+      "${RT_EDITOR:-nano}" "$work" || true
+      if run_cli plan --env "$work" > /dev/null; then break; fi
+      echo "!! 设置有误（见上面）：正在用的设置和服务都没动。回车接着改；输入 q 再回车，放弃这次修改"
+      answer=""
+      IFS= read -r answer || answer=q
+      if [ "$answer" = q ]; then
+        drop_copy "$work"
+        echo "已放弃这次修改：设置文件和服务都没动"
+        exit 1
+      fi
+    done
+    if cmp -s "$work" "$F"; then
+      drop_copy "$work"
+      echo "设置没有改动：服务没有重启"
+      exit 0
+    fi
+    if ! { chmod --reference="$F" "$work" && chown --reference="$F" "$work" && stores_aside && ln -f "$F" "$F.prev" \
+        && mv -f "$work" "$F"; }; then
+      drop_copy "$work" "$STORE.prev" "$SSTORE.prev"
+      rm -f "$F.prev"
+      echo "❌ 设置文件没换成：什么都没改"
+      exit 1
+    fi
+    move || echo "   （设置照旧检查、照旧重启）"
+    move_secrets || echo "   （设置照旧检查、照旧重启）"
+    if run_cli plan --env "$F" > /dev/null; then
+      drop_copy "$F.prev" "$STORE.prev" "$SSTORE.prev"
+      restart && echo "已保存，服务按新设置运行"
+    else
+      stores_back
+      put_back
+      echo "!! 设置文件有误（见上面）：设置文件和加密保存的都已恢复原样，服务没有重启、照旧运行"
       exit 1
     fi
     ;;

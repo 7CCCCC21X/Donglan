@@ -1,7 +1,8 @@
 //! HTTP/1.1 with connections kept alive (huice main.py _http_get / _http_keepalive, as the Python version has it).
 //!
-//! Connections are pooled per host and reused, the most recently used first. One the server closed meanwhile is retried once
-//! on a fresh one when nothing of the request was taken (for a GET also when no answer came); a POST — an order — is never sent
+//! Connections are pooled per host and reused, the most recently used first. One the server closed meanwhile is retried on
+//! another — REUSE_TRIES kept ones a request at the most, then a new one — when nothing of the request was taken (for a GET
+//! also when no answer came); a POST — an order — is never sent
 //! twice: an answer lost on the way is the caller's "result unknown", found by the order's hash. A POST reuses only a connection
 //! used within the last KEEPALIVE_POST_IDLE seconds (a stale one could swallow it). TCP_NODELAY on every connection.
 //! Credentials (x-api-key, Authorization) go to the host the request was made to and to no other (a redirect elsewhere drops
@@ -24,6 +25,9 @@ pub const MAX_BODY: usize = 8_000_000;
 pub const KEEPALIVE_IDLE: f64 = 25.0;
 pub const KEEPALIVE_POST_IDLE: f64 = 3.0;
 pub const KEEPALIVE_PER_HOST: usize = 24;
+/// Kept connections a request tries at the most when they turn out closed — the next one then a new connection: a pool gone
+/// dead all at once (a network blip) costs a request two tries, not one for each connection in it.
+pub const REUSE_TRIES: usize = 2;
 /// A parked connection's handshake given this long at the most (s).
 pub const PREWARM_TIMEOUT_S: f64 = 5.0;
 const SECRET_HEADERS: [&str; 4] = ["authorization", "x-api-key", "cookie", "proxy-authorization"];
@@ -663,8 +667,11 @@ impl Http {
             }
             // (an await since the caller's check: the order is judged again before its bytes go out)
             let mut waited = false;
+            let mut reuses = 0;
             let (mut conn, head) = loop {
-                let (mut conn, reused) = match self.take(&key, max_idle) {
+                let kept = if reuses < REUSE_TRIES { self.take(&key, max_idle) } else { None };
+                reuses += 1;
+                let (mut conn, reused) = match kept {
                     Some(c) => {
                         if let Some(t) = trace {
                             t.connect_ms.set(None);
@@ -828,6 +835,12 @@ pub mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    thread_local! {
+        // (this test's server: a connection that has answered this many requests closes on the next one, unanswered — the
+        // way one the server dropped meanwhile looks once the request is out; 0: never)
+        static SWALLOW_AFTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// A local HTTP/1.1 server answering each request with ``answer(method, path, body)`` -> raw response bytes; ``close``
     /// after how many requests a connection is dropped (0: never).
     pub async fn serve(answer: fn(&str, &str, &[u8]) -> Vec<u8>, close_after: usize) -> (u16, Rc<RefCell<Vec<String>>>) {
@@ -871,6 +884,10 @@ pub mod tests {
                             let mut parts = first.split(' ');
                             let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
                             seen.borrow_mut().push(format!("{n} {method} {path}"));
+                            let swallow = SWALLOW_AFTER.with(|s| s.get());
+                            if swallow > 0 && served >= swallow {
+                                return;
+                            }
                             let reply = answer(&method, &path, &body);
                             if sock.write_all(&reply).await.is_err() {
                                 return;
@@ -899,6 +916,10 @@ pub mod tests {
             }
             "/chunked-unended" => {
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"XX3\r\n:1}\r\n0\r\n\r\n".to_vec()
+            }
+            // the connection closed after the trailers' last line, before the empty line that ends them
+            "/chunked-trailer-cut" => {
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\nX-Trailer: 1\r\n".to_vec()
             }
             "/chunked-endless" => {
                 let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
@@ -1145,6 +1166,20 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
     }
 
     #[test]
+    fn a_connection_that_ends_within_a_chunked_answer_s_trailers_is_not_kept() {
+        run(async {
+            let (port, _) = serve(answers, 1).await;
+            let h = Http::new();
+            let base = format!("http://127.0.0.1:{port}");
+            assert_eq!(h.request_json(&format!("{base}/chunked-trailer-cut"), None, 5.0, &[]).await.unwrap()["a"], 1);
+            // (the server gone after that answer: the next request on a connection of its own, none found dead in the pool)
+            assert_eq!(h.request_json(&format!("{base}/json"), None, 5.0, &[]).await.unwrap()["ok"], true);
+            let s = h.stats.borrow();
+            assert_eq!((s.new, s.reused, s.dead, s.retried), (2, 0, 0, 0));
+        });
+    }
+
+    #[test]
     fn requests() {
         run(async {
             let (port, log) = serve(answers, 0).await;
@@ -1185,6 +1220,30 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
             // so the POST goes out once, on a fresh connection
             assert_eq!(h.request(&format!("{base}/echo"), Some(b"1"), 5.0, &[]).await.unwrap(), b"POST1");
             assert_eq!(log.borrow().iter().filter(|l| l.ends_with("POST /echo")).count(), 1);
+        });
+    }
+
+    #[test]
+    fn a_request_tries_two_kept_connections_at_the_most_then_a_new_one() {
+        run(async {
+            let (port, log) = serve(answers, 0).await;
+            let h = Rc::new(Http::new());
+            let base = format!("http://127.0.0.1:{port}");
+            // three kept connections (three requests at once), each of which the server then drops as a request comes on it
+            let url = format!("{base}/json");
+            let (a, b, c) =
+                tokio::join!(h.request(&url, None, 5.0, &[]), h.request(&url, None, 5.0, &[]), h.request(&url, None, 5.0, &[]));
+            assert!(a.is_ok() && b.is_ok() && c.is_ok());
+            assert_eq!(h.pool.borrow().values().map(|rows| rows.len()).sum::<usize>(), 3);
+            SWALLOW_AFTER.with(|s| s.set(1));
+            let before = h.stats.borrow().new;
+            assert_eq!(h.request_json(&url, None, 5.0, &[]).await.unwrap()["ok"], true);
+            // two of them tried, then a new connection — the third never tried (left kept for a later request to find)
+            let s = h.stats.borrow();
+            assert_eq!((s.retried, s.new - before), (REUSE_TRIES as u64, 1), "{:?} {:?}", s, log.borrow());
+            assert_eq!(log.borrow().len(), 3 + REUSE_TRIES + 1, "{:?}", log.borrow());
+            drop(s);
+            SWALLOW_AFTER.with(|s| s.set(0));
         });
     }
 

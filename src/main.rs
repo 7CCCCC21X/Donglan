@@ -371,7 +371,11 @@ pub(crate) async fn probe(config: Config, rounds: usize, base: &str, ws_url: &st
             sent.set(sent.get() + 1);
             let answer = pool.request_json(&format!("{base}/markets/{polled}/orderbook"), None, 10.0, &headers).await;
             if let Err(e) = &answer {
-                limited.set(limited.get() + usize::from(e.status() == 429));
+                if e.status() == 429 {
+                    // (the key's budget spent: no more reads of the measurement's on it — the service's own need it)
+                    limited.set(limited.get() + 1);
+                    break;
+                }
             }
             if let Ok(answer) = answer {
                 let got = mono();
@@ -711,18 +715,14 @@ async fn check(config: Config, probe_order: bool) -> i32 {
         // an empty order: Predict refuses it as invalid (400) — unless this region may not trade at all (403). Never placed
         match api.authed("POST", "/orders", Some(Rc::new(br#"{"data":{}}"#.to_vec())), predict::API_TIMEOUT, true, None).await {
             Ok(_) => println!("⚠️ 下单接口对空订单没有报错（意外），请人工核对"),
-            Err(e) => {
-                let status = e.status();
-                if status == 403 {
+            Err(e) => match taker::control::order_probe(&e) {
+                (taker::control::Probe::Usable, text) => println!("✅ {text}"),
+                (taker::control::Probe::Refused, text) => {
                     ok = false;
-                    println!("❌ 下单接口 403：这个区域可能不允许交易（{}）", clean_error(&e));
-                } else {
-                    println!(
-                        "✅ 下单接口在这个区域可用（空订单被拒为无效：HTTP {}，这是预期的）",
-                        if status != 0 { status.to_string() } else { "?".into() }
-                    );
+                    println!("❌ {text}");
                 }
-            }
+                (taker::control::Probe::Unclear, text) => println!("⚠️ {text}"),
+            },
         }
     }
     println!("结论：{}", if ok { "可以开 RULE_TAKER=on" } else { "先把上面的 ❌ 解决" });

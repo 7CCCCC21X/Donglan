@@ -307,7 +307,6 @@ pub struct PredictApi {
     auth_lock: Mutex<()>,
     gate: Semaphore,
     read_gate: Semaphore,
-    pub writes_inflight: Cell<i64>,
     pub calls: Cell<u64>,
     pub limited: RefCell<VecDeque<f64>>,
     /// (method, ms): the request alone, after the pace and the gate
@@ -348,7 +347,6 @@ impl PredictApi {
             auth_lock: Mutex::new(()),
             gate: Semaphore::new(Self::PARALLEL),
             read_gate: Semaphore::new(Self::READ_PARALLEL),
-            writes_inflight: Cell::new(0),
             calls: Cell::new(0),
             limited: RefCell::new(VecDeque::new()),
             trips: RefCell::new(VecDeque::new()),
@@ -523,14 +521,8 @@ impl PredictApi {
         pacer_take(&self.pacer, priority).await;
         self.calls.set(self.calls.get() + 1);
         let (raw, began) = if priority {
-            self.writes_inflight.set(self.writes_inflight.get() + 1);
-            let result = async {
-                let _slot = self.gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
-                self.send(path, payload, timeout, gate, trace).await
-            }
-            .await;
-            self.writes_inflight.set(self.writes_inflight.get() - 1);
-            result?
+            let _slot = self.gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
+            self.send(path, payload, timeout, gate, trace).await?
         } else {
             let _read = self.read_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
             let _slot = self.gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
@@ -627,11 +619,17 @@ impl PredictApi {
             }
             let k = self.pick_key();
             trace.limits.borrow_mut().clear();
+            let mut headers = self.headers_for(k);
+            if matches!(path, "/auth" | "/auth/message") {
+                // (the sign-in never carries the token it is to replace: one run out could have it refused, and the service
+                // then never signed in again)
+                headers.retain(|(name, _)| name != "Authorization");
+            }
             let req = Req {
                 url: format!("{}{path}", self.base),
                 payload: payload.clone(),
                 timeout,
-                headers: self.headers_for(k),
+                headers,
                 gate: gate.clone(),
                 trace: Some(trace.clone()),
             };
@@ -1191,7 +1189,9 @@ pub fn predict_resolution(market: &Obj) -> Option<Resolution> {
             }
         }
     }
-    if !rows.is_empty() && pays.len() == rows.len() && pays.iter().sum::<f64>() > 0.0 {
+    // (an up/down market's two outcomes, each paying a real amount: a market with one outcome listed is no 50/50)
+    let real = pays.iter().all(|p| p.is_finite() && *p >= 0.0);
+    if rows.len() == 2 && pays.len() == 2 && real && pays.iter().sum::<f64>() > 0.0 {
         let top = pays.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         if pays.iter().all(|p| (p - top).abs() < 1e-9) {
             return Some(Resolution { index: None, name: "50/50".into(), split: true, how: "outcomes.payout" });
@@ -1314,34 +1314,33 @@ pub fn outcome_for_side(side: &str, outcomes: &[Outcome]) -> (Option<Outcome>, S
         return (None, "市场不是两个结果，或缺少结果代币编号".into());
     }
     let names: Vec<String> = outcomes.iter().map(|o| o.name.trim().to_lowercase()).collect();
-    let ups: Vec<usize> = (0..2).filter(|i| UP_WORDS.contains(&names[*i].as_str())).collect();
-    let downs: Vec<usize> = (0..2).filter(|i| DOWN_WORDS.contains(&names[*i].as_str())).collect();
-    let hit = if side == "up" {
-        if ups.len() == 1 {
-            Some(ups[0])
-        } else if downs.len() == 1 {
-            Some(1 - downs[0])
-        } else {
-            None
-        }
-    } else if downs.len() == 1 {
-        Some(downs[0])
-    } else if ups.len() == 1 {
-        Some(1 - ups[0])
-    } else {
-        None
-    };
+    let hit = named_up(&names).map(|up| if side == "up" { up } else { 1 - up });
     if let Some(i) = hit {
         return (Some(outcomes[i].clone()), String::new());
     }
     (Some(outcomes[if side == "up" { 0 } else { 1 }].clone()), format!("按结果顺序推定（结果名称：{}）", names.join("、")))
 }
 
-/// Whether the market lists its Up outcome first (its book is then quoted for Up, as offered() reads it).
+/// Which of two outcomes is Up's by their names (lower case, trimmed): the one named Up, or the other of the one named Down;
+/// None when the names do not say (neither named, or both the same way).
+fn named_up(names: &[String]) -> Option<usize> {
+    let ups: Vec<usize> = (0..2).filter(|i| UP_WORDS.contains(&names[*i].as_str())).collect();
+    let downs: Vec<usize> = (0..2).filter(|i| DOWN_WORDS.contains(&names[*i].as_str())).collect();
+    match (ups.as_slice(), downs.as_slice()) {
+        ([up], _) => Some(*up),
+        (_, [down]) => Some(1 - down),
+        _ => None,
+    }
+}
+
+/// Whether the market lists its Up outcome first (its book is then quoted for Up, as offered() reads it): the outcome
+/// outcome_for_side buys for Up is the first one — "Fall" and "Up", in that order, list Up second.
 pub fn book_up_first(market: &Obj) -> bool {
-    let rows = sorted_outcomes(market);
-    let first = rows.first().map(|o| o.s("name").trim().to_lowercase()).unwrap_or_default();
-    !DOWN_WORDS.contains(&first.as_str())
+    let names: Vec<String> = sorted_outcomes(market).iter().map(|o| o.s("name").trim().to_lowercase()).collect();
+    if names.len() == 2 {
+        return named_up(&names).unwrap_or(0) == 0;
+    }
+    !names.first().is_some_and(|first| DOWN_WORDS.contains(&first.as_str()))
 }
 
 pub fn order_hash_of(row: &Value) -> String {
@@ -1525,9 +1524,21 @@ pub fn order_execution(rows: &[Value], hash: &str) -> Execution {
             out.shares += amount;
             out.value += amount * price;
             out.fills += 1;
-            // (a fee that is no object has no amount and no type: none)
-            let fee = party.get("fee");
-            let paid = fee.and_then(|f| wei_units(f.get("amount"))).unwrap_or(0.0);
+            // (no fee named — none, null, an object with no amount: none. One named that does not read is no fee of 0: the
+            // execution is short of it, as of a fill that does not read; a bare amount has no type)
+            let fee = party.get("fee").filter(|f| !f.is_null());
+            let amount = match fee {
+                Some(Value::Object(f)) => f.get("amount").filter(|a| !a.is_null()),
+                other => other,
+            };
+            let paid = match amount.map(|a| wei_units(Some(a))) {
+                None => 0.0,
+                Some(Some(paid)) => paid,
+                Some(None) => {
+                    out.unread += 1;
+                    0.0
+                }
+            };
             if fee.is_some_and(|f| text(f.get("type")).trim().to_uppercase() == "COLLATERAL") {
                 out.fee_usdt += paid;
             } else {
@@ -1663,6 +1674,54 @@ impl Chain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_book_is_up_s_when_the_up_outcome_bought_is_listed_first() {
+        // (listed out of order: sorted by indexSet)
+        let market = |first: &str, second: &str| -> Obj {
+            serde_json::from_value(json!({"outcomes": [{"name": second, "indexSet": 2, "onChainId": "22"},
+                                                       {"name": first, "indexSet": 1, "onChainId": "11"}]}))
+            .unwrap()
+        };
+        let cases = [
+            ("Up", "Down", true),
+            ("Yes", "No", true),
+            ("Down", "Up", false),
+            ("Fall", "Up", false),
+            ("Rise", "Down", true),
+            ("No", "Rise", false),
+            ("Rise", "Fall", true),
+            ("Up", "Up", true),
+        ];
+        for (first, second, up_first) in cases {
+            let m = market(first, second);
+            assert_eq!(book_up_first(&m), up_first, "{first} {second}");
+            // (the same rule as the outcome bought for Up)
+            let (o, _) = outcome_for_side("up", &parse_market(&m, 0).outcomes);
+            assert_eq!(o.unwrap().token == "11", up_first, "{first} {second}");
+            let (o, _) = outcome_for_side("down", &parse_market(&m, 0).outcomes);
+            assert_eq!(o.unwrap().token == "22", up_first || (first, second) == ("Up", "Up"), "{first} {second}");
+        }
+        let one: Obj = serde_json::from_value(json!({"outcomes": [{"name": "Down", "indexSet": 1}]})).unwrap();
+        assert!(!book_up_first(&one));
+    }
+
+    #[test]
+    fn a_payout_is_read_for_two_outcomes_paying_real_amounts() {
+        let market = |rows: Value| -> Obj { serde_json::from_value(json!({"status": "RESOLVED", "outcomes": rows})).unwrap() };
+        let up = |payout: Value| json!({"name": "Up", "indexSet": 1, "payout": payout});
+        let down = |payout: Value| json!({"name": "Down", "indexSet": 2, "payout": payout});
+        let won = predict_resolution(&market(json!([up(json!("0")), down(json!("1"))]))).unwrap();
+        assert_eq!((won.index, won.split, won.how), (Some(1), false, "outcomes.payout"));
+        let split = predict_resolution(&market(json!([up(json!(0.5)), down(json!("0.5"))]))).unwrap();
+        assert_eq!((split.index, split.split), (None, true));
+        // one outcome listed: no 50/50 (nothing else names a result: none)
+        assert_eq!(predict_resolution(&market(json!([up(json!("1"))]))), None);
+        // amounts that are none: not read
+        for bad in [json!("NaN"), json!("inf"), json!("-1")] {
+            assert_eq!(predict_resolution(&market(json!([up(bad.clone()), down(json!("1"))]))), None, "{bad}");
+        }
+    }
 
     #[test]
     fn levels_and_parsers() {

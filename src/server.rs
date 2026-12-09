@@ -16,7 +16,7 @@
 //! browser. A server on another address than the machine itself is refused at the start without a key (Config).
 use crate::taker::{Me, control};
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -27,6 +27,11 @@ pub const PAGE: &str = include_str!("../web/console.html");
 pub const MAX_BODY: usize = 65_536;
 /// Requests served at once (more are closed at once), and the pause after a failed accept.
 pub const MAX_CONNECTIONS: usize = 32;
+/// Served at once from an address not this machine's (STATUS_HOST open to others) at the most, and the places of the
+/// MAX_CONNECTIONS kept for this machine's own (the console's SSH tunnel comes in as it): another address that holds every
+/// place it can is never between the operator and a /pause.
+pub const PER_ADDRESS: usize = 4;
+pub const KEPT_FOR_LOCAL: usize = 8;
 /// An answer's write given this long (s): a reader that stops reading lets go of its place then.
 pub const WRITE_TIMEOUT_S: f64 = 10.0;
 pub const ACCEPT_PAUSE_MS: u64 = 100;
@@ -268,10 +273,14 @@ struct Request {
 /// A request's line and headers (its body not read yet: ``body`` holds the bytes that came with the head).
 async fn read_head(sock: &mut tokio::net::TcpStream) -> Result<Request, String> {
     let mut buf = Vec::new();
+    let mut looked = 0;
     let end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
+        // (looked for in what came last, and the three bytes before it: a head sent a byte at a time is never looked through
+        // again and again — the loop's own thread)
+        if let Some(i) = buf[looked..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break looked + i;
         }
+        looked = buf.len().saturating_sub(3);
         if buf.len() > 32_768 {
             return Err("HeaderTooLong".into());
         }
@@ -369,12 +378,31 @@ async fn handle(me: Me, key: String, mut sock: tokio::net::TcpStream) {
     .await;
 }
 
-/// A request's place among the MAX_CONNECTIONS, given back however its task ends.
-struct Slot(Rc<Cell<usize>>);
+/// A request's place among the MAX_CONNECTIONS (and its address's, when not this machine's), given back however its task
+/// ends.
+struct Slot(Rc<Cell<usize>>, Rc<RefCell<HashMap<std::net::IpAddr, usize>>>, Option<std::net::IpAddr>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_sub(1));
+        if let Some(ip) = self.2 {
+            let mut by = self.1.borrow_mut();
+            if let Some(n) = by.get_mut(&ip) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    by.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a connection from ``from`` (None: this machine's own) is taken, ``open`` of MAX_CONNECTIONS served now, ``theirs``
+/// of them from its address.
+fn admits(from: Option<std::net::IpAddr>, open: usize, theirs: usize) -> bool {
+    match from {
+        None => open < MAX_CONNECTIONS,
+        Some(_) => open < MAX_CONNECTIONS - KEPT_FOR_LOCAL && theirs < PER_ADDRESS,
     }
 }
 
@@ -394,21 +422,32 @@ pub async fn serve(me: Me, host: String, port: u16, key: String) -> Result<(), S
     }
     tokio::task::spawn_local(async move {
         let open = Rc::new(Cell::new(0usize));
+        let by_address: Rc<RefCell<HashMap<std::net::IpAddr, usize>>> = Rc::new(RefCell::new(HashMap::new()));
         loop {
-            let sock = match listener.accept().await {
-                Ok((sock, _)) => sock,
+            let (sock, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(_) => {
                     // (out of file handles, or the like: a breath before the next try — never a spin on the orders' thread)
                     tokio::time::sleep(Duration::from_millis(ACCEPT_PAUSE_MS)).await;
                     continue;
                 }
             };
-            if open.get() >= MAX_CONNECTIONS {
+            // (an IPv4 address written as IPv6 is the IPv4 one)
+            let ip = match peer.ip() {
+                std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6)),
+                v4 => v4,
+            };
+            let from = (!ip.is_loopback()).then_some(ip);
+            let theirs = from.and_then(|ip| by_address.borrow().get(&ip).copied()).unwrap_or(0);
+            if !admits(from, open.get(), theirs) {
                 continue; // (closed at once: the page asks again in two seconds)
             }
             let _ = sock.set_nodelay(true);
             open.set(open.get() + 1);
-            let (me, key, slot) = (me.clone(), key.clone(), Slot(open.clone()));
+            if let Some(ip) = from {
+                *by_address.borrow_mut().entry(ip).or_insert(0) += 1;
+            }
+            let (me, key, slot) = (me.clone(), key.clone(), Slot(open.clone(), by_address.clone(), from));
             tokio::task::spawn_local(async move {
                 let _slot = slot;
                 handle(me, key, sock).await;
@@ -421,6 +460,16 @@ pub async fn serve(me: Me, host: String, port: u16, key: String) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_machine_keeps_places_another_address_cannot_take() {
+        let other = Some(std::net::IpAddr::from([203, 0, 113, 7]));
+        // this machine's own: every place
+        assert!(admits(None, MAX_CONNECTIONS - 1, 0) && !admits(None, MAX_CONNECTIONS, 0));
+        // another address: PER_ADDRESS of its own at the most, never the places kept for this machine
+        assert!(admits(other, 0, PER_ADDRESS - 1) && !admits(other, 0, PER_ADDRESS));
+        assert!(admits(other, MAX_CONNECTIONS - KEPT_FOR_LOCAL - 1, 0) && !admits(other, MAX_CONNECTIONS - KEPT_FOR_LOCAL, 0));
+    }
 
     #[test]
     fn queries() {

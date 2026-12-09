@@ -314,15 +314,18 @@ case "$cmd" in
     ;;
   edit)
     # The settings file edited where it lives (root's, on the VM): the key need not be kept in Cloud Shell to change a setting.
-    # Afterwards (vm-key.sh apply): a key — or an API key, a token — pasted into it kept encrypted and taken out again, the
-    # settings checked the way the service reads them, and only then the restart — a setting that does not parse leaves the
-    # running service as it is.
-    # (A VM still on the version before: checked and restarted as before.)
-    ssh_to "$VM" "$ZONE" --command "sudo nano /etc/ruletaker/ruletaker.env; \
+    # In a copy of it (vm-key.sh edit): the file in use — the one the service starts again with after a crash or a reboot —
+    # left as it is until the copy passes the check the service's own start makes; then a key — or an API key, a token —
+    # pasted into it kept encrypted and taken out again, and only then the restart. A copy that does not pass is opened again
+    # or given up: the service, and the file it starts with, as they were.
+    # (A VM still on the version before: edited in place, checked and restarted as before.)
+    ssh_to "$VM" "$ZONE" --command "if sudo grep -q '^  edit)' /opt/ruletaker/deploy/gcp/vm-key.sh 2>/dev/null; then \
+        sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh edit; \
+      else sudo nano /etc/ruletaker/ruletaker.env; \
       if [ -f /opt/ruletaker/deploy/gcp/vm-key.sh ]; then sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh apply; \
       elif sudo -u ruletaker \$($RUN_ON_VM) plan --env /etc/ruletaker/ruletaker.env >/dev/null; then \
         sudo systemctl restart ruletaker && echo '已保存，服务已重启'; \
-      else echo '!! 设置文件有误（见上面），服务没有重启、还在按原来的设置运行：再运行 bash deploy/gcp/rt.sh edit 改正'; fi" -- -t
+      else echo '!! 设置文件有误（见上面），服务没有重启、还在按原来的设置运行：再运行 bash deploy/gcp/rt.sh edit 改正'; fi; fi" -- -t
     ;;
   set)
     # One setting changed from anywhere — a phone too (nano wants a Ctrl key a phone has not): every line of it replaced on the

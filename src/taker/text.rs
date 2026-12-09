@@ -3,7 +3,7 @@ use super::*;
 use crate::clock::day_spans_text;
 use crate::rules::{
     RACES_SHOWN, RULES, avg_price, cost, course_part, course_speed, course_stats, filled, lead_note, market_name, open_cost,
-    race_summary, race_text, races, speed_stats, spent_on, watch_stats,
+    race_summary, race_text, races, spent_on, watch_stats,
 };
 use crate::util::{DUST, bj, comma, g, median};
 
@@ -260,7 +260,7 @@ impl Taker {
     }
 
     pub fn speed_line(&self, now: i64) -> String {
-        let Some(sp) = speed_stats(&self.recs, now - 30 * DAY_MS) else { return String::new() };
+        let Some(sp) = self.speed_30d(now) else { return String::new() };
         let best = sp.get("best").cloned().unwrap_or(Value::Null);
         let ms = |key: &str| -> String {
             match sp.get(key).and_then(Value::as_f64) {
@@ -597,9 +597,10 @@ impl Taker {
             "version": super::control::version(), "mode": self.settings.mode, "env_mode": self.env_mode, "paused": self.paused,
             "blocked": if self.settings.mode == "on" { self.block(0.0, None) } else { String::new() }, "ready": self.ready(),
             "region": self.region, "usdt": self.usd(None).map(jf), "stream_connected": self.stream.connected(), "fast": self.fast,
-            "records": self.recs.len(), "today_spent": jf(spent_on(self.recs.values(), &day_of(now), &self.settings.mode)),
-            "today_pnl": jf(day_pnl(&self.recs, &day_of(now))),
-            "speed_30d": speed_stats(&self.recs, now - 30 * DAY_MS).map(Value::Object).unwrap_or(Value::Null),
+            // (the day's orders are among the recent records alone; the day's P&L as the loss stop holds it)
+            "records": self.recs.len(), "today_spent": jf(spent_on(self.recent_refs(), &day_of(now), &self.settings.mode)),
+            "today_pnl": jf(self.today_pnl()),
+            "speed_30d": self.speed_30d(now).map(Value::Object).unwrap_or(Value::Null),
             "loop_lag_ms": median(&mut lags).map(jf),
             "windows": windows.iter().take(20).map(|(start, slug, w)| {
                 let b = w.borrow();

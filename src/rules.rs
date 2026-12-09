@@ -440,10 +440,15 @@ pub fn spent_on<'a>(recs: impl IntoIterator<Item = &'a Obj>, day: &str, mode: &s
             continue;
         }
         for o in orders(rec) {
+            // (an order over that bought nothing — most pre-sent ones — spent nothing: passed over before its day is worked out)
+            let over = is_final(o.state());
+            if over && o.f("filled") <= 0.0 {
+                continue;
+            }
             if day_of(o.i("at")) != day {
                 continue;
             }
-            if is_final(o.state()) {
+            if over {
                 total += o.f("filled") * order_avg(o);
             } else {
                 total += o.f("shares") * o.f("limit");

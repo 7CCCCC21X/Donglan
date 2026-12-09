@@ -20,6 +20,9 @@ pub const CANDLE_GRACE_MS: i64 = 1_500;
 pub const TRADE_STALE_SHARE: f64 = 0.02;
 pub const TRADE_STALE_MIN_MS: f64 = 5_000.0;
 pub const REST_EVERY_S: f64 = 1.0;
+/// Binance's REST asked nothing more for this long at the least after a 429 or a 418 (s; longer when its Retry-After says
+/// so): read on every second while limited, it bans the address (418) for minutes to days.
+pub const LIMITED_WAIT_S: f64 = 60.0;
 pub const PUSH_LATE_MS: i64 = 2_500;
 
 pub type Getter = Rc<dyn Fn(String, Vec<(String, String)>) -> LocalBoxFuture<'static, Res<Value>>>;
@@ -45,6 +48,8 @@ pub struct IndexFeed {
     pub error: RefCell<String>,
     pub pushes: Cell<u64>,
     pub reads: Cell<u64>,
+    /// no REST request to Binance before this (mono s): limited (429) or banned (418), the wait it asked for
+    pub held_until: Cell<f64>,
     pub stopping: Event,
 }
 
@@ -70,6 +75,7 @@ impl IndexFeed {
             error: RefCell::new(String::new()),
             pushes: Cell::new(0),
             reads: Cell::new(0),
+            held_until: Cell::new(0.0),
             stopping: Event::new(),
         }
     }
@@ -135,13 +141,26 @@ impl IndexFeed {
     }
 
     pub async fn get(&self, path: &str, params: Vec<(String, String)>) -> Res<Value> {
-        let getter = self.getter.borrow().clone();
-        if let Some(g) = getter {
-            return g(path.to_string(), params).await;
+        let left = self.held_until.get() - mono();
+        if left > 0.0 {
+            return Err(RemoteError::new(format!("币安限流中，{} 秒后再读", left.ceil() as i64)));
         }
-        let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", crate::predict::quote(v))).collect();
-        let url = format!("{}/fapi/v1/{path}?{}", self.fapi, query.join("&"));
-        crate::http::http().request_json(&url, None, 8.0, &[]).await
+        let getter = self.getter.borrow().clone();
+        let answer = if let Some(g) = getter {
+            g(path.to_string(), params).await
+        } else {
+            let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", crate::predict::quote(v))).collect();
+            let url = format!("{}/fapi/v1/{path}?{}", self.fapi, query.join("&"));
+            crate::http::http().request_json(&url, None, 8.0, &[]).await
+        };
+        if let Err(error) = &answer {
+            if matches!(error.status(), 429 | 418) {
+                // (the wait Binance asked for, a minute at the least: every REST read — the price, the candles — holds off)
+                let wait = (error.retry_after as f64).max(LIMITED_WAIT_S);
+                self.held_until.set(self.held_until.get().max(mono() + wait));
+            }
+        }
+        answer
     }
 
     /// The close of exactly the index's 1-minute candle that opens at open_ms (a neighbouring minute is never taken).
@@ -181,8 +200,10 @@ impl IndexFeed {
                     let mut candles = self.candles.borrow_mut();
                     candles.insert(key.clone(), close);
                     if candles.len() > 400 {
-                        let old: Vec<(String, i64)> = candles.keys().take(100).cloned().collect();
-                        for k in old {
+                        // (the 100 oldest by their minute, whatever their symbol: the keys' own order is the symbol's first)
+                        let mut old: Vec<(String, i64)> = candles.keys().cloned().collect();
+                        old.sort_by_key(|k| k.1);
+                        for k in old.into_iter().take(100) {
                             candles.remove(&k);
                         }
                     }
@@ -334,6 +355,76 @@ mod tests {
         assert!(!f.push_index("XAUUSDT", Decimal::from_str("4013").unwrap(), now - 1, now)); // older
         assert_eq!(f.price_problem("XAUUSDT", now + 600_000, now), "");
         assert!(f.price_problem("XAUUSDT", now + 60_000, now + 30_000).starts_with("指数 30 秒未更新"));
+    }
+
+    #[test]
+    fn binance_limiting_holds_every_rest_read_off_for_the_wait_it_asks() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let f = IndexFeed::new(&["xauusdt"], "https://fapi.binance.test", "wss://fstream.binance.test/market");
+            let asked = Rc::new(Cell::new(0));
+            let seen = asked.clone();
+            let getter: Getter = Rc::new(move |_, _| {
+                seen.set(seen.get() + 1);
+                Box::pin(async { Err(crate::util::RemoteError::retry("HTTP 429: Too many requests", 7)) })
+            });
+            *f.getter.borrow_mut() = Some(getter);
+            assert!(f.read_price("XAUUSDT").await.is_err());
+            assert_eq!(asked.get(), 1);
+            // the price, a candle: neither asked of it again while held — a minute at the least, its own 7 s notwithstanding
+            for _ in 0..5 {
+                let e = f.read_price("XAUUSDT").await.unwrap_err();
+                assert!(e.msg.starts_with("币安限流中"), "{e}");
+            }
+            assert!(f.read_candle("XAUUSDT", 1_795_039_140_000).await.is_err());
+            assert_eq!(asked.get(), 1);
+            assert!(f.held_until.get() - mono() > LIMITED_WAIT_S - 1.0);
+            // a ban (418) asks longer: held for as long
+            f.held_until.set(0.0);
+            let getter: Getter =
+                Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::retry("HTTP 418: banned", 600)) }));
+            *f.getter.borrow_mut() = Some(getter);
+            assert!(f.read_price("XAUUSDT").await.is_err());
+            assert!(f.held_until.get() - mono() > 599.0);
+            // anything else (a 503): no hold
+            f.held_until.set(0.0);
+            let getter: Getter = Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::new("HTTP 503: down")) }));
+            *f.getter.borrow_mut() = Some(getter);
+            assert!(f.read_price("XAUUSDT").await.is_err());
+            assert_eq!(f.held_until.get(), 0.0);
+        });
+    }
+
+    #[test]
+    fn the_oldest_candles_are_let_go_whatever_their_symbol() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let f = IndexFeed::new(&["xauusdt", "clusdt"], "https://fapi.binance.test", "wss://fstream.binance.test/market");
+            let getter: Getter = Rc::new(|_, params| {
+                let open = params.iter().find(|(k, _)| k == "startTime").map(|(_, v)| v.parse::<i64>().unwrap()).unwrap();
+                Box::pin(async move { Ok(serde_json::json!([[open, "1", "1", "1", "2", "0", open + 59_999]])) })
+            });
+            *f.getter.borrow_mut() = Some(getter);
+            let start = 1_795_039_200_000i64;
+            // gold's windows first, then oil's — oil's the newest, and its symbol the first of the keys' order
+            for (symbol, from) in [("XAUUSDT", 0), ("CLUSDT", 390)] {
+                for i in from..from + 30 {
+                    let at = start + i * 900_000;
+                    assert!(f.ensure_start(symbol, at, at + 2_000).await.is_some());
+                }
+            }
+            for i in 30..390 {
+                let at = start + i * 900_000;
+                assert!(f.ensure_start("XAUUSDT", at, at + 2_000).await.is_some());
+            }
+            // (420 read: at the 401st the 100 oldest let go, 19 more after)
+            let candles = f.candles.borrow();
+            assert_eq!(candles.len(), 401 - 100 + 19);
+            // oil's, the newest, all kept; gold's oldest let go
+            assert_eq!(candles.keys().filter(|k| k.0 == "CLUSDT").count(), 30);
+            let oldest = candles.keys().map(|k| k.1).min().unwrap();
+            assert_eq!(oldest, start + 100 * 900_000 - 60_000);
+        });
     }
 
     #[test]

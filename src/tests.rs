@@ -50,6 +50,8 @@ pub struct FakePredict {
     pub created: RefCell<Vec<Vec<u8>>>,
     pub removed: RefCell<Vec<String>>,
     pub calls: RefCell<Vec<String>>,
+    /// the sign-in's requests that came with a token (Authorization) all the same
+    pub bearer_to_auth: Cell<usize>,
     pub create_error: RefCell<Option<RemoteError>>,
     pub fill_on_create: Cell<f64>,
     pub create_delay: Cell<f64>,
@@ -513,6 +515,9 @@ impl Transport for FakePredict {
             }
             let path = req.url.split("/v1").nth(1).unwrap_or("").to_string();
             let method = if req.payload.is_some() { "POST" } else { "GET" };
+            if path.starts_with("/auth") && req.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case("authorization")) {
+                self.bearer_to_auth.set(self.bearer_to_auth.get() + 1);
+            }
             if method == "POST" && path == "/orders" {
                 let raw = req.payload.as_deref().map(Vec::as_slice).unwrap_or(b"{}");
                 if raw != br#"{"data":{}}"# {
@@ -1078,6 +1083,12 @@ fn an_order_never_signs_in_on_its_way_while_the_token_is_good() {
         assert!(!api.usable());
         api.ensure_auth().await.unwrap();
         assert_eq!(signins(), before + 2);
+        // (and a token run out: the sign-ins never carried the one they replace)
+        api.jwt_exp.set(crate::util::now_ms() / 1000 - 600);
+        api.ensure_auth().await.unwrap();
+        assert_eq!((signins(), r.api.bearer_to_auth.get()), (before + 3, 0));
+        // (an order still carries the token it signed in for)
+        assert!(api.headers_for(0).iter().any(|(h, v)| h == "Authorization" && v.starts_with("Bearer ")));
     });
 }
 
@@ -1830,6 +1841,20 @@ fn telegram_says_why_the_bot_is_silent() {
         r.me.borrow_mut().telegram = Some(tg.clone());
         let check = control::self_check(&r.me).await;
         assert!(check.contains("Telegram：用户 9 发过"), "{check}");
+        // many others writing to the bot (anyone may): answered STRANGER_GAP_S apart in all — the queue the alarms wait in is
+        // never filled by them, nor held up — and the self-check names none of them
+        tg.reply("⛔ 告警", (42, 0));
+        for k in 0..300 {
+            let (text, from) = (if k % 2 == 0 { "/id" } else { "/status" }, 1000 + k);
+            tg.on_update(&json!({"update_id": 10 + k, "message": {"text": text, "chat": {"id": from}, "from": {"id": from}}}));
+        }
+        assert_eq!(tg.queue.borrow().len(), 1, "{:?}", tg.queue.borrow());
+        assert_eq!(tg.strangers.borrow().len(), crate::telegram::STRANGERS_KEPT);
+        let text = tg.health().1;
+        assert!(text.contains("有 16 个不是 ADMIN_USER_ID（42）的用户发过命令") && !text.contains("改成"), "{text}");
+        // the admin's own /id: answered whenever
+        tg.on_update(&json!({"update_id": 400, "message": {"text": "/id", "chat": {"id": 42}, "from": {"id": 42}}}));
+        assert_eq!(tg.queue.borrow().len(), 2);
         // no admin id yet: only /id answered, and said so
         let tg = Rc::new(crate::telegram::Telegram::new("", &[], 0, true, true, "222:x", fake.clone()));
         *tg.bot_name.borrow_mut() = "@rt_tokyo_bot".into();
@@ -2283,6 +2308,18 @@ fn the_order_test_holds_to_the_hard_switch_and_the_pause() {
         let text = control::order_test(&r.me).await;
         assert!(text.contains("已暂停"), "{text}");
         assert!(r.created().is_empty());
+        // … and the day's loss stop, as the pause
+        let r = rig(start() - 3_600_000, &[("RULE_MAX_DAILY_LOSS_USD", "25")]);
+        r.found().await;
+        r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [["0.40", "10"]], "asks": [["0.60", "10"]]}));
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.loss_stop = crate::obj! {"day" => crate::util::day_of(now), "pnl" => -30.0, "floor" => -25.0, "at" => now};
+        }
+        let text = control::order_test(&r.me).await;
+        assert!(text.contains("今天不再开新单") && text.contains("也是真实的单，也不做"), "{text}");
+        assert!(r.created().is_empty());
     });
 }
 
@@ -2595,6 +2632,46 @@ fn the_balance_keeps_what_an_unconfirmed_order_may_still_take() {
         // done, its fills older than the read: nothing aside (the chain has them)
         set(&r, "final", 50.0, now - 60_000);
         assert!((r.me.borrow().usd(None).unwrap() - 100.0).abs() < 1e-9);
+    });
+}
+
+#[test]
+fn an_order_whose_expiry_came_too_near_on_its_way_is_signed_again_at_once() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        // on its way, the clock comes to within two minutes of the expiry it was signed with: held back at the last check
+        let (me, clock, moved) = (Rc::downgrade(&r.me), r.clock.clone(), Rc::new(Cell::new(false)));
+        let api = r.me.borrow().api.clone();
+        let hook = moved.clone();
+        *api.pre_send.borrow_mut() = Some(Rc::new(move || {
+            if hook.replace(true) {
+                return;
+            }
+            let Some(me) = me.upgrade() else { return };
+            let expires = {
+                let t = me.borrow();
+                let rec = t.record(&slug_of(start()), Some("on")).unwrap();
+                crate::rules::orders(rec).map(|o| o.i("expires")).max().unwrap()
+            };
+            clock.set(expires * 1000 - taker::SEND_MIN_LEFT_MS + 1);
+        }));
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        assert!(moved.get());
+        let o = r.order(0);
+        assert!(o.state() == "not_sent" && o.s("error").starts_with("距订单签的到期时间不足"), "{o:?}");
+        {
+            let t = r.me.borrow();
+            let w = t.track.get(&slug_of(start())).unwrap().borrow();
+            assert_eq!((w.look_ms, w.held_back), (0, 1)); // looked at again at once, not half a minute on
+        }
+        // the next look: signed again, with an expiry Predict takes — and out
+        r.push(MID, book(&[("0.54", "100")], &[]));
+        r.sends().await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        let (sent, now) = (r.order(1), r.me.borrow().now());
+        assert!(sent.i("expires") * 1000 - now >= taker::SEND_MIN_LEFT_MS, "{sent:?}");
     });
 }
 
@@ -3038,6 +3115,35 @@ fn an_order_predict_cancelled_itself_is_said_so_one_we_withdrew_is_not() {
         let t = r.me.borrow();
         let rows = crate::rules::races(&t.recs, "on", 0);
         assert!(!crate::rules::race_text(&rows[0]).contains("当场就撤了"));
+    });
+}
+
+#[test]
+fn an_order_left_on_the_book_after_its_withdrawal_waits_for_late_fills_from_when_it_does_leave() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        r.api.remove_mode.set("phantom"); // (named as withdrawn, left on the book all the same)
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        r.advance(taker::FILL_READ_MS);
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).state(), "cancelling");
+        // past the settling time, still open: on the book again — asked again, an answer that names nothing
+        r.api.remove_mode.set("ignored");
+        r.advance(taker::REMOVE_SETTLE_MS);
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).state(), "open", "{:?}", r.order(0));
+        // more than a minute on it leaves the book: its late fills waited for from now, not from the first answer
+        let hash = r.order(0).s("hash").to_lowercase();
+        r.api.orders.borrow_mut().get_mut(&hash).unwrap().insert("status".into(), json!("CANCELLED"));
+        r.advance(taker::LATE_FILL_MS);
+        orders::follow(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.state(), o.i("left_ms")), ("closing", r.me.borrow().now()), "{o:?}");
+        r.advance(taker::LATE_FILL_MS);
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).state(), "final");
     });
 }
 
@@ -3595,6 +3701,20 @@ fn the_self_check_tries_each_spare_key() {
         assert!(text.contains("API Key：主用 + 备用 2 把，现在用第 1 把｜第 2 把（…B）可用"), "{text}");
         assert!(text.contains("❌ 备用 API Key 被 Predict 拒绝：第 3 把（…GKEY）"), "{text}");
         assert!(!text.contains("WRONGKEY"), "never the whole key: {text}");
+        // one at a time: another asked while one is under way is told so; the mark taken off once it is done
+        r.me.borrow_mut().checking = true;
+        assert_eq!(control::self_check(&r.me).await, "⏳ 自检正在进行，等它的结果（同一时间只做一次）");
+        r.me.borrow_mut().checking = false;
+        assert!(control::self_check(&r.me).await.contains("API Key："));
+        assert!(!r.me.borrow().checking);
+        // a spare whose budget is spent this minute (429): a good key — said so, and cooled, never told to be taken out
+        let r = rig(start() - 3_600_000, &[("RULE_API_KEY_2", "B")]);
+        r.found().await;
+        r.api.limited_keys.borrow_mut().insert("B".into());
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("第 2 把（…B）可用，这一分钟的额度用完了（429，先冷却"), "{text}");
+        assert!(!text.contains("被 Predict 拒绝"), "{text}");
+        assert!(r.me.borrow().api.key_cooling(1) > 0.0 && r.me.borrow().api.key_cooling(0) <= 0.0);
     });
 }
 
@@ -3742,6 +3862,23 @@ fn the_journal_is_made_durable_behind_the_order() {
 }
 
 #[test]
+fn the_empty_order_s_answer_is_read_for_what_it_says_of_the_region() {
+    use crate::taker::control::{Probe, order_probe};
+    let of = |msg: &str| order_probe(&RemoteError::new(msg)).0;
+    // refused as invalid: the endpoint takes orders here
+    assert_eq!(of("HTTP 400: order is invalid"), Probe::Usable);
+    assert_eq!(of("HTTP 422: unprocessable"), Probe::Usable);
+    // not from this region (451: for legal reasons); the sign-in refused
+    assert_eq!(of("HTTP 403: Forbidden"), Probe::Refused);
+    assert_eq!(of("HTTP 451: Unavailable For Legal Reasons"), Probe::Refused);
+    assert_eq!(of("HTTP 401: Unauthorized"), Probe::Refused);
+    // nothing told: limited before it was tried, the server's trouble, no answer
+    assert_eq!(of("HTTP 429: Too many requests"), Probe::Unclear);
+    assert_eq!(of("HTTP 503: down"), Probe::Unclear);
+    assert_eq!(of("timed out"), Probe::Unclear);
+}
+
+#[test]
 fn the_console_refuses_on_the_head_and_takes_no_flood() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -3784,6 +3921,20 @@ fn the_console_refuses_on_the_head_and_takes_no_flood() {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("\r\nX-Frame-Options: DENY\r\n"), "{head}");
         assert!(head.contains("\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"), "{head}");
+        // a head in pieces — a byte at a time, its blank line cut across two reads — read all the same (each piece looked
+        // through once)
+        for cut in [1usize, 3, 2] {
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let head = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n";
+            for piece in head.chunks(cut) {
+                sock.write_all(piece).await.unwrap();
+                sock.flush().await.unwrap();
+                crate::sync::sleep(0.002).await;
+            }
+            let (in_time, text) = answer(sock).await;
+            assert!(in_time && text.starts_with("HTTP/1.1 200"), "{cut}: {text}");
+        }
     });
 }
 
@@ -4494,6 +4645,58 @@ fn an_offer_ends_pre_sending_and_the_window_s_own_order_counts_the_pre_sent_ones
         presend_turn(&r).await;
         assert_eq!(r.created().len(), 4);
         assert!(presend_over(&r));
+    });
+}
+
+#[test]
+fn a_pause_withdraws_the_resting_order_and_leaves_a_pre_sent_one_to_predict() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        let made: Vec<String> = r.created().iter().map(|c| c["data"].sv("strategy").to_string()).collect();
+        assert_eq!(made, ["MARKET", "LIMIT"]);
+        let id_of = |presend: bool| {
+            let t = r.me.borrow();
+            let rec = t.record(&slug_of(start()), Some("on")).unwrap();
+            crate::rules::orders(rec).find(|o| o.t("presend") == presend).unwrap().s("id")
+        };
+        let (resting, pre_sent) = (id_of(false), id_of(true));
+        // paused at once: the resting LIMIT order withdrawn on its own, the MARKET one (Predict ends it, its removal maybe
+        // locked) never asked beside it
+        let reply = control::control(&r.me, "pause", "test").await;
+        assert!(reply.contains("1 张挂着的单已请求撤回"), "{reply}");
+        assert_eq!(*r.api.removed.borrow(), vec![resting.clone()]);
+        // past its read window, open still (resting, as a MARKET order should not): withdrawn as any other
+        r.advance(taker::PRESEND_READ_MS);
+        control::control(&r.me, "resume", "test").await;
+        control::control(&r.me, "pause", "test").await;
+        assert_eq!(*r.api.removed.borrow(), vec![resting, pre_sent]);
+    });
+}
+
+#[test]
+fn no_pre_sent_order_goes_while_the_allowance_last_read_is_short() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        // (the exchange's allowance read a moment ago: short of a pre-sent order's cost)
+        let exchange = {
+            let t = r.me.borrow();
+            let w = t.track.get(&slug_of(start())).unwrap().borrow();
+            let info = crate::predict::parse_market(w.market.as_ref().unwrap(), 0);
+            crate::wallet::exchange_key(info.neg_risk, info.yield_bearing).to_string()
+        };
+        let now = r.clock.get();
+        r.me.borrow_mut().allowance.insert(exchange.clone(), (now, WEI));
+        presend_turn(&r).await;
+        assert!(r.created().is_empty());
+        assert!(r.word().contains("授权额度不足"), "{}", r.word());
+        // enough: sent
+        r.me.borrow_mut().allowance.insert(exchange, (now, u128::MAX));
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
     });
 }
 
@@ -5754,6 +5957,8 @@ fn replay_lists_the_recordings_and_prints_a_window_from_its_file() {
     bytes.extend_from_slice(b"{\"e\":\"seen\",\"t\":3}\n{\"e\":\"seen\",\"t\":4}\n");
     std::fs::write(&torn, bytes).unwrap();
     assert_eq!(crate::replay::read(&torn).iter().map(|l| l["t"].as_i64().unwrap_or(0)).collect::<Vec<_>>(), [1, 4]);
+    // (read line by line for the timeline, whole with the text for --raw: the same lines)
+    assert_eq!(crate::replay::read_text(&torn).into_iter().map(|(_, v)| v).collect::<Vec<_>>(), crate::replay::read(&torn));
     // (the listing reads a recording's first line whatever follows it — and with a byte in it that is no character)
     std::fs::write(books.join("bad.jsonl"), b"{\"e\":\"window\",\"t\":1,\"name\":\"\xff\xe9\x87\x91\"}\n").unwrap();
     let listed = crate::replay::recordings(&books);
@@ -5955,11 +6160,22 @@ fn the_bot_s_replay_waits_out_the_race_seconds() {
         assert!(r.me.borrow().quiet_ms(start() - 300_000) > 0);
         let me = r.me.clone();
         let asked = tokio::task::spawn_local(async move { control::command(&me, "/replay", "").await });
+        // a recording asked meanwhile, and another: one is read at a time (the listing beside it, never kept from it)
+        let me = r.me.clone();
+        let one = tokio::task::spawn_local(async move { control::command(&me, "/replay", "11-19 06:00").await });
         crate::sync::sleep(0.3).await;
         assert!(!asked.is_finished(), "read in the race's seconds");
+        assert!(!one.is_finished(), "read in the race's seconds");
+        let busy = "⏳ 上一个回放还在读：等它发出来再发（这次没读）";
+        assert_eq!(control::command(&r.me, "/replay_1119_0600_gold", "").await, busy);
         r.advance(taker::QUIET_AFTER_MS + 1_000); // the race's seconds over
-        let text = tokio::time::timeout(std::time::Duration::from_secs(2), asked).await.unwrap().unwrap();
-        assert_eq!(text, "这份设置的记录库在内存里，没有录制\n");
+        let none = "这份设置的记录库在内存里，没有录制\n";
+        for task in [asked, one] {
+            assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), task).await.unwrap().unwrap(), none);
+        }
+        // read: the next one is
+        assert_eq!(control::command(&r.me, "/replay_1119_0600_gold", "").await, none);
+        assert!(!r.me.borrow().replaying);
     });
 }
 
@@ -6141,6 +6357,82 @@ fn events_for_part_of_the_fills_book_the_rest_at_the_limit() {
         let fills = told(&fake, &tg, "成交").await;
         assert!(fills.len() == 1 && fills[0].contains("买涨 55.0¢ × 30 份（累计 30/50；") && !fills[0].contains("限价记"), "{fills:?}");
         assert!(told(&fake, &tg, "记账更正").await.is_empty(), "nothing was told at another price");
+    });
+}
+
+#[test]
+fn a_read_of_the_match_events_cut_short_asks_about_fewer_orders_and_gives_none_up_for_it() {
+    run(async {
+        let (r, _fake, _tg) = filled_rig(50.0, &[]).await;
+        // a second order of the record's, with fills of its own
+        let key = crate::rules::rid(&slug_of(start()), "on");
+        let other = format!("0x{}", "ab".repeat(32));
+        let mut second = r.order(0);
+        second.insert("hash".into(), json!(other));
+        {
+            let mut t = r.me.borrow_mut();
+            let rec = t.recs.get_mut(&key).unwrap();
+            rec.get_mut("orders").and_then(Value::as_array_mut).unwrap().push(Value::Object(second));
+            t.pricing.insert((key.clone(), other.clone()));
+        }
+        // Predict's events: more pages than a read follows (each names a next one), none of them these orders'
+        *r.api.match_pages.borrow_mut() = (0..crate::predict::MATCH_PAGES + 2)
+            .map(|k| json!({"success": true, "cursor": format!("c{k}"), "data": [match_event("0xee", WEI, WEI / 2, 0)]}))
+            .collect();
+        let named = || {
+            let calls = r.api.calls.borrow();
+            let last = calls.iter().rev().find(|c| c.starts_with("GET /orders/matches") && !c.contains("&after=")).unwrap();
+            last.split("orderHashes=").nth(1).unwrap().split('&').next().unwrap().split(',').count()
+        };
+        // a day after the fills: a read of both cut short says nothing of either — neither given up, and the next read asks
+        // about fewer
+        r.clock.set(r.order(0).i("filled_ms") + taker::EXEC_GIVE_UP_MS);
+        orders::executions(&r.me).await;
+        assert_eq!(named(), 2);
+        assert!(!r.order(0).t("exec_gave_up") && !r.order(1).t("exec_gave_up"));
+        assert_eq!(r.me.borrow().exec_batch, 1);
+        // one asked about alone, cut short still: that is all a read of it holds — given up as any a day on
+        r.clock.set(r.order(0).i("exec_ms").max(r.order(1).i("exec_ms")));
+        orders::executions(&r.me).await;
+        assert_eq!(named(), 1);
+        assert_eq!([r.order(0).t("exec_gave_up"), r.order(1).t("exec_gave_up")].iter().filter(|g| **g).count(), 1);
+        // a read that holds all of its orders' events: as many asked about as before
+        r.api.match_pages.borrow_mut().clear();
+        r.advance(taker::EXEC_RETRY_MAX_MS);
+        orders::executions(&r.me).await;
+        assert_eq!(r.me.borrow().exec_batch, crate::predict::MATCH_HASHES);
+    });
+}
+
+#[test]
+fn a_p_l_worked_out_again_at_the_prices_read_latches_the_loss_stop() {
+    run(async {
+        let (r, fake, tg) = filled_rig(50.0, &[("RULE_MAX_DAILY_LOSS_USD", "5")]).await;
+        // settled before its price was read (a loss at the limit: 50 × 58¢ for nothing), within the day's floor at the
+        // limit … and past it at the price — and the fee — Predict's events give
+        let key = crate::rules::rid(&slug_of(start()), "on");
+        {
+            let mut t = r.me.borrow_mut();
+            let today = crate::util::day_of(t.now());
+            let rec = t.recs.get_mut(&key).unwrap();
+            rec.insert("result".into(), json!("down"));
+            rec.insert("pnl".into(), json!(-4.9));
+            rec.insert("settled_day".into(), json!(today));
+        }
+        assert!(r.me.borrow().loss_stop_why().is_empty());
+        r.api.exec_price.set(58 * WEI / 100);
+        r.api.match_fee_bps.set(200);
+        orders::executions(&r.me).await;
+        {
+            let t = r.me.borrow();
+            assert!(t.recs[&key].f("pnl") < -5.0, "{}", t.recs[&key].f("pnl"));
+            assert_eq!(t.loss_stop.s("day"), crate::util::day_of(t.now()), "latched");
+        }
+        let alarms = told(&fake, &tg, "按 Predict 的实际成交价重算后").await;
+        assert!(alarms.len() == 1 && alarms[0].contains("停机线"), "{alarms:?}");
+        // a profit settled later the same day does not lift it
+        r.me.borrow_mut().recs.get_mut(&key).unwrap().insert("pnl".into(), json!(10.0));
+        assert!(!r.me.borrow().loss_stop_why().is_empty());
     });
 }
 
@@ -6620,7 +6912,7 @@ fn a_fill_priced_and_not_told_yet_when_the_service_stopped_is_told_when_it_start
         {
             let mut t = r.me.borrow_mut();
             let now = t.now();
-            orders::price_order(&mut t, &key, &hash, &read, now);
+            orders::price_order(&mut t, &key, &hash, &read, true, now);
             t.save_key(&key);
             assert!(t.store.flush(10.0));
         }
@@ -6749,6 +7041,10 @@ fn trial_rig(pairs: &[(&str, &str)]) -> Rig {
         market.insert("speedBump".into(), json!({"delayMs": 250, "isRemovalLocked": true}));
     }
     r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [["0.48", "10"]], "asks": [["0.50", "10"]]}));
+    {
+        let mut t = r.me.borrow_mut();
+        t.balance_ms = t.now(); // (the balance just read)
+    }
     r.api.trip_ms.set(40);
     r.api.key_limits.borrow_mut().insert("k".into(), "ratelimit-limit: 500; ratelimit-remaining: 480".into());
     let feed = crate::stream::WalletFeed::detached("ok");
@@ -6758,7 +7054,7 @@ fn trial_rig(pairs: &[(&str, &str)]) -> Rig {
 }
 
 /// The trial's runs, by name: (the taker made ready for it, what is asked: "" or "buy").
-pub const TRIAL_RUNS: [&str; 28] = [
+pub const TRIAL_RUNS: [&str; 31] = [
     "plain",
     "reserved_buy",
     "refused",
@@ -6787,6 +7083,9 @@ pub const TRIAL_RUNS: [&str; 28] = [
     "buy_rests",
     "buy_no_book",
     "buy_no_asks",
+    "burst_book_low",
+    "burst_book_error",
+    "paper_unread_balance",
 ];
 
 fn trial_run(name: &str) -> (Rig, &'static str) {
@@ -6951,12 +7250,30 @@ fn trial_run(name: &str) -> (Rig, &'static str) {
             "buy"
         }
         "buy_no_book" => {
-            r.api.book_script.borrow_mut().extend([book(), json!("error")]);
+            // (the book read at the start, before each burst, then for the purchase)
+            r.api.book_script.borrow_mut().extend([book(), book(), book(), json!("error")]);
             "buy"
         }
         "buy_no_asks" => {
-            r.api.book_script.borrow_mut().extend([book(), json!({"bids": [["0.48", "10"]], "asks": []})]);
+            r.api.book_script.borrow_mut().extend([book(), book(), book(), json!({"bids": [["0.48", "10"]], "asks": []})]);
             "buy"
+        }
+        "burst_book_low" => {
+            // the market fell to a cent after the first order: no burst of cent orders goes out
+            r.api.book_script.borrow_mut().extend([book(), json!({"bids": [], "asks": [["0.01", "500"]]})]);
+            ""
+        }
+        "burst_book_error" => {
+            // the book unread before the second burst: it is not sent blind
+            r.api.book_script.borrow_mut().extend([book(), book(), json!("error")]);
+            ""
+        }
+        "paper_unread_balance" => {
+            // paper trading reads no balance on its own: the trial reads it
+            let mut t = r.me.borrow_mut();
+            t.settings.mode = "paper".into();
+            t.usdt = None;
+            ""
         }
         other => panic!("no such run: {other}"),
     };
@@ -6976,7 +7293,7 @@ async fn trial_done(name: &str) -> (String, Value, Rig) {
 }
 
 /// The trial's refusals, by name: what the operator is told when it does not start.
-pub const TRIAL_GATES: [&str; 26] = [
+pub const TRIAL_GATES: [&str; 28] = [
     "usage",
     "busy_now",
     "busy_soon",
@@ -7003,10 +7320,16 @@ pub const TRIAL_GATES: [&str; 26] = [
     "poor_buy",
     "test_while_trialing",
     "speed_while_trialing",
+    "down_first",
+    "loss_stopped",
 ];
 
 async fn trial_gate(name: &str) -> String {
-    let r = if name == "switch_off" { trial_rig(&[("LIVE_TRADING_ALLOWED", "off")]) } else { trial_rig(&[]) };
+    let r = match name {
+        "switch_off" => trial_rig(&[("LIVE_TRADING_ALLOWED", "off")]),
+        "loss_stopped" => trial_rig(&[("RULE_MAX_DAILY_LOSS_USD", "25")]),
+        _ => trial_rig(&[]),
+    };
     let mut args = "";
     match name {
         "usage" => args = "sell",
@@ -7048,6 +7371,22 @@ async fn trial_gate(name: &str) -> String {
         "poor_buy" => {
             r.me.borrow_mut().usdt = Some(101 * WEI / 100);
             args = "buy";
+        }
+        "down_first" => {
+            // (the book is quoted for the outcome listed first: Down's here)
+            if let Some(market) = r.api.markets.borrow_mut().get_mut(MID) {
+                market.insert(
+                    "outcomes".into(),
+                    json!([{"name": "Down", "indexSet": 1, "onChainId": TOKEN_DOWN},
+                                                        {"name": "Up", "indexSet": 2, "onChainId": TOKEN_UP}]),
+                );
+            }
+        }
+        "loss_stopped" => {
+            // the day's loss stop reached earlier today: no new order, a test's neither
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.loss_stop = crate::obj! {"day" => crate::util::day_of(now), "pnl" => -30.0, "floor" => -25.0, "at" => now};
         }
         other => panic!("no such gate: {other}"),
     }
@@ -7129,9 +7468,9 @@ async fn trial_last(name: &str) -> String {
     text
 }
 
-/// Reports of things no run here meets: a run's record, changed.
-fn trial_reports() -> Vec<(&'static str, Value)> {
-    let plain = crate::parity::vectors("trial.json")["runs"][0]["found"].clone();
+/// Reports of things no run here meets: a run's record (``plain``, the first run's), changed.
+fn trial_reports(plain: &Value) -> Vec<(&'static str, Value)> {
+    let plain = plain.clone();
     let with = |edit: &dyn Fn(&mut Value)| {
         let mut found = plain.clone();
         edit(&mut found);
@@ -7603,7 +7942,7 @@ fn the_wallet_s_events_come_over_a_connection_of_their_own() {
 #[test]
 fn the_trial_does_what_its_vector_says() {
     run(async {
-        let v = crate::parity::vectors("trial.json");
+        let v = crate::parity::vectors("trial-rust.json");
         assert_eq!(v.arr("runs").iter().map(|c| c.sv("name")).collect::<Vec<_>>(), TRIAL_RUNS);
         for case in v.arr("runs") {
             let name = case.sv("name");
@@ -7629,6 +7968,11 @@ fn the_trial_does_what_its_vector_says() {
             }
             let t = r.me.borrow();
             assert!(!t.trialing && !t.testing && !t.speeding, "{name}: the mark is off");
+            // a fill spent some of the balance: read again at once
+            let spent =
+                found.arr("steps").iter().flat_map(|s| s.arr("orders")).filter_map(Value::as_object).any(taker::trial::matched);
+            assert_eq!(t.balance_ms == 0, spent, "{name}: the balance read again after a fill");
+            assert!(t.usdt.is_some(), "{name}");
         }
     });
 }
@@ -7636,7 +7980,7 @@ fn the_trial_does_what_its_vector_says() {
 #[test]
 fn the_trial_s_refusals_are_the_vector_s() {
     run(async {
-        let v = crate::parity::vectors("trial.json");
+        let v = crate::parity::vectors("trial-rust.json");
         let gates = v["gates"].as_object().unwrap();
         assert_eq!(gates.keys().map(String::as_str).collect::<Vec<_>>(), TRIAL_GATES);
         for name in TRIAL_GATES {
@@ -7648,7 +7992,7 @@ fn the_trial_s_refusals_are_the_vector_s() {
 #[test]
 fn the_last_trial_is_told_again_as_the_vector_says() {
     run(async {
-        let v = crate::parity::vectors("trial.json");
+        let v = crate::parity::vectors("trial-rust.json");
         let lasts = v["lasts"].as_object().unwrap();
         assert_eq!(lasts.keys().map(String::as_str).collect::<Vec<_>>(), TRIAL_LASTS);
         for name in TRIAL_LASTS {
@@ -7674,8 +8018,8 @@ fn the_last_trial_is_told_again_as_the_vector_says() {
 
 #[test]
 fn the_trial_s_reports_and_small_parts_are_the_vector_s() {
-    let v = crate::parity::vectors("trial.json");
-    let reports = trial_reports();
+    let v = crate::parity::vectors("trial-rust.json");
+    let reports = trial_reports(&v["runs"][0]["found"]);
     assert_eq!(reports.len(), v.arr("reports").len());
     for ((name, found), case) in reports.iter().zip(v.arr("reports")) {
         assert_eq!((*name, found), (case.sv("name"), &case["found"]), "the vector's records are these");
@@ -7738,7 +8082,8 @@ fn the_trial_s_orders_and_requests() {
                 other => format!("<{other}>"),
             })
             .collect();
-        let want = ["aacmb", "Pr[OPEN]rr[CANCELLED]", "PPPPPPPPPPrr", "PPPPPPPPPPrrrrrrrrrr", "bPrrrx"];
+        // (the book read again before each burst)
+        let want = ["aacmb", "Pr[OPEN]rr[CANCELLED]", "bPPPPPPPPPPrr", "bPPPPPPPPPPrrrrrrrrrr", "bPrrrx"];
         assert_eq!(calls.concat(), want.concat());
     });
 }
@@ -7900,7 +8245,7 @@ fn the_trial_waits_for_the_wallet_s_events_and_lets_go_of_them_however_it_ends()
                 });
             }
         });
-        let v = crate::parity::vectors("trial.json");
+        let v = crate::parity::vectors("trial-rust.json");
         let told = |name: &str| v.arr("runs").iter().find(|c| c.sv("name") == name).map(|c| c["lines"].clone()).unwrap();
         // done to its end; stopped by a pause after its first step; let go of (the service stopping) in the middle of an
         // order's request, and while the subscription is still waited for
@@ -8030,13 +8375,14 @@ fn the_trial_s_clock() {
     });
 }
 
-/// tests/vectors/trial.json written anew from what this version does (the Python version is held to the same file):
-/// `cargo test write_the_trial_s_vector -- --ignored`, then read the difference.
+/// tests/vectors/trial-rust.json written anew from what this version does: `cargo test write_the_trial_s_vector --
+/// --ignored`, then read the difference. (The Python version, frozen at 12-09, keeps to tests/vectors/trial.json as it was
+/// then: since, the book is read again before each burst of cent orders — they go a read later.)
 #[test]
 #[ignore]
 fn write_the_trial_s_vector() {
     run(async {
-        let path = format!("{}/tests/vectors/trial.json", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/tests/vectors/trial-rust.json", env!("CARGO_MANIFEST_DIR"));
         let mut runs = vec![];
         for name in TRIAL_RUNS {
             let (text, found, _) = trial_done(name).await;
@@ -8050,10 +8396,9 @@ fn write_the_trial_s_vector() {
         for name in TRIAL_LASTS {
             lasts.insert(name.into(), json!(trial_last(name).await));
         }
-        // (the reports are made from the first run's record: the file holds it before they are)
+        // (the reports are made from the first run's record)
         let mut all = json!({"runs": runs, "gates": gates, "lasts": lasts, "reports": [], "units": []});
-        std::fs::write(&path, serde_json::to_string(&all).unwrap()).unwrap();
-        let reports: Vec<Value> = trial_reports()
+        let reports: Vec<Value> = trial_reports(&all["runs"][0]["found"])
             .into_iter()
             .map(|(name, found)| json!({"name": name, "lines": taker::trial::trial_report(&found), "found": found}))
             .collect();
@@ -8061,5 +8406,310 @@ fn write_the_trial_s_vector() {
         all["reports"] = json!(reports);
         all["units"] = json!(units);
         std::fs::write(&path, serde_json::to_string(&all).unwrap() + "\n").unwrap();
+    });
+}
+
+/// How long the last check before an order's bytes leave takes with two days of orders on record — 16 windows of ``each``
+/// (a pre-sent order that bought nothing leaves its record: a few each is what they hold; 225 each, every one of them kept, is
+/// far past it): `cargo test --release bench_the_last_check -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_the_last_check() {
+    run(async {
+        for (day_cap, each) in [("0", 6), ("5000", 6), ("0", 225), ("5000", 225)] {
+            let r = rig(start() - 3_600_000, &[("RULE_MAX_DAY_USD", day_cap)]);
+            let now = r.clock.get();
+            let hash = format!("0x{}", "cd".repeat(32));
+            {
+                let mut t = r.me.borrow_mut();
+                for w in 0..16i64 {
+                    let at = now - w * 3 * 3_600_000;
+                    let slug = format!("bench-{w}");
+                    // (the first three bought their part)
+                    let mut orders: Vec<Value> = (0..each)
+                        .map(|k| {
+                            let filled = if k < 3 { 60.0 } else { 0.0 };
+                            json!({"hash": format!("0x{w:04}{k:060}"), "state": "final", "at": at - 2_000 + k * 60, "shares": 60.0,
+                                   "limit": 0.65, "filled": filled, "avg": 0.57, "presend": true, "expires": at / 1000 + 300,
+                                   "final": "CANCELLED", "id": format!("{k}"), "ms": 30, "strategy": "MARKET", "filled_ms": at})
+                        })
+                        .collect();
+                    let start_ms = if w == 0 { now + 600_000 } else { at };
+                    if w == 0 {
+                        orders.push(json!({"hash": hash, "state": "placing", "at": now, "shares": 60.0, "limit": 0.65,
+                                           "filled": 0.0, "presend": true, "expires": now / 1000 + 300}));
+                        t.sending.insert(hash.clone(), slug.clone());
+                    }
+                    let rec = crate::obj! {"slug" => slug.clone(), "mode" => "on", "rule" => "gold_shut", "start_ms" => start_ms,
+                    "end_ms" => start_ms + 900_000, "orders" => json!(orders)};
+                    t.recs.insert(slug.clone(), rec);
+                    t.recent_keys.insert(slug);
+                }
+            }
+            let t = r.me.borrow();
+            assert_eq!(t.before_send(&hash), "", "it passes");
+            let n = 2_000;
+            let began = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(t.before_send(&hash));
+            }
+            let took = began.elapsed().as_secs_f64() / n as f64 * 1e6;
+            let began = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(t.block(39.0, Some(&hash)));
+            }
+            let block = began.elapsed().as_secs_f64() / n as f64 * 1e6;
+            eprintln!(
+                "RULE_MAX_DAY_USD={day_cap}: before_send {took:.1} µs, block {block:.1} µs ({} orders on record)",
+                16 * each + 1
+            );
+        }
+    });
+}
+
+/// deploy/gcp/vm-key.sh edit (rt.sh edit) against systemd's tools stood in for — the same stand-ins as the Python version's
+/// deploy tests (python/tests/test_deploy.py), python3 behind them — and this version's program (a release build) as the
+/// service's: the settings file in use replaced only by a copy that passes the service's check, a copy that does not edited
+/// again or given up, a key pasted in kept encrypted, and a failure after the copy took the file's place putting back the file
+/// and what is kept encrypted. Not run with the others (bash, python3 and a release build wanted; the VM's deploy runs the
+/// suite): `cargo build --release && cargo test --release the_settings_edited_in_a_copy -- --ignored`.
+#[test]
+#[ignore]
+fn the_settings_edited_in_a_copy_take_the_file_s_place_only_once_they_pass() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = env!("CARGO_MANIFEST_DIR");
+    let program = format!("{root}/target/release/ruletaker");
+    assert!(std::path::Path::new(&program).exists(), "a release build first: cargo build --release");
+    let python = std::fs::read_to_string(format!("{root}/python/tests/test_deploy.py")).unwrap();
+    // (its text as the Python file writes it: r"""…""" or """…""", none with an escape in it)
+    let fake = |name: &str| -> String {
+        let at = python.find(&format!("{name} = ")).unwrap() + name.len() + 3;
+        let text = python[at..].trim_start_matches('r').strip_prefix("\"\"\"").unwrap();
+        text[..text.find("\"\"\"").unwrap()].replace("#!PYTHON", "#!/usr/bin/env python3")
+    };
+    let key = "4c".repeat(32);
+    let base = "RULE_TAKER=paper\nPREDICT_API_KEY=k\nRULE_GOLD=on\n";
+    // (one rig a case: the edits its editor makes in turn, the answers typed, a check of the service's to fail from the
+    // n-th on — 0 none)
+    let case = |edits: &[&str], answers: &str, fail_plan_at: usize, before: &dyn Fn(&std::path::Path)| {
+        let dir = std::env::temp_dir().join(format!("rt-edit-{}-{}", std::process::id(), crate::util::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        let tool = |name: &str, text: &str| {
+            let path = dir.join("bin").join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let creds = tool("systemd-creds", &fake("FAKE_CREDS"));
+        let sdrun = tool("systemd-run", &fake("FAKE_RUN"));
+        let systemctl = tool("systemctl", &fake("FAKE_SYSTEMCTL"));
+        let count = dir.join("plans");
+        std::fs::write(&count, "0").unwrap();
+        let run = tool(
+            "program",
+            &format!(
+                "#!/usr/bin/env bash\nif [ \"$1\" = plan ] && [ {fail_plan_at} -gt 0 ]; then\n  n=$(( $(cat {c}) + 1 )); echo $n > {c}\n  \
+                 if [ $n -ge {fail_plan_at} ]; then echo 'plan refused (test)' >&2; exit 1; fi\nfi\nexec {program} \"$@\"\n",
+                c = count.display()
+            ),
+        );
+        // (the editor: each call the next line's edit — "keep", "set OLD NEW" a text replaced, "add LINE" a line added)
+        let edits_file = dir.join("edits");
+        std::fs::write(&edits_file, edits.join("\n")).unwrap();
+        let editor = tool(
+            "editor",
+            &format!(
+                "#!/usr/bin/env python3\nimport sys\nlines = open('{e}').read().splitlines()\nopen('{e}', 'w').write('\\n'.join(lines[1:]))\n\
+                 path = sys.argv[1]\nt = open(path).read()\nw = (lines[0] if lines else 'keep').split(' ')\n\
+                 if w[0] == 'set': t = t.replace(w[1], w[2])\nif w[0] == 'add': t += w[1] + '\\n'\nopen(path, 'w').write(t)\n",
+                e = edits_file.display()
+            ),
+        );
+        let env_file = dir.join("etc").join("ruletaker.env");
+        std::fs::write(&env_file, base).unwrap();
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        before(&env_file);
+        let unit = dir.join("ruletaker.service");
+        std::fs::write(
+            &unit,
+            "[Service]\nLoadCredentialEncrypted=predict_private_key\nLoadCredentialEncrypted=ruletaker_secrets\n",
+        )
+        .unwrap();
+        let (store, log) = (dir.join("cs").join("predict_private_key"), dir.join("log"));
+        std::fs::write(&log, "").unwrap();
+        let mut child = std::process::Command::new("bash")
+            .arg(format!("{root}/deploy/gcp/vm-key.sh"))
+            .arg("edit")
+            .env("RT_ENV", &env_file)
+            .env("RT_STORE", &store)
+            .env("RT_SSTORE", dir.join("cs").join("ruletaker_secrets"))
+            .env("RT_UNIT", &unit)
+            .env("RT_CREDS", &creds)
+            .env("RT_SYSTEMD_RUN", &sdrun)
+            .env("RT_SYSTEMCTL", &systemctl)
+            .env("RT_AS", "")
+            .env("RT_WAIT", "0")
+            .env("RT_RUN", &run)
+            .env("RT_EDITOR", &editor)
+            .env("FAKE_LOG", &log)
+            .env("FAKE_CREDS", &creds)
+            .env_remove("CREDENTIALS_DIRECTORY")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), answers.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!text.to_lowercase().contains(&key), "the key printed: {text}");
+        let kept = if store.exists() {
+            let opened =
+                std::process::Command::new(&creds).args(["decrypt", "--name=predict_private_key"]).arg(&store).arg("-").output();
+            String::from_utf8_lossy(&opened.unwrap().stdout).to_string()
+        } else {
+            String::new()
+        };
+        let mut left: Vec<String> =
+            std::fs::read_dir(dir.join("etc")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        left.retain(|f| f != "ruletaker.env");
+        if let Ok(stored) = std::fs::read_dir(dir.join("cs")) {
+            left.extend(stored.map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|f| f.ends_with(".prev")));
+        }
+        let restarts = std::fs::read_to_string(&log).unwrap().matches("systemctl restart").count();
+        let settings = std::fs::read_to_string(&env_file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out.status.code().unwrap_or(-1), text, settings, kept, restarts, left)
+    };
+    let none = |_: &std::path::Path| {};
+    // an edit that passes: in the file's place, the service restarted, nothing left beside it
+    let (code, text, settings, _, restarts, left) = case(&["set RULE_GOLD=on RULE_GOLD=off"], "", 0, &none);
+    assert!(code == 0 && settings.contains("RULE_GOLD=off") && restarts == 1 && left.is_empty(), "{code} {left:?} {text}");
+    // one that does not pass: said, Enter, edited again; given up (q, or no answer at all): the file as it was, no restart
+    let edits = ["set RULE_TAKER=paper RULE_TAKER=maybe", "set RULE_TAKER=maybe RULE_TAKER=paper"];
+    let (code, text, settings, _, restarts, left) = case(&edits, "\n", 0, &none);
+    assert!(
+        code == 0 && text.contains("设置有误") && settings == base && restarts == 0 && left.is_empty(),
+        "{code} {left:?} {text}"
+    );
+    for answers in ["q\n", ""] {
+        let edits = ["set RULE_TAKER=paper RULE_TAKER=maybe"];
+        let (code, text, settings, _, restarts, left) = case(&edits, answers, 0, &none);
+        assert!(code == 1 && text.contains("已放弃") && settings == base && restarts == 0 && left.is_empty(), "{code} {left:?}");
+    }
+    // a key pasted in: kept encrypted and out of the file
+    let pasted = format!("add PREDICT_PRIVATE_KEY={key}");
+    let (code, text, settings, kept, restarts, left) = case(&[pasted.as_str()], "", 0, &none);
+    assert!(
+        code == 0 && kept == format!("0x{key}") && !settings.contains(&key) && restarts == 1 && left.is_empty(),
+        "{code} {text}"
+    );
+    // nothing changed: no restart
+    let (code, text, _, _, restarts, left) = case(&["keep"], "", 0, &none);
+    assert!(code == 0 && text.contains("没有改动") && restarts == 0 && left.is_empty(), "{code} {text}");
+    // a copy left behind: opened again while newer than the file, dropped once the file changed since
+    let left_behind = |newer: bool| {
+        move |file: &std::path::Path| {
+            let copy = file.with_file_name("ruletaker.env.edit");
+            std::fs::write(&copy, base.replace("RULE_GOLD=on", "RULE_GOLD=off")).unwrap();
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+            let older = if newer { file } else { copy.as_path() };
+            std::fs::File::options().write(true).open(older).unwrap().set_modified(past).unwrap();
+        }
+    };
+    let (code, text, settings, _, restarts, _) = case(&["keep"], "", 0, &left_behind(true));
+    assert!(code == 0 && text.contains("上次") && settings.contains("RULE_GOLD=off") && restarts == 1, "{code} {text}");
+    let (code, text, settings, _, restarts, left) = case(&["keep"], "", 0, &left_behind(false));
+    assert!(code == 0 && settings == base && restarts == 0 && left.is_empty(), "{code} {left:?} {text}");
+    // the copy passed, the check once it took the file's place did not: the file and what is kept as they were
+    let (code, text, settings, kept, restarts, left) = case(&[pasted.as_str()], "", 2, &none);
+    assert!(code == 1 && settings == base && kept.is_empty() && restarts == 0 && left.is_empty(), "{code} {left:?} {text}");
+    assert!(text.contains("恢复原样"), "{text}");
+}
+
+#[test]
+fn the_speed_figures_are_held_between_the_console_s_reads_and_through_the_race_s_seconds() {
+    run(async {
+        // the makers' moment 5 minutes before the start; the first read 20 s before it
+        let moment = start() - 300_000;
+        let r = rig(moment - 20_000, &[("RULE_LEAD_MINUTES", "5")]);
+        r.found().await;
+        let timed = |r: &Rig, n: i64| {
+            let mut t = r.me.borrow_mut();
+            let at = t.now() - 3_600_000;
+            let orders: Vec<Value> = (0..3)
+                .map(|k| {
+                    json!({"hash": format!("0x{n:04}{k:060}"), "state": "final", "at": at, "shares": 10.0, "limit": 0.5,
+                                "filled": 10.0, "avg": 0.5, "sent_wall": at + 30, "seen_wall": at, "book_ts": at - 40,
+                                "answered_wall": at + 70})
+                })
+                .collect();
+            let rec = crate::obj! {"slug" => format!("timed-{n}"), "mode" => "on", "rule" => "gold_shut", "start_ms" => at,
+            "end_ms" => at + 900_000, "orders" => json!(orders)};
+            t.recs.insert(format!("timed-{n}"), rec);
+        };
+        let orders = |r: &Rig| r.me.borrow().state()["speed"]["orders"].as_i64().unwrap_or(0);
+        timed(&r, 1);
+        assert_eq!(orders(&r), 3);
+        // more on record: the figures held while the console reads again within SPEED_HELD_MS …
+        timed(&r, 2);
+        r.advance(control::SPEED_HELD_MS - 1);
+        assert_eq!(orders(&r), 3);
+        // … and in the race's seconds whenever it reads (32 s on: 12 s into them)
+        r.clock.set(moment + 12_000);
+        assert!(r.me.borrow().quiet_ms(moment + 12_000) > 0);
+        assert_eq!(orders(&r), 3);
+        assert!(r.me.borrow().summary()["speed_30d"]["orders"] == 3);
+        // the race's seconds over: worked out again
+        r.clock.set(moment + taker::QUIET_AFTER_MS + 1);
+        assert_eq!(orders(&r), 6);
+        assert!(r.me.borrow().summary()["speed_30d"]["orders"] == 6);
+    });
+}
+
+/// How long the console's state (/api/state, asked every 3 s while the page is open) takes with 90 days of windows on record (8
+/// a day, 6 orders each): `cargo test --release bench_the_console_s_state -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_the_console_s_state() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        let now = r.clock.get();
+        {
+            let mut t = r.me.borrow_mut();
+            for w in 0..720i64 {
+                let at = now - w * 3 * 3_600_000;
+                let orders: Vec<Value> = (0..6)
+                    .map(|k| {
+                        json!({"hash": format!("0x{w:04}{k:060}"), "state": "final", "at": at + k * 60, "shares": 60.0, "limit": 0.65,
+                               "filled": if k < 3 { 60.0 } else { 0.0 }, "avg": 0.57, "sent_wall": at + k * 60, "seen_wall": at - 5,
+                               "book_ts": at - 40, "look_wall": at - 4, "answered_wall": at + k * 60 + 35, "fresh": k == 0, "via": "ws"})
+                    })
+                    .collect();
+                let rec = crate::obj! {"slug" => format!("bench-{w}"), "mode" => "on", "rule" => "gold_shut", "start_ms" => at,
+                "end_ms" => at + 900_000, "orders" => json!(orders), "result" => "up", "pnl" => 3.5,
+                "settled_day" => crate::util::day_of(at + 1_000_000)};
+                t.recs.insert(format!("bench-{w}"), rec);
+            }
+        }
+        let t = r.me.borrow();
+        let n = 200;
+        let began = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(t.state());
+        }
+        eprintln!("console state: {:.0} µs ({} records)", began.elapsed().as_secs_f64() / n as f64 * 1e6, t.recs.len());
+        let began = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(crate::rules::speed_stats(&t.recs, now - 30 * 86_400_000));
+        }
+        eprintln!("  of it speed_stats: {:.0} µs", began.elapsed().as_secs_f64() / n as f64 * 1e6);
+        let began = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(crate::rules::open_cost(&t.recs));
+        }
+        eprintln!("  of it open_cost: {:.0} µs", began.elapsed().as_secs_f64() / n as f64 * 1e6);
     });
 }
