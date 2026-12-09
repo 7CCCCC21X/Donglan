@@ -1717,10 +1717,12 @@ mod tests {
         assert_eq!((split.index, split.split), (None, true));
         // one outcome listed: no 50/50 (nothing else names a result: none)
         assert_eq!(predict_resolution(&market(json!([up(json!("1"))]))), None);
-        // amounts that are none: not read
+        // amounts that are none: not read — among them ones that would otherwise name a winner (a sum above 0, one paying)
         for bad in [json!("NaN"), json!("inf"), json!("-1")] {
             assert_eq!(predict_resolution(&market(json!([up(bad.clone()), down(json!("1"))]))), None, "{bad}");
         }
+        assert_eq!(predict_resolution(&market(json!([up(json!("-1")), down(json!("2"))]))), None);
+        assert_eq!(predict_resolution(&market(json!([up(json!("inf")), down(json!("0"))]))), None);
     }
 
     #[test]

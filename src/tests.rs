@@ -4084,6 +4084,59 @@ fn the_probe_counts_the_429s_of_its_own_requests() {
     });
 }
 
+static PROBE_BOOKS_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The probe's stand-in API with the key's minute spent: the markets read, every book read refused (429), and counted.
+fn probe_books_429(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    if path.ends_with("/orderbook") {
+        PROBE_BOOKS_ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return probe_429(method, path, body);
+    }
+    let q: i64 = path.rsplit_once("btc-updown-15m-").and_then(|(_, q)| q.parse().ok()).unwrap_or(0);
+    let data = json!({"markets": [{"id": format!("m{}", q % 1800 / 900), "conditionId": "0x01", "title": "BTC Up or Down"}]});
+    let body = json!({"success": true, "data": data}).to_string();
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+#[test]
+fn the_probe_reads_no_more_books_beside_the_pushes_once_the_key_is_limited() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    run(async {
+        let (api_port, _) = crate::http::tests::serve(probe_books_429, 0).await;
+        // the pushes: subscriptions answered, the connection kept until the probe ends it
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = listener.local_addr().unwrap().port();
+        tokio::task::spawn_local(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(frame)) = ws.next().await {
+                if let Message::Text(text) = frame {
+                    let msg: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+                    if msg["method"] == "subscribe" {
+                        let answer = json!({"type": "R", "requestId": msg["requestId"], "success": true});
+                        let _ = ws.send(Message::text(answer.to_string())).await;
+                    }
+                }
+            }
+        });
+        let pairs = [
+            ("RULE_TAKER", "off"),
+            ("RULE_REGION", "test"),
+            ("BINANCE_WS_URL", "ws://127.0.0.1:9"),
+            ("PREDICT_RATE_PER_MIN", "6000"),
+        ];
+        let config = Config::from_env(&env_of(&pairs)).unwrap();
+        let base = format!("http://127.0.0.1:{api_port}/v1");
+        let say = crate::Say::keeping();
+        let p = crate::probe(config, 2, &base, &format!("ws://127.0.0.1:{ws_port}/ws"), 1.0, &say).await;
+        // the two rounds' reads, then the reads beside the pushes (one every 0.1 s for 1 s) — stopped at the first 429: the
+        // key's budget is the service's own
+        assert_eq!(PROBE_BOOKS_ASKED.load(std::sync::atomic::Ordering::SeqCst), 2 + 1);
+        assert_eq!(p.limited, 2 + 1);
+    });
+}
+
 #[test]
 fn the_rest_reads_at_the_moment_keep_within_the_key_s_budget() {
     let every = |pairs: &[(&str, &str)]| rig(start(), pairs).me.borrow().verify_every();

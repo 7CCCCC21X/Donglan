@@ -1524,10 +1524,12 @@ mod tests {
         s.take_from(1, "7", &frame(302, 9.0));
         s.take_from(0, "7", &frame(302, 5.0)); // (connection 0, behind)
         assert_eq!(offered(&s), "9");
-        // a REST read that replaced the book within its stamp: a push of the one it replaced is older too
+        // a REST read that replaced the book within its stamp: a push of the one it replaced is older too (stamped as this
+        // stream's frames are: each stream's own start — a millisecond may have gone by since the first's)
         let (s, _, frame) = watched(2);
+        let t1 = frame(0, 0.0)["updateTimestampMs"].as_i64().unwrap();
         s.take_from(0, "7", &frame(400, 30.0));
-        assert!(s.merge("7", vec![], predict_levels(&json!([[0.59, 8]]), false), mono(), t0 + 400));
+        assert!(s.merge("7", vec![], predict_levels(&json!([[0.59, 8]]), false), mono(), t1 + 400));
         s.take_from(1, "7", &frame(400, 30.0));
         assert_eq!(offered(&s), "8");
 
