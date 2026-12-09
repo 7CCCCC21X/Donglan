@@ -70,6 +70,16 @@ pub struct Book {
     pub at: f64,
 }
 
+impl Book {
+    /// What tells a book from another of the same stamp (Predict's stamp is to the millisecond: two books may share one).
+    pub fn digest(bids: &[Level], asks: &[Level]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (bids, asks).hash(&mut h);
+        h.finish()
+    }
+}
+
 /// A book the pushes brought lately: Predict's stamp on it (0: none stated) and its version, when its first copy came
 /// (monotonic), and the connections that have brought it (a bit each).
 struct Seen {
@@ -79,7 +89,8 @@ struct Seen {
     bits: u8,
 }
 
-/// The books remembered of a market, for timing the connections against each other (clock_arrival).
+/// The books remembered of a market, for timing the connections against each other (clock_arrival); and the books replaced
+/// within the stamp of the book in hand (Book::digest), at the most.
 const RECENT: usize = 8;
 /// A book in hand stamped further ahead of this machine's clock than this is not believed: nothing is dropped as older than
 /// it (a stamp gone wrong must never shut the pushes out).
@@ -133,6 +144,10 @@ pub struct BookStream {
     /// that book: a bit each, none when a REST read brought it). A frame stamped earlier is an older book — unless its
     /// connection is one of these: what such a connection brings next is the newer by its own order, whatever the clock says
     here: RefCell<HashMap<String, (i64, u8)>>,
+    /// market id -> (the stamp of the book in hand, the books in hand before it that Predict stamped the same — replaced
+    /// within that millisecond, their digests): one of these brought again at that stamp, by a connection that has not
+    /// brought the book in hand, or by a REST read, is a copy of an older book — dropped as one stamped earlier would be
+    replaced: RefCell<HashMap<String, (i64, Vec<u64>)>>,
     /// markets whose book changed since the taker last looked
     pub changed: RefCell<HashSet<String>>,
     pub arrivals: Cell<u64>,
@@ -178,6 +193,7 @@ impl BookStream {
             versions: RefCell::new(HashMap::new()),
             recent: RefCell::new(HashMap::new()),
             here: RefCell::new(HashMap::new()),
+            replaced: RefCell::new(HashMap::new()),
             changed: RefCell::new(HashSet::new()),
             arrivals: Cell::new(0),
             pushed: Event::new(),
@@ -328,7 +344,20 @@ impl BookStream {
                 }
             }
             let same = old.map(|o| *o.bids == bids && *o.asks == asks).unwrap_or(false);
+            // a read Predict answered from a book older than the one in hand — stamped earlier, or one replaced within its
+            // stamp —: dropped, as a push of it would be (it came after the push that brought the newer one). The same book
+            // as in hand, whatever its stamp: kept fresh by it, as ever
+            if !same && self.older(mid, stamp, seen, false, || Book::digest(&bids, &asks)) {
+                drop(books);
+                if let Some(recorder) = self.recorder.borrow().clone() {
+                    recorder.seen(mid, &sight, true);
+                }
+                return false;
+            }
             let had = old.is_some();
+            if !same {
+                self.replacing(mid, old, stamp);
+            }
             books.insert(mid.to_string(), Book { bids: Rc::new(bids), asks: Rc::new(asks), at: now });
             if same {
                 drop(books);
@@ -376,7 +405,25 @@ impl BookStream {
             _ => false,
         };
         let (in_hand, there) = self.here.borrow().get(mid).copied().unwrap_or((0, 0));
-        let by_clock = there & bit == 0 && stamp > 0 && stamp < in_hand && in_hand <= wall + AHEAD_MS;
+        let (bids, asks, same) = {
+            let books = self.books.borrow();
+            let old = books.get(mid);
+            let bids = match data.get("bids") {
+                Some(rows @ Value::Array(_)) => Rc::new(predict_levels(rows, true)),
+                _ => old.map(|o| o.bids.clone()).unwrap_or_default(),
+            };
+            let asks = match data.get("asks") {
+                Some(rows @ Value::Array(_)) => Rc::new(predict_levels(rows, false)),
+                _ => old.map(|o| o.asks.clone()).unwrap_or_default(),
+            };
+            let same = old.map(|o| *o.bids == *bids && *o.asks == *asks).unwrap_or(false);
+            (bids, asks, same)
+        };
+        let by_clock = there & bit == 0 && self.older(mid, stamp, wall, same, || Book::digest(&bids, &asks));
+        // the book in hand again, but it was in hand earlier within its stamp too (back to what it was within a millisecond):
+        // which of the two this connection brings cannot be told — it is not counted among those that brought the book in
+        // hand (what it brings next is judged by the clock)
+        let twice = same && stamp > 0 && stamp == in_hand && self.replaced_within(mid, stamp, Book::digest(&bids, &asks));
         if by_version || by_clock {
             self.clock_arrival(n, mid, stamp, sight.version, false);
             if let Some(recorder) = self.recorder.borrow().clone() {
@@ -391,21 +438,21 @@ impl BookStream {
         let changed = {
             let mut books = self.books.borrow_mut();
             let old = books.get(mid);
-            let bids = match data.get("bids") {
-                Some(rows @ Value::Array(_)) => Rc::new(predict_levels(rows, true)),
-                _ => old.map(|o| o.bids.clone()).unwrap_or_default(),
-            };
-            let asks = match data.get("asks") {
-                Some(rows @ Value::Array(_)) => Rc::new(predict_levels(rows, false)),
-                _ => old.map(|o| o.asks.clone()).unwrap_or_default(),
-            };
-            let same = old.map(|o| *o.bids == *bids && *o.asks == *asks).unwrap_or(false);
             let had = old.is_some();
+            if !same {
+                self.replacing(mid, old, stamp);
+            }
             books.insert(mid.to_string(), Book { bids, asks, at: mono() });
             {
                 // (the book in hand as this frame leaves it: another book — it reads otherwise, or Predict stamped it later —
                 // that this connection alone has brought so far; or the same one, brought by this connection too)
-                let hand = if !same || stamp > in_hand { (stamp, bit) } else { (in_hand, there | bit) };
+                let hand = if !same || stamp > in_hand {
+                    (stamp, bit)
+                } else if twice {
+                    (in_hand, there)
+                } else {
+                    (in_hand, there | bit)
+                };
                 let mut here = self.here.borrow_mut();
                 match here.get_mut(mid) {
                     Some(held) => *held = hand,
@@ -431,6 +478,47 @@ impl BookStream {
             self.told(mid);
         }
         self.record(mid, &sight, changed);
+    }
+
+    /// A book Predict stamped ``stamp`` (0: none stated), brought at ``wall``: older than the book in hand by Predict's clock
+    /// — stamped earlier; or within its stamp, another (not ``same`` as it) and one of those it replaced (``digest``: the
+    /// book's). Never against a book in hand whose stamp cannot be right (AHEAD_MS).
+    fn older(&self, mid: &str, stamp: i64, wall: i64, same: bool, digest: impl Fn() -> u64) -> bool {
+        let (in_hand, _) = self.here.borrow().get(mid).copied().unwrap_or((0, 0));
+        if stamp <= 0 || stamp > in_hand || in_hand > wall + AHEAD_MS {
+            return false;
+        }
+        stamp < in_hand || (!same && self.replaced_within(mid, stamp, digest()))
+    }
+
+    /// Whether a book of ``digest`` was in hand within ``stamp`` and replaced since.
+    fn replaced_within(&self, mid: &str, stamp: i64, digest: u64) -> bool {
+        self.replaced.borrow().get(mid).is_some_and(|(at, gone)| *at == stamp && gone.contains(&digest))
+    }
+
+    /// The book in hand (``old``) about to be replaced by another Predict stamped ``stamp``: remembered when the two share
+    /// their stamp (a copy of it brought later is older); a book of another stamp starts the list afresh.
+    fn replacing(&self, mid: &str, old: Option<&Book>, stamp: i64) {
+        let in_hand = self.here.borrow().get(mid).map(|h| h.0).unwrap_or(0);
+        let mut replaced = self.replaced.borrow_mut();
+        match old {
+            Some(o) if stamp > 0 && stamp == in_hand => {
+                let d = Book::digest(&o.bids, &o.asks);
+                let entry = replaced.entry(mid.to_string()).or_insert_with(|| (stamp, vec![]));
+                if entry.0 != stamp {
+                    *entry = (stamp, vec![]);
+                }
+                if !entry.1.contains(&d) {
+                    entry.1.push(d);
+                    if entry.1.len() > RECENT {
+                        entry.1.remove(0);
+                    }
+                }
+            }
+            _ => {
+                replaced.remove(mid);
+            }
+        }
     }
 
     /// Which connection brought a book first, and how much later each other one brought the same book — the book Predict
@@ -487,6 +575,8 @@ impl BookStream {
         if self.conns.iter().all(|c| !c.subscribed.borrow().contains(mid)) {
             self.recent.borrow_mut().remove(mid);
             self.here.borrow_mut().remove(mid);
+            self.replaced.borrow_mut().remove(mid);
+            self.rest_books.borrow_mut().remove(mid);
             self.books.borrow_mut().remove(mid);
             self.versions.borrow_mut().remove(mid);
             self.stamps.borrow_mut().remove(mid);
@@ -1346,11 +1436,16 @@ mod tests {
     #[test]
     fn a_market_forgotten_starts_over() {
         let (s, _, frame) = watched(2);
+        let t0 = frame(0, 0.0)["updateTimestampMs"].as_i64().unwrap();
         s.take_from(0, "7", &frame(500, 10.0));
         s.take_from(1, "7", &frame(400, 9.0)); // (older than the book in hand: dropped)
         assert_eq!((offered(&s), s.hedge().unwrap()), ("10".to_string(), (vec![1, 0], None, 0)));
+        // (a REST read that replaced it within its stamp: one replaced, the book in hand a read's)
+        assert!(s.merge("7", vec![], predict_levels(&json!([[0.59, 11]]), false), mono(), t0 + 500));
+        assert!(!s.replaced.borrow().is_empty() && s.via_rest("7"));
         s.forget("7"); // (no connection serves it any more)
         assert!(s.held("7").is_none() && s.stamp("7").is_none());
+        assert!(s.replaced.borrow().is_empty() && !s.via_rest("7"));
         s.take_from(1, "7", &frame(400, 9.0)); // nothing is older than no book
         assert_eq!(offered(&s), "9");
         // ...and the books remembered went with it: what connection 0 brought before is no copy now
@@ -1379,6 +1474,75 @@ mod tests {
         assert!(s.merge("7", vec![], asks, mono(), 0));
         s.take_from(1, "7", &frame(300, 25.0));
         assert_eq!(offered(&s), "25");
+    }
+
+    #[test]
+    fn a_rest_read_of_a_book_older_than_the_one_in_hand_is_dropped() {
+        let (s, told, frame) = watched(2);
+        let t0 = frame(0, 0.0)["updateTimestampMs"].as_i64().unwrap();
+        let asks = |n: i64| predict_levels(&json!([[0.59, n]]), false);
+        s.take_from(0, "7", &frame(300, 30.0));
+        // a read asked after that push came, answered from a book Predict stamped earlier (a REST server behind the pushes):
+        // dropped — the book in hand stays, the taker is not told
+        assert!(!s.merge("7", vec![], asks(25), mono(), t0 + 200));
+        assert_eq!((told.get(), offered(&s), s.via_rest("7")), (1, "30".to_string(), false));
+        // the same book as in hand, whatever its stamp: it keeps the book fresh as ever
+        let held = s.held("7").unwrap().2;
+        assert!(!s.merge("7", vec![], asks(30), mono(), t0 + 200));
+        assert!(s.held("7").unwrap().2 > held);
+        // stamped later: taken
+        assert!(s.merge("7", vec![], asks(20), mono(), t0 + 400));
+        assert_eq!((told.get(), offered(&s), s.via_rest("7")), (2, "20".to_string(), true));
+    }
+
+    #[test]
+    fn a_book_replaced_within_its_millisecond_is_not_brought_back_by_a_connection_behind() {
+        // (Predict's stamp is to the millisecond: two books of the same one are told apart by what they hold)
+        let (s, told, frame) = watched(3);
+        let t0 = frame(0, 0.0)["updateTimestampMs"].as_i64().unwrap();
+        s.take_from(0, "7", &frame(300, 30.0));
+        s.take_from(0, "7", &frame(300, 0.0)); // (the offer taken within that millisecond)
+        assert_eq!((told.get(), offered(&s)), (2, String::new()));
+        s.take_from(1, "7", &frame(300, 30.0)); // connection 1, behind, with the first of them: dropped
+        assert_eq!((told.get(), offered(&s)), (2, String::new()));
+        assert!(!s.merge("7", vec![], predict_levels(&json!([[0.59, 30]]), false), mono(), t0 + 300)); // a REST read of it too
+        assert_eq!((told.get(), offered(&s)), (2, String::new()));
+        // a book not seen before, though of that millisecond — connection 2's first, just connected: the newer, taken
+        s.take_from(2, "7", &frame(300, 12.0));
+        assert_eq!((told.get(), offered(&s)), (3, "12".to_string()));
+        s.take_from(1, "7", &frame(300, 0.0)); // (connection 1's next: replaced too)
+        assert_eq!(offered(&s), "12");
+        // a millisecond later: what was replaced before no longer counts — the clock alone tells, nothing kept of it
+        s.take_from(1, "7", &frame(301, 30.0));
+        assert_eq!(offered(&s), "30");
+        assert!(s.replaced.borrow().get("7").is_none());
+        // replaced within that millisecond; then the book in hand stamped anew as it is (the same book, a later stamp) and
+        // replaced within that one: what it replaced there is what counts
+        s.take_from(1, "7", &frame(301, 5.0));
+        s.take_from(1, "7", &frame(302, 5.0));
+        s.take_from(1, "7", &frame(302, 9.0));
+        s.take_from(0, "7", &frame(302, 5.0)); // (connection 0, behind)
+        assert_eq!(offered(&s), "9");
+        // a REST read that replaced the book within its stamp: a push of the one it replaced is older too
+        let (s, _, frame) = watched(2);
+        s.take_from(0, "7", &frame(400, 30.0));
+        assert!(s.merge("7", vec![], predict_levels(&json!([[0.59, 8]]), false), mono(), t0 + 400));
+        s.take_from(1, "7", &frame(400, 30.0));
+        assert_eq!(offered(&s), "8");
+
+        // back to what it was within a millisecond, on the connection ahead: each taken
+        let (s, _, frame) = watched(2);
+        for n in [30.0, 0.0, 30.0] {
+            s.take_from(0, "7", &frame(500, n));
+        }
+        assert_eq!(offered(&s), "30");
+        // the connection behind brings the three in turn: its first one is the book in hand again — which of the two it is
+        // cannot be told, so its next is judged by the clock and the books replaced: the one between them dropped
+        s.take_from(1, "7", &frame(500, 30.0));
+        s.take_from(1, "7", &frame(500, 0.0));
+        assert_eq!(offered(&s), "30");
+        s.take_from(1, "7", &frame(500, 30.0));
+        assert_eq!(offered(&s), "30");
     }
 
     #[test]

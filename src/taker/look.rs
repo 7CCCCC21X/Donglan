@@ -268,7 +268,7 @@ pub fn presign(t: &mut Taker, now: i64) {
         }
         let rule = b.rule();
         let limit = Decimal::from(t.settings.price(rule.key)) / Decimal::from(100);
-        if limit <= Decimal::ZERO || !t.finished(&slug, rule, false).is_empty() {
+        if !crate::rules::live_rule(&t.settings, rule) || !t.finished(&slug, rule, false).is_empty() {
             continue;
         }
         let rec = t.record(&slug, Some("on"));
@@ -357,6 +357,10 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 watch_due.set(true);
             }
         }
+        if !course && !crate::rules::live_rule(&t.settings, rule) {
+            b.word = super::RULE_OFF_WORD.into();
+            return Ok(());
+        }
         let mut cents = if course { t.live_cents(rule) } else { t.settings.price(rule.key) };
         let early = course && now - b.start < LIVE_FULL_MS;
         if early {
@@ -364,6 +368,24 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         let done = t.finished(slug, rule, course);
         if !done.is_empty() {
+            if !course {
+                // (its shares all held — pre-sent orders on their way —: the pushed book looked at all the same, so an offer at
+                // the rule's price is on the record from its first sight and ends the pre-sending — the shares that come free
+                // are this look's to buy)
+                if let Some((bids, asks)) = b.mid().and_then(|mid| t.stream.book(&mid)) {
+                    let limit = Decimal::from(t.settings.price(rule.key)) / Decimal::from(100);
+                    let levels = offered(&bids, &asks, rule.side, limit);
+                    let best: Vec<Level> = offered(&bids, &asks, rule.side, Decimal::new(99, 2)).into_iter().take(1).collect();
+                    b.book_at = b.mid().and_then(|mid| t.stream.stamp(&mid)).unwrap_or((0, 0));
+                    b.offer = !levels.is_empty();
+                    if b.offer {
+                        b.presend_over = true;
+                    }
+                    if Taker::note_offers(&mut b, &levels, &best, now) {
+                        watch_due.set(true);
+                    }
+                }
+            }
             b.word = done;
             return Ok(());
         }

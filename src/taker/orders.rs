@@ -92,8 +92,16 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
                     } else {
                         o.insert("next_ms".into(), json!(now + UNKNOWN_EVERY_MS));
                     }
+                } else if state == "closing" && o.t("left_ms") && now - o.i("left_ms") >= LATE_FILL_MS {
+                    // (off the book, its late fills waited for LATE_FILL_MS, and no longer found: done with what it had)
+                    o.insert("state".into(), json!("final"));
                 } else {
-                    o.insert("next_ms".into(), json!(now + if state == "unknown" { UNKNOWN_EVERY_MS } else { FOLLOW_EVERY_MS }));
+                    // (an order Predict gave an id to and does not find: read again at once a few times — a read just behind
+                    // it —, then at UNKNOWN_EVERY_MS — never a read a second until its expiry)
+                    let unseen = o.i("unseen") + 1;
+                    o.insert("unseen".into(), json!(unseen));
+                    let slow = state == "unknown" || unseen > UNSEEN_FAST;
+                    o.insert("next_ms".into(), json!(now + if slow { UNKNOWN_EVERY_MS } else { FOLLOW_EVERY_MS }));
                 }
             }
             if noted.is_some() {
@@ -107,6 +115,7 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
             let row_id = row.get("id").filter(|v| crate::util::truthy(v)).map(crate::util::py_str);
             let id = row_id.unwrap_or_else(|| o.s("id"));
             o.insert("id".into(), json!(id));
+            o.remove("unseen");
         }
         take_fills(&mut t, key, hash, &row);
         let Some(o) = t.order_mut(key, hash) else { break 'read None };
@@ -122,15 +131,17 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
             // nothing filled and no match told (its events): nothing bought — dropped, once PRESEND_READ_MS has passed since it
             // went out (a match is settled and shown well within it: never dropped on a read that could still be behind one).
             let (at, bare) = (o.i("at"), o.f("filled") <= DUST && !o.t("matched"));
-            if !closed {
+            if !closed && now - at < PRESEND_READ_MS {
                 o.insert("next_ms".into(), json!(now + FOLLOW_EVERY_MS));
                 break 'read None;
             }
-            if bare && now - at < PRESEND_READ_MS {
+            // (open still PRESEND_READ_MS after it went out: resting on the book, as a MARKET order should not — given up at
+            // its expiry, withdrawn meanwhile, as any order below)
+            if closed && bare && now - at < PRESEND_READ_MS {
                 o.insert("next_ms".into(), json!(at + PRESEND_READ_MS));
                 break 'read None;
             }
-            if bare {
+            if closed && bare {
                 t.drop_presend(key, hash);
                 break 'read None;
             }

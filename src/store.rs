@@ -31,6 +31,9 @@ pub struct Store {
     tx: Option<Sender<Item>>,
     queued: AtomicU64,
     shared: Arc<Shared>,
+    /// the rows whose value could not be read at the start (key, the value as stored): the taker moves them aside and, when
+    /// one was its state or a record, pauses
+    pub unreadable: Vec<(String, String)>,
 }
 
 fn connect(path: &str) -> rusqlite::Result<rusqlite::Connection> {
@@ -45,7 +48,14 @@ fn connect(path: &str) -> rusqlite::Result<rusqlite::Connection> {
 impl Store {
     pub fn open(path: &str) -> Result<Store, String> {
         let shared = Arc::new(Shared::default());
-        let mut store = Store { path: path.to_string(), data: IndexMap::new(), tx: None, queued: AtomicU64::new(0), shared };
+        let mut store = Store {
+            path: path.to_string(),
+            data: IndexMap::new(),
+            tx: None,
+            queued: AtomicU64::new(0),
+            shared,
+            unreadable: vec![],
+        };
         if path == ":memory:" {
             return Ok(store);
         }
@@ -57,15 +67,24 @@ impl Store {
         let conn = connect(path).map_err(|e| format!("数据库打不开：{e}"))?;
         {
             let mut stmt = conn.prepare("SELECT key, value FROM kv").map_err(|e| format!("数据库读不了：{e}"))?;
+            // (a row the database cannot give — a damaged file, a read that failed — and nothing starts: a pause, a loss stop, an
+            // order's record missed would be taken as never there)
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .query_map([], |row| {
+                    let value = row.get_ref(1)?;
+                    Ok((row.get::<_, String>(0)?, value.as_bytes().map(<[u8]>::to_vec).unwrap_or_default()))
+                })
                 .map_err(|e| format!("数据库读不了：{e}"))?;
-            for row in rows.flatten() {
-                match serde_json::from_str::<Value>(&row.1) {
-                    Ok(v) => {
-                        store.data.insert(row.0, v);
+            for row in rows {
+                let (key, bytes) = row.map_err(|e| format!("数据库读不了：{e}"))?;
+                match std::str::from_utf8(&bytes).ok().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+                    Some(v) => {
+                        store.data.insert(key, v);
                     }
-                    Err(_) => crate::warn!("数据库里 {} 这一条读不出来，略过", row.0),
+                    None => {
+                        crate::warn!("数据库里 {key} 这一条读不出来");
+                        store.unreadable.push((key, String::from_utf8_lossy(&bytes).to_string()));
+                    }
                 }
             }
         }
@@ -191,7 +210,13 @@ pub async fn flush_async(waiter: impl FnOnce() -> bool + Send + 'static) -> bool
 fn write_loop(path: &str, rx: Receiver<Item>, shared: Arc<Shared>) {
     let mut conn = loop {
         match connect(path) {
-            Ok(c) => break c,
+            Ok(c) => {
+                // (connected after all: no longer a failure — with nothing written meanwhile, nothing else would clear it)
+                if let Ok(mut err) = shared.error.lock() {
+                    err.clear();
+                }
+                break c;
+            }
             Err(e) => {
                 if let Ok(mut err) = shared.error.lock() {
                     *err = format!("数据库写入失败：{e}");

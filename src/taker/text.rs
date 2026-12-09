@@ -236,7 +236,7 @@ impl Taker {
         }
         if self.api.keys.len() > 1 {
             parts.push(format!(
-                "API Key 在用第 {} 把（共 {} 把，被限流就换下一把）",
+                "API Key 在用第 {} 把（共 {} 把，被限流就换下一把，主用的冷却完就换回来）",
                 self.api.active.get() + 1,
                 self.api.keys.len()
             ));

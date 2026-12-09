@@ -170,8 +170,18 @@ impl Taker {
         }
         let gone = rec.i("presend_gone") + 1;
         rec.insert("presend_gone".into(), json!(gone));
+        let slug = rec.s("slug");
         self.journal_gone(key, hash);
         self.save_key(key);
+        // shares come free: the window looked at at once when the offer at its price is still in its last sight — look()
+        // buys them, not the next push or the next turn
+        if let Some(w) = self.track.get(&slug) {
+            if let Ok(b) = w.try_borrow() {
+                if let Some(mid) = b.mid().filter(|m| b.offer && !self.presend_freed.contains(m)) {
+                    self.presend_freed.push(mid);
+                }
+            }
+        }
     }
 
     /// The wallet's events come since the last turn: each pre-sent order's fate as Predict tells it (presend_event). The
@@ -304,7 +314,8 @@ impl Taker {
             if now - w.borrow().presend_last < gap {
                 continue;
             }
-            if self.api.pacer.borrow_mut().left() < PRESEND_FLOOR {
+            // (the requests made in this turn not taken from the tokens yet: they go out after it)
+            if self.api.pacer.borrow_mut().left() - (out.len() as f64) < PRESEND_FLOOR {
                 self.presend_waits += 1;
                 break;
             }
@@ -323,7 +334,9 @@ impl Taker {
         let b = w.borrow();
         let rule = b.rule();
         let cents = self.settings.price(rule.key);
-        if cents <= 0 {
+        if !crate::rules::live_rule(&self.settings, rule) {
+            drop(b);
+            w.borrow_mut().word = super::RULE_OFF_WORD.into();
             return None;
         }
         let done = self.finished(slug, rule, false);
@@ -355,7 +368,7 @@ impl Taker {
         let outcome = outcome.filter(|_| assumed.is_empty())?;
         let n = self.recs.get(&key).map(|r| r.i("presend_sent")).unwrap_or(0);
         let salt = self.presend_salt(&b, &info.market_id, &outcome.token, n, now);
-        let expires = expiry_for(b.start, STOP_MS, now);
+        let expires = expiry_for(b.start, STOP_MS, now).min(now.div_euclid(1000) + PRESEND_EXPIRY_S);
         let amounts = limit_amounts(true, to_wei(dec_f64(limit)), to_wei(dec_f64(slice))).ok()?;
         let order = build_order(&wallet, &outcome.token, amounts.maker, amounts.taker, info.fee_bps, expires, salt);
         let (digest, signature) = wallet.sign_order(&order, info.neg_risk, info.yield_bearing).ok()?;
@@ -386,6 +399,9 @@ impl Taker {
         }
         rec.insert("presend_sent".into(), json!(n + 1));
         push_order(rec, o);
+        // (among the recent records at once — a window yet to start is recent —: the day's spend another window's pre-sent
+        // order is judged by in this same turn counts this one; the record is written once the turn's requests are out)
+        self.recent_keys.insert(key.clone());
         self.sending.insert(hash.clone(), slug.to_string()); // (on its way from here: follow() leaves it to send_presend())
         self.decided.insert(hash.clone(), self.settings.clone());
         self.presend_live.insert(hash.clone(), key.clone());
@@ -413,6 +429,11 @@ pub fn presend_tick(me: &Me) {
         t.keep_feed(now);
         t.presend_due(now)
     };
+    let freed = std::mem::take(&mut me.borrow_mut().presend_freed);
+    if !freed.is_empty() {
+        let stream = me.borrow().stream.clone();
+        stream.nudge(&freed);
+    }
     for (key, hash, slug, body) in sends {
         let task = start_now(send_presend(me.clone(), slug, key.clone(), hash, body));
         let mut t = me.borrow_mut();

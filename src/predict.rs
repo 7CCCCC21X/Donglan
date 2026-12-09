@@ -272,13 +272,16 @@ pub struct PredictApi {
     /// the main key (the first of ``keys``)
     pub api_key: String,
     /// the keys, the main one first, then the spares (RULE_API_KEY_2, _3, …): a 429 on the one in use sends the same request
-    /// again at once through the next free one, and that one is used from then on; every request waits only when all are
-    /// cooling
+    /// again at once through the next free one, which is used while the main one cools — back on the main key the moment it
+    /// is free (a spare may be another program's: its budget is not ours to keep using); every request waits only when all
+    /// are cooling
     pub keys: Vec<String>,
     /// the key in use (an index into ``keys``)
     pub active: Cell<usize>,
     /// per key: monotonic time its 429 cooling ends
     blocked: RefCell<Vec<f64>>,
+    /// per key: the rate-limit headers of its last answer that stated them ("" none yet) — each key's budget is its own
+    pub key_limits: RefCell<Vec<String>>,
     /// (monotonic, from, to): each time a 429 moved the requests to another key
     pub switches: RefCell<VecDeque<(f64, usize, usize)>>,
     pub wallet: Option<Rc<Wallet>>,
@@ -321,6 +324,7 @@ impl PredictApi {
             keys: vec![api_key.to_string()],
             active: Cell::new(0),
             blocked: RefCell::new(vec![0.0]),
+            key_limits: RefCell::new(vec![String::new()]),
             switches: RefCell::new(VecDeque::new()),
             wallet,
             host,
@@ -353,7 +357,20 @@ impl PredictApi {
             }
         }
         *self.blocked.borrow_mut() = vec![0.0; self.keys.len()];
+        *self.key_limits.borrow_mut() = vec![String::new(); self.keys.len()];
         self
+    }
+
+    /// Key ``k``'s answer just stated its budget (``limits``: its rate-limit headers; "" none stated: the last kept).
+    pub fn note_limits(&self, k: usize, limits: &str) {
+        if let (false, Some(held)) = (limits.is_empty(), self.key_limits.borrow_mut().get_mut(k)) {
+            *held = limits.to_string();
+        }
+    }
+
+    /// Key ``k``'s budget this minute as its own last answer stated it: (limit, left); None when none stated it yet.
+    pub fn key_budget(&self, k: usize) -> Option<(i64, i64)> {
+        self.key_limits.borrow().get(k).and_then(|text| crate::http::budget_of(text))
     }
 
     pub fn headers(&self) -> Vec<(String, String)> {
@@ -434,16 +451,20 @@ impl PredictApi {
         (result, budget)
     }
 
-    /// The key a request goes through: the one in use while it is free, else the next free one (then in use from now on).
+    /// The key a request goes through: the main one whenever it is free; while it cools, the spare in use while that one is
+    /// free, else the next free one (then in use until the main one is free again).
     fn pick_key(&self) -> usize {
         let n = self.keys.len().max(1);
         let now = mono();
         let blocked = self.blocked.borrow();
+        let free = |k: &usize| blocked.get(*k).is_none_or(|until| *until <= now);
         let at = self.active.get().min(n - 1);
-        let k = (0..n).map(|i| (at + i) % n).find(|k| blocked.get(*k).is_none_or(|until| *until <= now)).unwrap_or(at);
+        let k = if free(&0) { 0 } else { (0..n).map(|i| (at + i) % n).find(free).unwrap_or(at) };
         if k != at {
             self.active.set(k);
-            push_cap(&mut self.switches.borrow_mut(), (now, at, k), 100);
+            if k != 0 {
+                push_cap(&mut self.switches.borrow_mut(), (now, at, k), 100); // (a 429's move: the way back is none)
+            }
         }
         k
     }
@@ -525,15 +546,18 @@ impl PredictApi {
         let _read = self.read_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
         let _slot = self.gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
         let began = mono();
+        let trace = Rc::new(crate::http::Trace::default());
         let req = Req {
             url: format!("{}{path}", self.base),
             payload: None,
             timeout: API_TIMEOUT,
             headers: self.headers_for(0),
             gate: None,
-            trace: None,
+            trace: Some(trace.clone()),
         };
-        let raw = match self.transport.request(req).await {
+        let got = self.transport.request(req).await;
+        self.note_limits(0, &trace.limits.borrow());
+        let raw = match got {
             Ok(raw) => raw,
             Err(error) => {
                 if error.retry_after > 0 || error.status() == 429 {
@@ -573,6 +597,8 @@ impl PredictApi {
         if let Some(t) = &trace {
             t.queued_ms.set((began - t.entered.get()) * 1000.0);
         }
+        // (every try traced: its answer's figures are its key's own)
+        let trace = trace.unwrap_or_default();
         let mut tried = 0;
         loop {
             // an order's last check, before each try: a 429's round trip on one key is a wait as well (the pause, the start's
@@ -589,15 +615,18 @@ impl PredictApi {
                 }
             }
             let k = self.pick_key();
+            trace.limits.borrow_mut().clear();
             let req = Req {
                 url: format!("{}{path}", self.base),
                 payload: payload.clone(),
                 timeout,
                 headers: self.headers_for(k),
                 gate: gate.clone(),
-                trace: trace.clone(),
+                trace: Some(trace.clone()),
             };
-            match self.transport.request(req).await {
+            let got = self.transport.request(req).await;
+            self.note_limits(k, &trace.limits.borrow());
+            match got {
                 Ok(raw) => return Ok((raw, began)),
                 Err(error) => {
                     if error.retry_after > 0 || error.status() == 429 {
@@ -1343,9 +1372,12 @@ fn big_int(v: Option<&Value>) -> Option<i128> {
     match v {
         None | Some(Value::Null) => Some(0),
         Some(v) if !truthy(v) => Some(0),
-        Some(Value::Number(n)) => {
-            n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)).or_else(|| n.as_f64().map(|x| x as i128))
-        }
+        // (a number written with a fraction — 12.5 — is not one: read below with its fraction kept, not cut to 12)
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+            .or_else(|| n.as_f64().filter(|x| x.fract() == 0.0).map(|x| x as i128)),
         Some(Value::String(s)) => s.trim().parse::<i128>().ok(),
         Some(other) => Some(as_f64(other) as i128),
     }
@@ -1358,7 +1390,7 @@ pub fn order_fill(row: &Obj, ordered_shares: f64) -> (f64, String) {
     let (amount, mut got) = match (big_int(row.get("amount")), big_int(got_value)) {
         (Some(a), Some(g)) => (a as f64, g as f64),
         _ => {
-            // int(float(...)) of what does not read as an integer
+            // int(float(...)) of what does not read as an integer — never "NaN" or "inf" (a NaN fill read as the whole order)
             let f = |v: Option<&Value>| -> Option<f64> {
                 match v {
                     None | Some(Value::Null) => Some(0.0),
@@ -1367,6 +1399,7 @@ pub fn order_fill(row: &Obj, ordered_shares: f64) -> (f64, String) {
                     Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
                     Some(other) => Some(as_f64(other)),
                 }
+                .filter(|x| x.is_finite())
             };
             // (the same fields as above — amountFilled, else filled — and their fractions kept: shares written as "12.5")
             match (f(row.get("amount")), f(got_value)) {
@@ -1652,6 +1685,21 @@ mod tests {
         assert_eq!(order_fill(&row, 20.0).0, 12.5);
         let row: Obj = serde_json::from_value(json!({"status": "OPEN", "amount": "0.8", "amountFilled": "0.4"})).unwrap();
         assert_eq!(order_fill(&row, 10.0).0, 5.0);
+        // …and written as numbers: the fraction kept too (an integer written as a float — 1.25e19 — still one)
+        let row: Obj = serde_json::from_value(json!({"status": "OPEN", "amount": 20, "amountFilled": 12.5})).unwrap();
+        assert_eq!(order_fill(&row, 20.0).0, 12.5);
+        let row: Obj = serde_json::from_value(json!({"status": "OPEN", "amount": 2.5e19, "filled": 1.25e19})).unwrap();
+        assert_eq!(order_fill(&row, 50.0).0, 25.0);
+        // a figure that reads as no number — NaN, inf —: not read (as a figure that does not read at all), never as the
+        // whole order filled
+        for bad in ["NaN", "nan", "inf", "-inf", "infinity"] {
+            let row: Obj = serde_json::from_value(json!({"status": "OPEN", "amount": "20.0", "amountFilled": bad})).unwrap();
+            assert_eq!(order_fill(&row, 20.0), (0.0, "OPEN".to_string()), "{bad}");
+            assert!(!order_final(&row, 20.0), "{bad}");
+            let row: Obj = serde_json::from_value(json!({"status": "OPEN", "amount": bad, "amountFilled": "12.5"})).unwrap();
+            assert_eq!(order_fill(&row, 20.0).0, 0.0, "{bad}");
+            assert!(!order_final(&row, 20.0), "{bad}");
+        }
         assert_eq!(word_u128(&[0xff; 32]), u128::MAX);
         assert_eq!(answer_shape(&json!({"success": true, "data": {"b": 1, "a": 2}})), "data,success,data{a,b}");
         let jwt = format!("x.{}.y", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":1790000000}"#));

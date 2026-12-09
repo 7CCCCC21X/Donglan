@@ -584,7 +584,7 @@ pub async fn self_check(me: &Me) -> String {
             Ok(()) => {
                 let took = (mono() - began) * 1000.0;
                 let net = crate::http::http().net_of(&api.host);
-                main_limit = crate::http::budget_of(&net.limits).map(|(limit, _)| limit);
+                main_limit = api.key_budget(0).map(|(limit, _)| limit);
                 let text = format!(
                     "Predict 读取：一次往返 {took:.0} ms{}{}",
                     if net.edge.is_empty() { String::new() } else { format!("｜入口 {}", net.edge) },
@@ -595,9 +595,10 @@ pub async fn self_check(me: &Me) -> String {
                 } else {
                     r.warn(text)
                 }
-                // (that read's answer brought the key's figures: is anyone else on it?)
+                // (the main key's own figures, that read's answer's when it went through it: is anyone else on it?)
                 let ours = api.pacer.borrow().last_minute();
-                if let Some((warn, line)) = key_budget_line(&net.limits, ours) {
+                let main = api.key_limits.borrow().first().cloned().unwrap_or_default();
+                if let Some((warn, line)) = key_budget_line(&main, ours) {
                     if warn { r.warn(line) } else { r.ok(line) }
                 }
             }

@@ -67,6 +67,9 @@ pub const RUSH_QUIET_MS: i64 = 3_000;
 pub const RACE_WAIT_S: f64 = 30.0; // the status text and the CSV wait out the race's seconds this long at the most
 pub const INDEX_FRESH_MS: i64 = 1_500;
 pub const STOP_MS: i64 = 15_000;
+/// What a window of a rule switched off says (its market's switch off, or its price 0), and an order of its refused.
+pub const RULE_OFF_WORD: &str = "这条规则现在没开（市场开关关了，或价格是 0）";
+pub const RULE_OFF: &str = "这条规则现在没开（市场开关关了，或价格是 0），这张单不发了";
 pub const EXPIRY_BEFORE_S: i64 = 5;
 /// Predict takes no order signed to expire sooner than this after it arrives ("expiry is too soon (minimum 2 minutes from
 /// now)"); EXPIRY_SLACK_S more for the clocks and the way there.
@@ -142,6 +145,11 @@ pub const PRESEND_FEED_LEAD_MS: i64 = 30_000;
 pub const PRESEND_FEED_TAIL_MS: i64 = 10_000;
 pub const PRESEND_FEED_RETRY_MS: i64 = 5_000;
 pub const PRESEND_READ_MS: i64 = 10_000;
+/// A pre-sent order's expiry from its signing (s): it is matched or cancelled within its speed bump, never rests — an order
+/// lost to sight is given up GIVE_UP_MS after it, not hours on at the window's start (Predict's least: PREDICT_EXPIRY_MIN_S)
+pub const PRESEND_EXPIRY_S: i64 = 300;
+/// The reads in a row that find no order Predict gave an id to read again at FOLLOW_EVERY_MS; then at UNKNOWN_EVERY_MS
+pub const UNSEEN_FAST: i64 = 5;
 pub const PRESEND_FLOOR: f64 = 1.0 - crate::predict::Pacer::BURST / 2.0;
 pub const PRESEND_RESERVE: i64 = 300;
 /// The REST reads' own clock: looked at this often while the taker checks every second — a quiet book wakes no turn, and the
@@ -335,6 +343,9 @@ pub struct Taker {
     pub presend_feed_ms: i64,
     /// the pre-sent orders whose fate the events have yet to tell: their hash -> their record's key
     pub presend_live: HashMap<String, String>,
+    /// the markets whose windows had shares come free (a pre-sent order let go) with an offer at the rule's price last seen:
+    /// looked at as soon as the taker is free (presend_tick)
+    pub presend_freed: Vec<String>,
     /// the pre-sent orders sent, matched, skipped for the key's tokens; why they are held ("" while they may go)
     pub presends: u64,
     pub presend_matched: u64,
@@ -427,6 +438,17 @@ pub struct Parts {
 impl Taker {
     pub fn new(p: Parts) -> Result<Taker, String> {
         let Parts { config, mut store, api, wallet, chain, stream, index, telegram, clock, base_env } = p;
+        // the rows the store could not read: moved aside as they were (unreadable:<key>) and, when one held the taker's state or
+        // a record, the taker started paused — a pause, a loss stop, a setting or an order of it missed would let it buy what it
+        // should not
+        let mut damaged = vec![];
+        for (key, text) in std::mem::take(&mut store.unreadable) {
+            store.put(&format!("unreadable:{key}"), &json!(text));
+            store.delete_keys(std::slice::from_ref(&key));
+            if key.starts_with("control:") || key.starts_with(PREFIX) {
+                damaged.push(key);
+            }
+        }
         let env_mode = config.rules.mode.clone();
         let saved_mode = store.get_str("control:mode");
         let mode = if mode_rank(&saved_mode) < mode_rank(&env_mode)
@@ -551,6 +573,7 @@ impl Taker {
             presend_seen: 0,
             presend_feed_ms: 0,
             presend_live: HashMap::new(),
+            presend_freed: vec![],
             presends: 0,
             presend_matched: 0,
             presend_waits: 0,
@@ -608,7 +631,19 @@ impl Taker {
             cal_last: crate::clock::calendar().last_day(),
             cal_told: String::new(),
         };
-        t.recover();
+        let mut held = vec![];
+        if !damaged.is_empty() {
+            held.push(format!("数据库里 {} 读不出来（原样移到了 unreadable: 开头的键下）", damaged.join("、")));
+        }
+        if let Some(why) = t.recover() {
+            held.push(why);
+        }
+        if !held.is_empty() {
+            t.paused = format!("{}：先暂停，查清后 /resume", held.join("；"));
+            let paused = json!(t.paused);
+            t.store.put("control:paused", &paused);
+            t.alarm(&format!("⛔ 规则吃单启动时已暂停：{}", t.paused));
+        }
         // the fills whose price is not Predict's own yet — those of a version that booked them at the order's limit among them
         t.pricing = t
             .recs
@@ -759,8 +794,12 @@ impl Taker {
 
     pub fn configure(&mut self, settings: RuleSettings) {
         self.settings = settings;
-        self.planned_ms = 0;
         self.signed.clear();
+        // (planned again at once: the windows of a rule switched off — its market's switch, its price — let go now, not at
+        // the next turn, which a look waiting on Predict may hold up for seconds)
+        let now = self.now();
+        self.plan(now);
+        self.planned_ms = now;
         // (the recordings' window lines say the prices in force)
         for (slug, w) in &self.track {
             self.record_window(slug, &w.borrow());
@@ -972,6 +1011,13 @@ impl Taker {
         let empty = Obj::new();
         let rec = self.record(slug, Some("on")).unwrap_or(&empty);
         let Some(order) = rec_orders(rec).find(|o| o.sv("hash") == digest) else { return "订单记录不见了".into() };
+        if let Some(rule) = rule_of(&rec.s("rule")) {
+            // (decided under the settings in force, and they have the rule off — its market's switch, its price)
+            let on = if order.t("live") { self.live_cents(rule) > 0 } else { crate::rules::live_rule(&self.settings, rule) };
+            if !on {
+                return RULE_OFF.into();
+            }
+        }
         let now = self.now();
         if order.t("live") {
             if now > rec.i("end_ms") - LIVE_STOP_MS {
@@ -986,6 +1032,18 @@ impl Taker {
         let why = self.block(order.f("shares") * order.f("limit"), Some(&digest));
         if !why.is_empty() {
             return why;
+        }
+        if self.settings.max_day_usd != 0.0 {
+            // (the day's spend with this order in it: those decided beside it, in another window's look in the same instant,
+            // never take it past RULE_MAX_DAY_USD)
+            let spent = crate::rules::spent_on(self.recent_refs(), &day_of(now), &self.settings.mode);
+            if spent > self.settings.max_day_usd + 0.005 {
+                return format!(
+                    "算上这张单，今天要花 ${}，超过每天上限 ${}（RULE_MAX_DAY_USD）：这张不发了",
+                    crate::util::comma(spent, 2),
+                    crate::util::g(self.settings.max_day_usd)
+                );
+            }
         }
         if order.t("live") {
             if let Some(rule) = rule_of(&rec.s("rule")) {
@@ -1067,20 +1125,49 @@ impl Taker {
     }
 
     /// At the start: the journal's orders the records do not hold onto their records as orders whose answer is unknown (looked
-    /// for by their hash, never sent again) — but those a later line says are done with (journal_gone); then, the store
-    /// written, the journal begun anew.
-    pub fn recover(&mut self) {
+    /// for by their hash, never sent again) — but those a later line says are done with (journal_gone), taken off the records
+    /// too should their record have been written before that; then, the store written, the journal begun anew. Some: the
+    /// journal could not be read (kept as it is, never emptied) — why.
+    pub fn recover(&mut self) -> Option<String> {
         let path = self.journal_path();
         if path.is_empty() {
-            return;
+            return None;
         }
-        if let Ok(text) = std::fs::read(&path) {
-            let text = String::from_utf8_lossy(&text).to_string();
+        let mut problem = None;
+        let text = match std::fs::read(&path) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                problem = Some(format!(
+                    "订单日志 {path} 读不出来（{}）：重启前发出、记录里还没有的单可能没找回，日志原样留着",
+                    e.kind()
+                ));
+                None
+            }
+        };
+        if let Some(text) = text {
             let gone: HashSet<String> = text
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .filter_map(|entry| entry.get("gone").and_then(Value::as_str).map(str::to_lowercase))
                 .collect();
+            // a pre-sent order let go (it bought nothing) whose record was written with it and not again before the restart:
+            // taken off now, as it was then
+            let keys: Vec<String> = self.recs.keys().cloned().collect();
+            for key in keys {
+                let Some(rec) = self.recs.get_mut(&key) else { continue };
+                let Some(Value::Array(list)) = rec.get_mut("orders") else { continue };
+                let before = list.len();
+                let let_go = |o: &Obj| o.t("presend") && o.f("filled") <= 0.0 && gone.contains(&o.s("hash").to_lowercase());
+                list.retain(|o| !o.as_object().is_some_and(let_go));
+                let dropped = before - list.len();
+                if dropped > 0 {
+                    let count = rec.i("presend_gone") + dropped as i64;
+                    rec.insert("presend_gone".into(), json!(count));
+                    let rec = rec.clone();
+                    self.store.put(&format!("{PREFIX}{key}"), &Value::Object(rec));
+                }
+            }
             for line in text.lines() {
                 let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
                 let key = entry.s("key");
@@ -1120,7 +1207,7 @@ impl Taker {
         use std::os::unix::fs::OpenOptionsExt;
         let mut options = std::fs::OpenOptions::new();
         options.append(true).create(true).mode(0o600);
-        if written {
+        if written && problem.is_none() {
             // (append and truncate cannot be asked together: the file is emptied first)
             let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
         }
@@ -1138,6 +1225,7 @@ impl Taker {
             }
             Err(e) => crate::warn!("规则吃单：订单日志打不开（{}），发单前改为等数据库写完", e.kind()),
         }
+        problem
     }
 
     /// An order of a record (by its hash), to change.

@@ -335,9 +335,10 @@ impl Taker {
         at != 0 && SNIPE_FROM_MS <= now - at && now - at < SNIPE_UNTIL_MS && w.market.is_some() && w.open_ms != 0
     }
 
-    /// What is left of the key's budget this minute as Predict's last answer stated it (ratelimit-remaining); None: not stated.
+    /// What is left of the main key's budget this minute as its own last answer stated it (ratelimit-remaining) — never a
+    /// spare's answer; None: not stated.
     pub fn key_left(&self) -> Option<i64> {
-        crate::http::budget_of(&crate::http::http().net_of(&self.api.host).limits).map(|(_, left)| left)
+        self.api.key_budget(0).map(|(_, left)| left)
     }
 
     pub fn clamp(&self, take: Decimal, limit: Decimal, now: i64) -> Decimal {
@@ -1075,7 +1076,7 @@ pub fn snipe_tick(me: &Me) -> bool {
                 continue;
             }
             let rule = b.rule();
-            if t.settings.price(rule.key) <= 0 || !t.finished(slug, rule, false).is_empty() {
+            if !crate::rules::live_rule(&t.settings, rule) || !t.finished(slug, rule, false).is_empty() {
                 continue;
             }
             due.push((b.rest_at.unwrap_or(0.0), slug.clone(), w.clone()));
@@ -1083,11 +1084,15 @@ pub fn snipe_tick(me: &Me) -> bool {
         if due.is_empty() {
             return false;
         }
+        if !t.snipe_held().is_empty() {
+            // (held — the main key cooling, its budget down to the reserve —: the windows read at the REST reads' own pace
+            // meanwhile, as any other: verify_tick)
+            return false;
+        }
         t.sniping.retain(|task| !task.is_finished());
         let m = mono();
         if t.sniping.len() >= SNIPE_PARALLEL
             || m - t.snipe_at < every
-            || !t.snipe_held().is_empty()
             || (t.settings.mode == "on" && !t.block(0.0, None).is_empty())
         {
             return true;
@@ -1132,7 +1137,7 @@ pub async fn verify_loop(me: Weak<RefCell<Taker>>) {
 
 pub fn verify_tick(me: &Me) {
     super::presend::presend_tick(me); // (the orders first: the reads after them)
-    let snipe_on = snipe_tick(me) || me.borrow().snipe_every().is_some();
+    let snipe_on = snipe_tick(me); // (its reads held: the windows in their sniping seconds are read here)
     let pick = {
         let t = me.borrow();
         if running(&t.verifying) {
@@ -1155,8 +1160,8 @@ pub fn verify_tick(me: &Me) {
                 continue; // (one in its sniping seconds is read at that pace: snipe_tick)
             }
             let rule = b.rule();
-            let cents = if phase == "live" { t.live_cents(rule) } else { t.settings.price(rule.key) };
-            if cents <= 0 || !t.finished(slug, rule, phase == "live").is_empty() {
+            let on = if phase == "live" { t.live_cents(rule) > 0 } else { crate::rules::live_rule(&t.settings, rule) };
+            if !on || !t.finished(slug, rule, phase == "live").is_empty() {
                 continue;
             }
             drop(b);
