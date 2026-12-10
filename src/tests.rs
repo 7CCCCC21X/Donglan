@@ -4341,7 +4341,15 @@ fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
         }
         let c = Config::from_env(&env_of(&[])).unwrap();
         assert_eq!((c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part), (0.0, 1.5, 10.5, 5));
-        let set = [("RULE_PRESEND_MS", "40"), ("RULE_PRESEND_FROM_S", "2"), ("RULE_PRESEND_UNTIL_S", "12.5"), ("RULE_PRESEND_PART", "4")];
+        assert_eq!(c.presend_shares, 0, "RULE_PRESEND_SHARES: none of its own unless set");
+        assert_eq!(Config::from_env(&env_of(&[("RULE_PRESEND_SHARES", "300")])).unwrap().presend_shares, 300);
+        assert_eq!(Config::from_env(&env_of(&[("RULE_PRESEND_SHARES", "100000")])).unwrap().presend_shares, 100_000);
+        let set = [
+            ("RULE_PRESEND_MS", "40"),
+            ("RULE_PRESEND_FROM_S", "2"),
+            ("RULE_PRESEND_UNTIL_S", "12.5"),
+            ("RULE_PRESEND_PART", "4"),
+        ];
         let c = Config::from_env(&env_of(&set)).unwrap();
         assert_eq!((c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part), (40.0, 2.0, 12.5, 4));
         for bad in [
@@ -4352,6 +4360,9 @@ fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
             ("RULE_PRESEND_PART", "2.5"),
             ("RULE_PRESEND_FROM_S", "61"),
             ("RULE_PRESEND_UNTIL_S", "1.5"),
+            ("RULE_PRESEND_SHARES", "-1"),
+            ("RULE_PRESEND_SHARES", "100001"),
+            ("RULE_PRESEND_SHARES", "2.5"),
         ] {
             assert!(Config::from_env(&env_of(&[bad])).is_err(), "{bad:?}");
         }
@@ -4547,6 +4558,116 @@ fn pre_sent_orders_go_out_in_their_seconds_every_gap_and_never_past_the_rule_s_s
         );
         let state = r.me.borrow().state();
         assert_eq!((state["presend"]["sent"].as_i64(), state["presend"]["feed"].as_str()), (Some(7), Some("ok")));
+    });
+}
+
+/// RULE_PRESEND_SHARES: each pre-sent order buys that many (the rule's 50 here — where a fifth of them each had five come to
+/// 50), RULE_PRESEND_PART of them on their way at once; the window's own order, an offer seen, still keeps to the rule's shares.
+#[test]
+fn pre_sent_orders_of_their_own_size_go_out_part_at_once_and_the_window_s_own_order_keeps_to_its_shares() {
+    run(async {
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "50")]).await;
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert_eq!(r.taker_amount(0), 50 * WEI);
+        assert!(r.word().contains("预发中：已发 1 张（每张 50 份，≤58¢）"), "{}", r.word());
+        // the window's 50 shares all on the first: the next still goes out at its gap — the pre-sending counts the window's
+        // fills, not its orders on their way — up to five of them (250 shares)
+        for _ in 0..6 {
+            r.advance(50);
+            presend_turn(&r).await;
+        }
+        assert_eq!(r.created().len(), 5, "{}", r.word());
+        assert!((0..5).all(|i| r.taker_amount(i) == 50 * WEI));
+        assert!(r.word().contains("在路上的预发单已到 5 张（RULE_PRESEND_PART），等它们的结果"), "{}", r.word());
+        assert_eq!(r.me.borrow().record(&slug_of(start()), Some("on")).map(held), Some(250.0));
+        // the status says what each buys and the most a window may come to
+        let text = r.me.borrow().fast_line(r.me.borrow().now());
+        assert!(
+            text.contains(
+                "每张 50 份（不超过每场份数）、同一时间最多 5 张在路上：几张同时碰上一笔大卖单时，一场最多可能买到 250 份"
+            ),
+            "{text}"
+        );
+        assert_eq!(r.me.borrow().state()["presend"]["shares"].as_i64(), Some(50));
+        // one known to have bought nothing frees its place: the next goes out at once
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 6, "{}", r.word());
+        // an offer shows with that one on its way: the pre-sending over, the window's own order waits for it...
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        assert!(presend_over(&r));
+        assert_eq!(r.created().len(), 6, "{}", r.word());
+        assert!(r.word().contains("这一场的 50 份都在预发单上"), "{}", r.word());
+        // ...and, it having bought nothing, takes the rule's 50 shares off the offer — not the 250 the pre-sent ones held
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        let created = r.created();
+        assert_eq!(created.len(), 7, "{}", r.word());
+        assert_ne!(created[6]["data"].sv("strategy"), "MARKET");
+        assert_eq!(r.taker_amount(6), 50 * WEI);
+    });
+}
+
+#[test]
+fn a_pre_sent_order_of_its_own_size_is_never_past_the_rule_s_shares_and_none_goes_out_once_they_are_bought() {
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_PRESEND_SHARES", "300"), ("RULE_LEAD_MINUTES", "300")]);
+    {
+        let t = r.me.borrow();
+        let d = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+        // RULE_PRESEND_SHARES, the rule's shares at the most, a dollar's at the least
+        for (shares, limit, want) in [(1500, "0.65", "300"), (300, "0.65", "300"), (50, "0.58", "50"), (1, "0.58", "2")] {
+            assert_eq!(t.presend_slice(shares, d(limit)), d(want), "{shares} at {limit}");
+        }
+        // what the window's orders on their way and its fills may come to: five of them
+        assert_eq!(t.presend_ceiling(300, d("300")), d("1500"));
+        assert_eq!(t.presend_ceiling(50, d("50")), d("250"));
+    }
+    // without it: a fifth of the rule's shares each, the rule's shares in all
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")]);
+    {
+        let t = r.me.borrow();
+        let d = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+        assert_eq!(t.presend_slice(1500, d("0.65")), d("300"));
+        assert_eq!(t.presend_ceiling(1500, d("300")), d("1500"));
+        assert_eq!(t.presend_ceiling(300, d("60")), d("300"));
+    }
+    run(async {
+        // the window's fills come to its shares (the first one bought them all): no more pre-sent orders — none on its way
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "50")]).await;
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        let hash = r.order(0).s("hash");
+        {
+            let mut t = r.me.borrow_mut();
+            let key = crate::rules::rid(&slug_of(start()), "on");
+            let o = t.order_mut(&key, &hash).unwrap();
+            o.insert("state".into(), json!("final"));
+            o.insert("filled".into(), json!(50.0));
+        }
+        for _ in 0..3 {
+            r.advance(50);
+            presend_turn(&r).await;
+        }
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert!(r.word().contains("这一场已买满 50 份"), "{}", r.word());
+        // bought part of them: the next goes out — it may take the rest and more (the operator's RULE_PRESEND_SHARES)
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "50")]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        {
+            let mut t = r.me.borrow_mut();
+            let key = crate::rules::rid(&slug_of(start()), "on");
+            let o = t.order_mut(&key, &hash).unwrap();
+            o.insert("state".into(), json!("final"));
+            o.insert("filled".into(), json!(20.0));
+        }
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2, "{}", r.word());
+        assert_eq!(r.taker_amount(1), 50 * WEI);
     });
 }
 

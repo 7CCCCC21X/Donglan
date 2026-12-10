@@ -356,8 +356,12 @@ pub struct Config {
     pub presend_from_s: f64,
     pub presend_until_s: f64,
     /// RULE_PRESEND_PART: each pre-sent order buys this part of the rule's shares (1/PART), so those that may all fill at once
-    /// never come to more than the rule's shares
+    /// never come to more than the rule's shares — with RULE_PRESEND_SHARES set, the most on their way at once
     pub presend_part: i64,
+    /// RULE_PRESEND_SHARES: each pre-sent order's own shares (0: RULE_PRESEND_PART's part of the rule's, as above) — never more
+    /// than the rule's shares, RULE_PRESEND_PART of them on their way at once: a window may come to RULE_PRESEND_PART times them
+    /// when that many meet one offer; its own order (an offer seen) keeps to the rule's shares
+    pub presend_shares: i64,
     /// RULE_RECORD: the followed markets' books written down as they arrive, beside the state database (record.rs)
     pub record: bool,
     /// RULE_RECORD_DAYS: a recording older than this many days is dropped
@@ -404,6 +408,7 @@ impl Default for Config {
             presend_from_s: 1.5,
             presend_until_s: 10.5,
             presend_part: 5,
+            presend_shares: 0,
             record: true,
             record_days: 14,
             max_daily_loss_usd: 0.0,
@@ -581,6 +586,7 @@ impl Config {
                 until
             },
             presend_part: bounded(e, "RULE_PRESEND_PART", 5.0, 1.0, 20.0, true)? as i64,
+            presend_shares: bounded(e, "RULE_PRESEND_SHARES", 0.0, 0.0, 100_000.0, true)? as i64,
             record: match get(e, "RULE_RECORD", "on").trim().to_lowercase().as_str() {
                 "" | "on" | "1" | "true" | "yes" => true,
                 "off" | "0" | "false" | "no" => false,

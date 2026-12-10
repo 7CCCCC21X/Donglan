@@ -1606,7 +1606,8 @@ impl Taker {
                      "looks": self.fast_looks, "verifies": self.verifies, "diffs": self.verify_diffs},
             "presend": if self.presend_every().is_some() {
                 json!({"every_ms": jf(self.config.presend_ms), "from_s": jf(self.config.presend_from_s),
-                       "until_s": jf(self.config.presend_until_s), "part": self.config.presend_part, "sent": self.presends,
+                       "until_s": jf(self.config.presend_until_s), "part": self.config.presend_part,
+                       "shares": self.config.presend_shares, "sent": self.presends,
                        "matched": self.presend_matched, "waits": self.presend_waits, "held": self.presend_held,
                        "feed": self.presend_feed.as_ref().map(|f| if f.ok() { "ok".to_string() } else { f.state.borrow().clone() })})
             } else {

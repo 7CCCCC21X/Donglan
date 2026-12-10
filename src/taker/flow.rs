@@ -190,9 +190,22 @@ impl Taker {
 
     /// Why nothing more is bought in this window, "" while something may be.
     pub fn finished(&self, slug: &str, rule: &Rule, course: bool) -> String {
+        self.finished_with(slug, rule, course, true)
+    }
+
+    /// finished(), the window's pre-sent orders on their way counted whole (``presend_whole``) — or by their fills alone: the
+    /// pre-sending's own check with RULE_PRESEND_SHARES, whose orders on their way may hold more than the window's shares.
+    pub fn finished_with(&self, slug: &str, rule: &Rule, course: bool, presend_whole: bool) -> String {
         let Some(rec) = self.record(slug, None) else { return String::new() };
         let size = self.settings.shares_of(rule.market) as f64;
-        if held(rec) >= size - crate::util::DUST {
+        let have = if presend_whole {
+            held(rec)
+        } else {
+            crate::rules::orders(rec)
+                .map(|o| if !is_final(o.state()) && !o.t("presend") { o.f("shares") } else { o.f("filled") })
+                .sum()
+        };
+        if have >= size - crate::util::DUST {
             return if !in_flight(rec) {
                 format!("这一场已买满 {} 份", g(size))
             } else if rec_orders(rec).filter(|o| !is_final(o.state())).all(|o| o.t("presend")) {
