@@ -3369,6 +3369,25 @@ fn another_program_on_the_same_key_is_seen_in_predict_s_figures() {
     assert_eq!(crate::http::budget_of("x-ratelimit-limit: 240; x-ratelimit-remaining: 200"), Some((240, 200)));
     assert_eq!(crate::http::budget_of("ratelimit-limit: 5000"), None);
     assert_eq!(crate::http::budget_of(""), None);
+    // Predict names its per-second policy now and then (the trial of 12-10: 160 a second, 2000 a minute): nothing of the
+    // minute's budget — never read as it; its minute policy named, read
+    let second = "ratelimit-remaining: 159; ratelimit-limit: 160; ratelimit-reset: 1; ratelimit-policy: \"rps\";q=160;w=1, \"rpm\";q=2000;w=60";
+    assert_eq!(crate::http::budget_of(second), None);
+    assert_eq!(control::key_budget_line(second, 3), None);
+    let minute = "ratelimit-remaining: 1873; ratelimit-limit: 2000; ratelimit-reset: 31; ratelimit-policy: \"rps\";q=160;w=1, \"rpm\";q=2000;w=60";
+    assert_eq!(crate::http::budget_of(minute), Some((2000, 1873)));
+    // the policies stated first, the figures after them; an x- prefix
+    let first = "ratelimit-policy: \"rps\";q=160;w=1, \"rpm\";q=2000;w=60; ratelimit-limit: 160; ratelimit-remaining: 150";
+    assert_eq!(crate::http::budget_of(first), None);
+    let first =
+        "x-ratelimit-policy: \"rpm\";q=2000;w=60, \"rps\";q=160;w=1; x-ratelimit-limit: 2000; x-ratelimit-remaining: 1500";
+    assert_eq!(crate::http::budget_of(first), Some((2000, 1500)));
+    // the per-second policy listed second, and the one named
+    let first = "ratelimit-policy: \"rpm\";q=2000;w=60, \"rps\";q=160;w=1; ratelimit-limit: 160; ratelimit-remaining: 150";
+    assert_eq!(crate::http::budget_of(first), None);
+    // a policy of its own window named only by a limit no policy lists: read as before
+    let unnamed = "ratelimit-limit: 600; ratelimit-remaining: 500; ratelimit-policy: \"rpm\";q=2000;w=60";
+    assert_eq!(crate::http::budget_of(unnamed), Some((600, 500)));
     let (warn, line) = control::key_budget_line(shared, 120).unwrap();
     assert!(warn, "{line}");
     assert!(line.contains("用了 3764 次（上限 5000），我们这一分钟发了 120 次"), "{line}");
@@ -4978,18 +4997,26 @@ fn pre_sending_waits_for_the_wallet_s_events_and_keeps_the_key_s_budget() {
         set(taker::PRESEND_RESERVE);
         presend_turn(&r).await;
         assert_eq!(r.created().len(), 3);
+        // the last answer naming Predict's per-second policy (159 of 160 left this second): nothing of the minute's — not held
+        main_key_states(
+            &api,
+            "ratelimit-remaining: 159; ratelimit-limit: 160; ratelimit-reset: 1; ratelimit-policy: \"rps\";q=160;w=1, \"rpm\";q=2000;w=60",
+        );
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 4, "{}", r.me.borrow().presend_text());
         set(4000);
         // paused: none, and said so
         r.me.borrow_mut().paused = "测试".into();
         r.advance(50);
         presend_turn(&r).await;
-        assert_eq!(r.created().len(), 3);
+        assert_eq!(r.created().len(), 4);
         assert!(r.me.borrow().presend_text().contains("暂停：已暂停（测试）"));
         r.me.borrow_mut().paused.clear();
         // out of the windows' seconds (and the feed's): the feed let go of, once no order's fate is left to tell
         r.clock.set(moment() + 10_500 + taker::PRESEND_FEED_TAIL_MS);
         presend_turn(&r).await;
-        assert!(r.me.borrow().presend_feed.is_some(), "three orders' fates still to tell");
+        assert!(r.me.borrow().presend_feed.is_some(), "four orders' fates still to tell");
         r.advance(300);
         r.api.trip();
         presend_turn(&r).await;

@@ -238,8 +238,12 @@ pub struct Net {
     pub limits: String,
 }
 
-/// The key's budget as Predict's last answer gave it (``Net::limits``: "ratelimit-limit: 5000; ratelimit-remaining: 1236; …",
-/// x- prefixed or not): (the limit, what is left of it). None without both.
+/// The key's budget this minute as Predict's last answer gave it (``Net::limits``: "ratelimit-limit: 5000;
+/// ratelimit-remaining: 1236; …", x- prefixed or not): (the limit, what is left of it). None without both — or when the
+/// answer stated a shorter window's: Predict names one policy of its several in each answer, now and then its per-second one
+/// ("ratelimit-limit: 160; ratelimit-remaining: 159; …; ratelimit-policy: "rps";q=160;w=1, "rpm";q=2000;w=60" — the trial
+/// of 12-10), whose 159 left says nothing of the minute's (read as the minute's, it held every pre-sent order and burst read
+/// under its reserve).
 pub fn budget_of(limits: &str) -> Option<(i64, i64)> {
     let (mut limit, mut left) = (None, None);
     for part in limits.split(';') {
@@ -252,7 +256,29 @@ pub fn budget_of(limits: &str) -> Option<(i64, i64)> {
             _ => {}
         }
     }
-    Some((limit?, left?))
+    let (limit, left) = (limit?, left?);
+    if window_of(limits, limit).is_some_and(|w| w < 60) {
+        return None;
+    }
+    Some((limit, left))
+}
+
+/// The window (seconds) of the policy the answer's ratelimit-policy lists with quota ``limit`` ("rps";q=160;w=1 → 1): None
+/// without such a policy.
+fn window_of(limits: &str, limit: i64) -> Option<i64> {
+    let at = limits.find("ratelimit-policy:")?;
+    // (its policies, comma-separated, each "name";q=…;w=…; the headers after it have no q= or w= of their own)
+    limits[at + "ratelimit-policy:".len()..].split(',').find_map(|policy| {
+        let (mut q, mut w) = (None, None);
+        for piece in policy.split(';').map(str::trim) {
+            if let Some(v) = piece.strip_prefix("q=") {
+                q = v.parse::<i64>().ok();
+            } else if let Some(v) = piece.strip_prefix("w=") {
+                w = v.parse::<i64>().ok();
+            }
+        }
+        if q == Some(limit) { w } else { None }
+    })
 }
 
 /// What became of one request on its way (an order's): from the caller's call to the request handed to the network layer (the
