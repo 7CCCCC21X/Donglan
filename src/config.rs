@@ -174,9 +174,75 @@ fn int_of(name: &str, raw: &str) -> Result<i64, String> {
     t.replace('_', "").parse::<i64>().map_err(|_| format!("{name} 应为整数，现在是“{t}”"))
 }
 
+/// The pre-sent orders' settings (presend.rs), rule settings as the others are: the settings file's, or saved over it on the
+/// console or by the bot's /set — in force at once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Presend {
+    /// RULE_PRESEND_MS: the pre-sent orders' interval in a window's seconds around its makers' moment (ms; 0 = none): MARKET buys
+    /// at the rule's price, sent before an offer shows, so one clears Predict's speed bump as the makers' ladder appears
+    pub ms: f64,
+    /// RULE_PRESEND_FROM_S / RULE_PRESEND_UNTIL_S: those seconds, after the makers' moment
+    pub from_s: f64,
+    pub until_s: f64,
+    /// RULE_PRESEND_PART: each pre-sent order buys this part of the rule's shares (1/PART), so those that may all fill at once
+    /// never come to more than the rule's shares — with RULE_PRESEND_SHARES set, the most on their way at once
+    pub part: i64,
+    /// RULE_PRESEND_SHARES: each pre-sent order's own shares (0: RULE_PRESEND_PART's part of the rule's, as above) — never more
+    /// than the rule's shares, RULE_PRESEND_PART of them on their way at once: a window may come to RULE_PRESEND_PART times them
+    /// when that many meet one offer; its own order (an offer seen) keeps to the rule's shares
+    pub shares: i64,
+    /// RULE_PRESEND_TAIL_S: past RULE_PRESEND_UNTIL_S the pre-sent orders go on, sparser, until this many seconds after the
+    /// makers' moment (0 = they end at RULE_PRESEND_UNTIL_S): a maker late that day still meets an order waiting out its bump
+    pub tail_s: f64,
+    /// RULE_PRESEND_TAIL_MS: their interval then (ms) — within the speed bump's 250 ms one is always waiting
+    pub tail_ms: f64,
+    /// RULE_PRESEND_TAIL_SHARES: each one's shares then (0: as the dense ones'), never more than the rule's shares
+    pub tail_shares: i64,
+}
+
+impl Default for Presend {
+    fn default() -> Presend {
+        Presend { ms: 0.0, from_s: 1.5, until_s: 10.5, part: 5, shares: 0, tail_s: 0.0, tail_ms: 200.0, tail_shares: 0 }
+    }
+}
+
+/// The longest the sparse pre-sent orders may go on after the makers' moment (s): to the next quarter's moment.
+pub const PRESEND_TAIL_MAX_S: f64 = 900.0;
+
+impl Presend {
+    pub fn parse(e: &Env) -> Result<Presend, String> {
+        let ms = bounded(e, "RULE_PRESEND_MS", 0.0, 0.0, 1000.0, false)?;
+        if ms > 0.0 && ms < 20.0 {
+            return Err(format!("RULE_PRESEND_MS 是 0（不开）或 20～1000 毫秒，现在是 {}", g(ms)));
+        }
+        let from_s = bounded(e, "RULE_PRESEND_FROM_S", 1.5, 0.0, 60.0, false)?;
+        let until_s = bounded(e, "RULE_PRESEND_UNTIL_S", 10.5, 0.0, 60.0, false)?;
+        if until_s <= from_s {
+            return Err(format!(
+                "RULE_PRESEND_UNTIL_S（{}）要大于 RULE_PRESEND_FROM_S（{}）：预发单在对手挂单时刻后这两个秒数之间发",
+                g(until_s),
+                g(from_s)
+            ));
+        }
+        let part = bounded(e, "RULE_PRESEND_PART", 5.0, 1.0, 20.0, true)? as i64;
+        let shares = bounded(e, "RULE_PRESEND_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
+        let tail_s = bounded(e, "RULE_PRESEND_TAIL_S", 0.0, 0.0, PRESEND_TAIL_MAX_S, false)?;
+        if tail_s > 0.0 && tail_s <= until_s {
+            return Err(format!(
+                "RULE_PRESEND_TAIL_S（{}）是 0（不发稀疏的预发单）或大于 RULE_PRESEND_UNTIL_S（{}）：密集的预发单发到后一个秒数，稀疏的接着发到前一个",
+                g(tail_s),
+                g(until_s)
+            ));
+        }
+        let tail_ms = bounded(e, "RULE_PRESEND_TAIL_MS", 200.0, 20.0, 5000.0, false)?;
+        let tail_shares = bounded(e, "RULE_PRESEND_TAIL_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
+        Ok(Presend { ms, from_s, until_s, part, shares, tail_s, tail_ms, tail_shares })
+    }
+}
+
 /// RULE_TAKER off | paper (只记录，不下单) | on (真实吃单); each market on or off with the most shares bought a window; each
 /// rule's highest price in cents (0 = that rule off); the most spent a Beijing day; the per-second hours; the makers' lead;
-/// the prices in the windows' course.
+/// the prices in the windows' course; the pre-sent orders.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuleSettings {
     pub mode: String,
@@ -187,6 +253,7 @@ pub struct RuleSettings {
     pub fast: Spans,
     pub live: Vec<(String, i64)>,
     pub lead_minutes: i64,
+    pub presend: Presend,
 }
 
 impl Default for RuleSettings {
@@ -200,6 +267,7 @@ impl Default for RuleSettings {
             fast: vec![(60, 420)],
             live: vec![],
             lead_minutes: 300,
+            presend: Presend::default(),
         }
     }
 }
@@ -282,6 +350,8 @@ impl RuleSettings {
                         RULE_MAX_DAY_USD 0～1000000（每天最多花多少，0 = 不限）"
                 .into());
         }
+        // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
+        let presend = Presend::parse(e)?;
         Ok(RuleSettings {
             mode,
             cents,
@@ -291,6 +361,7 @@ impl RuleSettings {
             fast,
             live,
             lead_minutes: lead,
+            presend,
         })
     }
 }
@@ -349,19 +420,6 @@ pub struct Config {
     /// RULE_SNIPE_MS: the REST reads' interval in the seconds offers show after the makers' moment (ms; 0 = no such burst),
     /// the burst never above SNIPE_SHARE of a minute's budget, through the main key alone
     pub snipe_ms: f64,
-    /// RULE_PRESEND_MS: the pre-sent orders' interval in a window's seconds around its makers' moment (ms; 0 = none): MARKET buys
-    /// at the rule's price, sent before an offer shows, so one clears Predict's speed bump as the makers' ladder appears
-    pub presend_ms: f64,
-    /// RULE_PRESEND_FROM_S / RULE_PRESEND_UNTIL_S: those seconds, after the makers' moment
-    pub presend_from_s: f64,
-    pub presend_until_s: f64,
-    /// RULE_PRESEND_PART: each pre-sent order buys this part of the rule's shares (1/PART), so those that may all fill at once
-    /// never come to more than the rule's shares — with RULE_PRESEND_SHARES set, the most on their way at once
-    pub presend_part: i64,
-    /// RULE_PRESEND_SHARES: each pre-sent order's own shares (0: RULE_PRESEND_PART's part of the rule's, as above) — never more
-    /// than the rule's shares, RULE_PRESEND_PART of them on their way at once: a window may come to RULE_PRESEND_PART times them
-    /// when that many meet one offer; its own order (an offer seen) keeps to the rule's shares
-    pub presend_shares: i64,
     /// RULE_RECORD: the followed markets' books written down as they arrive, beside the state database (record.rs)
     pub record: bool,
     /// RULE_RECORD_DAYS: a recording older than this many days is dropped
@@ -404,11 +462,6 @@ impl Default for Config {
             rate_per_min: 220.0,
             verify_ms: 340.0,
             snipe_ms: 0.0,
-            presend_ms: 0.0,
-            presend_from_s: 1.5,
-            presend_until_s: 10.5,
-            presend_part: 5,
-            presend_shares: 0,
             record: true,
             record_days: 14,
             max_daily_loss_usd: 0.0,
@@ -565,28 +618,6 @@ impl Config {
                 }
                 v
             },
-            presend_ms: {
-                let v = bounded(e, "RULE_PRESEND_MS", 0.0, 0.0, 1000.0, false)?;
-                if v > 0.0 && v < 20.0 {
-                    return Err(format!("RULE_PRESEND_MS 是 0（不开）或 20～1000 毫秒，现在是 {}", g(v)));
-                }
-                v
-            },
-            presend_from_s: bounded(e, "RULE_PRESEND_FROM_S", 1.5, 0.0, 60.0, false)?,
-            presend_until_s: {
-                let from = bounded(e, "RULE_PRESEND_FROM_S", 1.5, 0.0, 60.0, false)?;
-                let until = bounded(e, "RULE_PRESEND_UNTIL_S", 10.5, 0.0, 60.0, false)?;
-                if until <= from {
-                    return Err(format!(
-                        "RULE_PRESEND_UNTIL_S（{}）要大于 RULE_PRESEND_FROM_S（{}）：预发单在对手挂单时刻后这两个秒数之间发",
-                        g(until),
-                        g(from)
-                    ));
-                }
-                until
-            },
-            presend_part: bounded(e, "RULE_PRESEND_PART", 5.0, 1.0, 20.0, true)? as i64,
-            presend_shares: bounded(e, "RULE_PRESEND_SHARES", 0.0, 0.0, 100_000.0, true)? as i64,
             record: match get(e, "RULE_RECORD", "on").trim().to_lowercase().as_str() {
                 "" | "on" | "1" | "true" | "yes" => true,
                 "off" | "0" | "false" | "no" => false,

@@ -30,20 +30,44 @@ use sha2::{Digest, Sha256};
 impl Taker {
     /// The pre-sent orders' interval (s); None when they are off (RULE_PRESEND_MS 0).
     pub fn presend_every(&self) -> Option<f64> {
-        (self.config.presend_ms > 0.0).then_some(self.config.presend_ms / 1000.0)
+        let ms = self.settings.presend.ms;
+        (ms > 0.0).then_some(ms / 1000.0)
     }
 
     /// RULE_PRESEND_FROM_S and RULE_PRESEND_UNTIL_S, in ms after the makers' moment.
     pub fn presend_span(&self) -> (i64, i64) {
-        ((self.config.presend_from_s * 1000.0).round() as i64, (self.config.presend_until_s * 1000.0).round() as i64)
+        let p = &self.settings.presend;
+        ((p.from_s * 1000.0).round() as i64, (p.until_s * 1000.0).round() as i64)
     }
 
-    /// Whether window ``w`` is in its pre-send seconds: RULE_PRESEND_FROM_S to RULE_PRESEND_UNTIL_S after its makers' moment,
-    /// its market open for matching.
-    pub fn in_presend(&self, w: &Win, now: i64) -> bool {
+    /// Where the pre-sent orders end, in ms after the makers' moment: RULE_PRESEND_TAIL_S, the sparse ones' end — without
+    /// them RULE_PRESEND_UNTIL_S.
+    pub fn presend_end(&self) -> i64 {
+        let until = self.presend_span().1;
+        until.max((self.settings.presend.tail_s * 1000.0).round() as i64)
+    }
+
+    /// Which of its pre-send seconds window ``w`` is in, its market open for matching: Some(false) — RULE_PRESEND_FROM_S to
+    /// RULE_PRESEND_UNTIL_S after its makers' moment, an order every RULE_PRESEND_MS; Some(true) — from there to
+    /// RULE_PRESEND_TAIL_S, the sparse ones, every RULE_PRESEND_TAIL_MS; None — neither.
+    pub fn presend_phase(&self, w: &Win, now: i64) -> Option<bool> {
         let at = self.moment(w);
         let (from, until) = self.presend_span();
-        at != 0 && from <= now - at && now - at < until && w.market.is_some() && w.open_ms != 0
+        if at == 0 || w.market.is_none() || w.open_ms == 0 || now - at < from || now - at >= self.presend_end() {
+            return None;
+        }
+        Some(now - at >= until)
+    }
+
+    /// Whether window ``w`` is in its pre-send seconds (the sparse ones among them).
+    pub fn in_presend(&self, w: &Win, now: i64) -> bool {
+        self.presend_phase(w, now).is_some()
+    }
+
+    /// The pre-sent orders' interval (ms) in the dense seconds, or in the sparse ones (``tail``).
+    pub fn presend_gap(&self, tail: bool) -> i64 {
+        let p = &self.settings.presend;
+        (if tail { p.tail_ms } else { p.ms }).round() as i64
     }
 
     /// Whether the wallet's events are wanted now: pre-sending on (real orders) and a window within PRESEND_FEED_LEAD_MS of its
@@ -55,11 +79,11 @@ impl Taker {
         if !self.presend_live.is_empty() {
             return true;
         }
-        let (from, until) = self.presend_span();
+        let (from, end) = (self.presend_span().0, self.presend_end());
         self.track.values().any(|w| {
             let b = w.borrow();
             let at = self.moment(&b);
-            at != 0 && b.market.is_some() && at + from - PRESEND_FEED_LEAD_MS <= now && now < at + until + PRESEND_FEED_TAIL_MS
+            at != 0 && b.market.is_some() && at + from - PRESEND_FEED_LEAD_MS <= now && now < at + end + PRESEND_FEED_TAIL_MS
         })
     }
 
@@ -91,24 +115,33 @@ impl Taker {
     /// (never more than the rule's), or without it RULE_PRESEND_PART's part of them, whole — at least what makes Predict's least
     /// order (1 USDT).
     pub fn presend_slice(&self, shares: i64, limit: Decimal) -> Decimal {
-        let part = if self.config.presend_shares > 0 {
-            Decimal::from(self.config.presend_shares.min(shares))
+        let p = &self.settings.presend;
+        let part = if p.shares > 0 {
+            Decimal::from(p.shares.min(shares))
         } else {
-            (Decimal::from(shares) / Decimal::from(self.config.presend_part.max(1))).floor()
+            (Decimal::from(shares) / Decimal::from(p.part.max(1))).floor()
         };
         let least = if limit > Decimal::ZERO { (Decimal::ONE / limit).ceil() } else { Decimal::ZERO };
         part.max(least)
+    }
+
+    /// presend_slice() for one of the sparse orders past RULE_PRESEND_UNTIL_S: RULE_PRESEND_TAIL_SHARES of the rule's
+    /// ``shares`` (never more than them; a dollar's at the least) — none set: as the dense ones'.
+    pub fn presend_tail_slice(&self, shares: i64, limit: Decimal) -> Decimal {
+        let own = self.settings.presend.tail_shares;
+        if own <= 0 {
+            return self.presend_slice(shares, limit);
+        }
+        let least = if limit > Decimal::ZERO { (Decimal::ONE / limit).ceil() } else { Decimal::ZERO };
+        Decimal::from(own.min(shares)).max(least)
     }
 
     /// What a window's orders not known done (counted whole) and its fills may come to with one more pre-sent order of ``slice``
     /// out: the rule's ``shares`` — with RULE_PRESEND_SHARES, RULE_PRESEND_PART orders of ``slice`` (all of them meeting one
     /// large offer: the most a window buys then).
     pub fn presend_ceiling(&self, shares: i64, slice: Decimal) -> Decimal {
-        if self.config.presend_shares > 0 {
-            slice * Decimal::from(self.config.presend_part.max(1))
-        } else {
-            Decimal::from(shares)
-        }
+        let p = &self.settings.presend;
+        if p.shares > 0 { slice * Decimal::from(p.part.max(1)) } else { Decimal::from(shares) }
     }
 
     /// The salt of a window's ``n``-th pre-sent order made at ``now``: its own (the window's own order's comes from its count
@@ -126,7 +159,8 @@ impl Taker {
     pub fn presend_text(&self) -> String {
         let Some(every) = self.presend_every() else { return String::new() };
         let (from, until) = self.presend_span();
-        let (part, own) = (self.config.presend_part, self.config.presend_shares);
+        let p = &self.settings.presend;
+        let (part, own) = (p.part, p.shares);
         let each = if own > 0 {
             format!(
                 "每张 {own} 份（不超过每场份数）、同一时间最多 {part} 张在路上：几张同时碰上一笔大卖单时，一场最多可能买到 {} 份",
@@ -135,8 +169,15 @@ impl Taker {
         } else {
             format!("每张买规则份数的 1/{part}")
         };
+        // (the sparse ones past RULE_PRESEND_UNTIL_S, when RULE_PRESEND_TAIL_S has any)
+        let tail = if p.tail_s > 0.0 {
+            let each = if p.tail_shares > 0 { format!("每张 {} 份", p.tail_shares) } else { "份数同上".to_string() };
+            format!("；之后到 {} 秒每 {} ms 一张（{each}）", g(p.tail_s), g(p.tail_ms))
+        } else {
+            String::new()
+        };
         let mut text = format!(
-            "｜预发单（RULE_PRESEND_MS）：对手挂单时刻后 {}～{} 秒、卖单出现之前，每 {} ms 发一张市价买单（不高于规则价，{each}）；已发 {} 张，买到 {} 张",
+            "｜预发单（RULE_PRESEND_MS）：对手挂单时刻后 {}～{} 秒、卖单出现之前，每 {} ms 发一张市价买单（不高于规则价，{each}）{tail}；已发 {} 张，买到 {} 张",
             g(from as f64 / 1000.0),
             g(until as f64 / 1000.0),
             g(every * 1000.0),
@@ -315,16 +356,18 @@ impl Taker {
     /// offer at their price seen ends it, look —, the last one RULE_PRESEND_MS ago), one made for each while the key's tokens stay above
     /// PRESEND_FLOOR: (its record's key, its hash, the window, the request's bytes).
     fn presend_due(&mut self, now: i64) -> Vec<(String, String, String, Rc<Vec<u8>>)> {
-        let Some(every) = self.presend_every() else { return vec![] };
-        let gap = (every * 1000.0).round() as i64;
-        let windows: Vec<(String, W)> = self
+        if self.presend_every().is_none() {
+            return vec![];
+        }
+        // (each with which of its seconds it is in: the dense ones, or the sparse ones past them)
+        let windows: Vec<(String, W, bool)> = self
             .track
             .iter()
-            .filter(|(_, w)| {
+            .filter_map(|(s, w)| {
                 let b = w.borrow();
-                self.in_presend(&b, now) && self.phase(&b, now) == "before" && !b.presend_over
+                let tail = self.presend_phase(&b, now)?;
+                (self.phase(&b, now) == "before" && !b.presend_over).then(|| (s.clone(), w.clone(), tail))
             })
-            .map(|(s, w)| (s.clone(), w.clone()))
             .collect();
         if windows.is_empty() || self.settings.mode != "on" {
             self.presend_held.clear();
@@ -336,14 +379,14 @@ impl Taker {
         };
         self.presend_held = why.clone();
         if !why.is_empty() {
-            for (_, w) in &windows {
+            for (_, w, _) in &windows {
                 w.borrow_mut().word = format!("预发暂停：{why}");
             }
             return vec![];
         }
         let mut out = vec![];
-        for (slug, w) in windows {
-            if now - w.borrow().presend_last < gap {
+        for (slug, w, tail) in windows {
+            if now - w.borrow().presend_last < self.presend_gap(tail) {
                 continue;
             }
             // (the requests made in this turn not taken from the tokens yet: they go out after it)
@@ -351,19 +394,19 @@ impl Taker {
                 self.presend_waits += 1;
                 break;
             }
-            if let Some(made) = self.presend_one(&slug, &w, now) {
+            if let Some(made) = self.presend_one(&slug, &w, now, tail) {
                 out.push(made);
             }
         }
         out
     }
 
-    /// Window ``slug``'s next pre-sent order, made now: presend_slice() of the rule's shares, a MARKET buy at the rule's price,
-    /// signed (a salt of its own), on the window's record with its shares held, on its way (sending). None — and the window's
-    /// word says why — while there is no room for it (the window's orders not known done and its fills leave less than
-    /// presend_ceiling() does), the window has bought its shares, the balance or the day's cap does not allow it, or the
-    /// market's tokens cannot be told apart.
-    fn presend_one(&mut self, slug: &str, w: &W, now: i64) -> Option<(String, String, String, Rc<Vec<u8>>)> {
+    /// Window ``slug``'s next pre-sent order, made now: presend_slice() of the rule's shares (``tail``, one of the sparse
+    /// ones: presend_tail_slice()), a MARKET buy at the rule's price, signed (a salt of its own), on the window's record with
+    /// its shares held, on its way (sending). None — and the window's word says why — while there is no room for it (the
+    /// window's orders not known done and its fills leave less than presend_ceiling() does), the window has bought its shares,
+    /// the balance or the day's cap does not allow it, or the market's tokens cannot be told apart.
+    fn presend_one(&mut self, slug: &str, w: &W, now: i64, tail: bool) -> Option<(String, String, String, Rc<Vec<u8>>)> {
         let b = w.borrow();
         let rule = b.rule();
         let cents = self.settings.price(rule.key);
@@ -373,7 +416,7 @@ impl Taker {
             return None;
         }
         // (RULE_PRESEND_SHARES: the window full by its fills — the pre-sent orders on their way may hold more than its shares)
-        let own = self.config.presend_shares > 0;
+        let own = self.settings.presend.shares > 0;
         let done = self.finished_with(slug, rule, false, !own);
         if !done.is_empty() {
             drop(b);
@@ -383,11 +426,15 @@ impl Taker {
         let limit = Decimal::from(cents) / Decimal::from(100);
         let key = rid(slug, "on");
         let shares = self.settings.shares_of(rule.market);
-        let slice = self.presend_slice(shares, limit);
-        let room = self.presend_ceiling(shares, slice) - f64_dec(self.recs.get(&key).map(held).unwrap_or(0.0));
+        // (the ceiling the dense ones': a sparse one, larger or not, goes out within what those may come to — never larger
+        // than the ceiling itself, which none on its way would leave room for)
+        let dense = self.presend_slice(shares, limit);
+        let ceiling = self.presend_ceiling(shares, dense);
+        let slice = if tail { self.presend_tail_slice(shares, limit).min(ceiling) } else { dense };
+        let room = ceiling - f64_dec(self.recs.get(&key).map(held).unwrap_or(0.0));
         let why = if slice > room {
             if own {
-                format!("在路上的预发单已到 {} 张（RULE_PRESEND_PART），等它们的结果", self.config.presend_part)
+                format!("在路上的预发单已到上限（{} 张 × {} 份），等它们的结果", self.settings.presend.part, dense.normalize())
             } else {
                 "再发一张就超过规则份数，等在途的单的结果".to_string()
             }
@@ -454,10 +501,19 @@ impl Taker {
         self.decided.insert(hash.clone(), self.settings.clone());
         self.presend_live.insert(hash.clone(), key.clone());
         self.presends += 1;
+        let gap = self.presend_gap(tail);
         let mut b = w.borrow_mut();
-        b.presend_last = now;
+        // (the interval kept on the average: the clock turns every 10 ms or so, and one sent a few ms late is not followed by
+        // one a whole turn later still — its due moment is counted from the last one's. Late by two intervals or more, as
+        // after a wait for room: counted from now, none sent in a burst to make up)
+        b.presend_last = if now - b.presend_last < 2 * gap { b.presend_last + gap } else { now };
         b.presend_n += 1;
-        b.word = format!("预发中：已发 {} 张（每张 {} 份，≤{cents}¢），等卖单出现", b.presend_n, take.normalize());
+        b.word = format!(
+            "预发中{}：已发 {} 张（每张 {} 份，≤{cents}¢），等卖单出现",
+            if tail { "（稀疏）" } else { "" },
+            b.presend_n,
+            take.normalize()
+        );
         Some((key, hash, slug.to_string(), body))
     }
 }

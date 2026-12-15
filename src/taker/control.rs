@@ -1605,9 +1605,10 @@ impl Taker {
             "fast": {"hours": day_spans_text(&s.fast), "active": self.fast, "next_ms": wait.filter(|w| *w != 0).map(|w| now + w),
                      "looks": self.fast_looks, "verifies": self.verifies, "diffs": self.verify_diffs},
             "presend": if self.presend_every().is_some() {
-                json!({"every_ms": jf(self.config.presend_ms), "from_s": jf(self.config.presend_from_s),
-                       "until_s": jf(self.config.presend_until_s), "part": self.config.presend_part,
-                       "shares": self.config.presend_shares, "sent": self.presends,
+                let p = &self.settings.presend;
+                json!({"every_ms": jf(p.ms), "from_s": jf(p.from_s), "until_s": jf(p.until_s), "part": p.part,
+                       "shares": p.shares, "tail_s": jf(p.tail_s), "tail_ms": jf(p.tail_ms), "tail_shares": p.tail_shares,
+                       "sent": self.presends,
                        "matched": self.presend_matched, "waits": self.presend_waits, "held": self.presend_held,
                        "feed": self.presend_feed.as_ref().map(|f| if f.ok() { "ok".to_string() } else { f.state.borrow().clone() })})
             } else {

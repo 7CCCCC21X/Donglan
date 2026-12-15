@@ -1341,7 +1341,7 @@ fn status_text_and_state() {
         let state = r.me.borrow().state();
         assert_eq!(state["mode"], "on");
         assert_eq!(state["rules"].as_array().unwrap().len(), 8);
-        assert!(state["settings"].as_array().unwrap().len() == 3);
+        assert!(state["settings"].as_array().unwrap().len() == 4);
         let summary = r.me.borrow().summary();
         assert_eq!(summary["windows"][0]["slug"], slug_of(start()));
     });
@@ -4295,7 +4295,7 @@ async fn presend_quiet(r: Rig) -> Rig {
         let _ = task.await;
     }
     r.me.borrow().api.clone().ensure_auth().await.unwrap();
-    r.me.borrow_mut().config.presend_ms = 50.0;
+    r.me.borrow_mut().settings.presend.ms = 50.0;
     r
 }
 
@@ -4359,10 +4359,20 @@ fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
             assert!(t.state()["presend"].is_null());
         }
         let c = Config::from_env(&env_of(&[])).unwrap();
-        assert_eq!((c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part), (0.0, 1.5, 10.5, 5));
-        assert_eq!(c.presend_shares, 0, "RULE_PRESEND_SHARES: none of its own unless set");
-        assert_eq!(Config::from_env(&env_of(&[("RULE_PRESEND_SHARES", "300")])).unwrap().presend_shares, 300);
-        assert_eq!(Config::from_env(&env_of(&[("RULE_PRESEND_SHARES", "100000")])).unwrap().presend_shares, 100_000);
+        let p = c.rules.presend.clone();
+        assert_eq!((p.ms, p.from_s, p.until_s, p.part), (0.0, 1.5, 10.5, 5));
+        assert_eq!(p, crate::config::Presend::default());
+        assert_eq!(p.shares, 0, "RULE_PRESEND_SHARES: none of its own unless set");
+        assert_eq!((p.tail_s, p.tail_ms, p.tail_shares), (0.0, 200.0, 0), "no sparse ones unless RULE_PRESEND_TAIL_S is set");
+        let shares = |v: &str| Config::from_env(&env_of(&[("RULE_PRESEND_SHARES", v)])).unwrap().rules.presend.shares;
+        assert_eq!((shares("300"), shares("100000")), (300, 100_000));
+        let tail = [("RULE_PRESEND_TAIL_S", "60"), ("RULE_PRESEND_TAIL_MS", "150.5"), ("RULE_PRESEND_TAIL_SHARES", "300")];
+        let p = Config::from_env(&env_of(&tail)).unwrap().rules.presend;
+        assert_eq!((p.tail_s, p.tail_ms, p.tail_shares), (60.0, 150.5, 300));
+        let p =
+            Config::from_env(&env_of(&[("RULE_PRESEND_TAIL_S", "900"), ("RULE_PRESEND_TAIL_MS", "5000")])).unwrap().rules.presend;
+        assert_eq!((p.tail_s, p.tail_ms), (900.0, 5000.0));
+        assert_eq!(Config::from_env(&env_of(&[("RULE_PRESEND_TAIL_MS", "20")])).unwrap().rules.presend.tail_ms, 20.0);
         let set = [
             ("RULE_PRESEND_MS", "40"),
             ("RULE_PRESEND_FROM_S", "2"),
@@ -4370,7 +4380,8 @@ fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
             ("RULE_PRESEND_PART", "4"),
         ];
         let c = Config::from_env(&env_of(&set)).unwrap();
-        assert_eq!((c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part), (40.0, 2.0, 12.5, 4));
+        let p = c.rules.presend.clone();
+        assert_eq!((p.ms, p.from_s, p.until_s, p.part), (40.0, 2.0, 12.5, 4));
         for bad in [
             ("RULE_PRESEND_MS", "19"),
             ("RULE_PRESEND_MS", "1001"),
@@ -4382,6 +4393,15 @@ fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
             ("RULE_PRESEND_SHARES", "-1"),
             ("RULE_PRESEND_SHARES", "100001"),
             ("RULE_PRESEND_SHARES", "2.5"),
+            ("RULE_PRESEND_TAIL_S", "10.5"), // (not past RULE_PRESEND_UNTIL_S: no sparse seconds in it)
+            ("RULE_PRESEND_TAIL_S", "5"),
+            ("RULE_PRESEND_TAIL_S", "901"),
+            ("RULE_PRESEND_TAIL_S", "-1"),
+            ("RULE_PRESEND_TAIL_MS", "19"),
+            ("RULE_PRESEND_TAIL_MS", "5001"),
+            ("RULE_PRESEND_TAIL_SHARES", "-1"),
+            ("RULE_PRESEND_TAIL_SHARES", "100001"),
+            ("RULE_PRESEND_TAIL_SHARES", "1.5"),
         ] {
             assert!(Config::from_env(&env_of(&[bad])).is_err(), "{bad:?}");
         }
@@ -4598,7 +4618,7 @@ fn pre_sent_orders_of_their_own_size_go_out_part_at_once_and_the_window_s_own_or
         }
         assert_eq!(r.created().len(), 5, "{}", r.word());
         assert!((0..5).all(|i| r.taker_amount(i) == 50 * WEI));
-        assert!(r.word().contains("在路上的预发单已到 5 张（RULE_PRESEND_PART），等它们的结果"), "{}", r.word());
+        assert!(r.word().contains("在路上的预发单已到上限（5 张 × 50 份），等它们的结果"), "{}", r.word());
         assert_eq!(r.me.borrow().record(&slug_of(start()), Some("on")).map(held), Some(250.0));
         // the status says what each buys and the most a window may come to
         let text = r.me.borrow().fast_line(r.me.borrow().now());
@@ -4687,6 +4707,284 @@ fn a_pre_sent_order_of_its_own_size_is_never_past_the_rule_s_shares_and_none_goe
         presend_turn(&r).await;
         assert_eq!(r.created().len(), 2, "{}", r.word());
         assert_eq!(r.taker_amount(1), 50 * WEI);
+    });
+}
+
+/// The pre-sent orders' settings are rule settings: changed by the bot's /set (or the console) while the service runs, in
+/// force at once, checked as a start checks them, saved over the settings file's.
+#[test]
+fn the_pre_sent_orders_settings_are_changed_while_the_service_runs() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        // a save builds the settings anew from the settings file's and the saved ones: off, as the file has it
+        assert!(control::command(&r.me, "/set", "RULE_PRESEND_MS 0").await.contains("✅"));
+        presend_turn(&r).await;
+        assert!(r.created().is_empty());
+        assert!(r.me.borrow().presend_text().is_empty() && r.me.borrow().state()["presend"].is_null());
+        // switched on from the bot: in force at once — an order out in the very next turn, the wallet's events subscribed
+        let said = control::command(&r.me, "/set", "RULE_PRESEND_MS 40").await;
+        assert!(said.contains("✅") && said.contains("每隔多久发一张＝40"), "{said}");
+        assert_eq!(r.me.borrow().settings.presend.ms, 40.0);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert!(r.me.borrow().presend_feed.is_some());
+        assert_eq!(r.taker_amount(0), 10 * WEI);
+        r.advance(39);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1);
+        r.advance(1);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2, "the interval set: 40 ms");
+        // each order's shares and how many at once, the same way
+        assert!(control::command(&r.me, "/set", "RULE_PRESEND_SHARES 20").await.contains("✅"));
+        assert!(control::command(&r.me, "/set", "RULE_PRESEND_PART 3").await.contains("✅"));
+        r.advance(40);
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), r.taker_amount(2)), (3, 20 * WEI), "{}", r.word());
+        r.advance(40);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 4, "{}", r.word());
+        assert_eq!(r.me.borrow().record(&slug_of(start()), Some("on")).map(held), Some(60.0)); // (10 + 10 + 20 + 20: three of 20 at the most)
+        r.advance(40);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 4, "{}", r.word());
+        assert!(r.word().contains("在路上的预发单已到上限（3 张 × 20 份）"), "{}", r.word());
+        // the seconds
+        assert!(control::command(&r.me, "/set", "RULE_PRESEND_UNTIL_S 25").await.contains("✅"));
+        assert!(control::command(&r.me, "/set", "RULE_PRESEND_FROM_S 1").await.contains("✅"));
+        assert_eq!(r.me.borrow().presend_span(), (1_000, 25_000));
+        // a value a start would refuse: nothing changed, and why
+        for (bad, why) in [
+            ("RULE_PRESEND_MS 10", "RULE_PRESEND_MS 是 0（不开）或 20～1000 毫秒，现在是 10"),
+            ("RULE_PRESEND_UNTIL_S 0.5", "要大于 RULE_PRESEND_FROM_S（1）"),
+            ("RULE_PRESEND_PART 21", "RULE_PRESEND_PART 应在 1～20 之间"),
+            ("RULE_PRESEND_SHARES 1.5", "RULE_PRESEND_SHARES 应为数字"),
+            ("RULE_PRESEND_TAIL_S 25", "是 0（不发稀疏的预发单）或大于 RULE_PRESEND_UNTIL_S（25）"),
+            ("RULE_PRESEND_TAIL_MS 19", "RULE_PRESEND_TAIL_MS 应在 20～5000 之间"),
+        ] {
+            let said = control::command(&r.me, "/set", bad).await;
+            assert!(said.contains("❌ 没改") && said.contains(why), "{bad}: {said}");
+        }
+        let p = r.me.borrow().settings.presend.clone();
+        assert_eq!((p.ms, p.from_s, p.until_s, p.part, p.shares, p.tail_s), (40.0, 1.0, 25.0, 3, 20, 0.0));
+        // the settings card lists them, each with its value in force
+        let listed = control::command(&r.me, "/settings", "").await;
+        for key in ["RULE_PRESEND_MS", "RULE_PRESEND_UNTIL_S", "RULE_PRESEND_PART", "RULE_PRESEND_SHARES", "RULE_PRESEND_TAIL_S"]
+        {
+            assert!(listed.contains(key), "{key}: {listed}");
+        }
+        let state = r.me.borrow().state();
+        let field = |key: &str| -> Value {
+            state["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|g| g["fields"].as_array().unwrap().iter())
+                .find(|f| f["key"] == key)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            (field("RULE_PRESEND_MS")["value"].as_str(), field("RULE_PRESEND_MS")["saved"].as_bool()),
+            (Some("40"), Some(true))
+        );
+        assert_eq!(
+            (field("RULE_PRESEND_TAIL_MS")["value"].as_str(), field("RULE_PRESEND_TAIL_MS")["saved"].as_bool()),
+            (Some("200"), Some(false))
+        );
+        assert_eq!(state["presend"]["every_ms"].as_f64(), Some(40.0));
+        // back to the settings file's (none there: off) — no more orders, the wallet's events let go of at the next turn's upkeep
+        assert!(control::command(&r.me, "/reset", "RULE_PRESEND_MS").await.contains("✅"));
+        assert_eq!(r.me.borrow().settings.presend.ms, 0.0);
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 4);
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.feed_upkeep(now);
+            assert!(t.presend_feed.is_none());
+        }
+    });
+}
+
+/// The values saved from the bot hold over a restart; one the settings file no longer goes with is dropped alone.
+#[test]
+fn the_pre_sent_orders_saved_settings_hold_over_a_restart() {
+    let mut store = Store::memory();
+    let saved =
+        json!({"RULE_PRESEND_MS": "40", "RULE_PRESEND_PART": "10", "RULE_PRESEND_SHARES": "150", "RULE_PRESEND_TAIL_S": "11"});
+    store.put(crate::console::SAVED, &saved);
+    // the settings file's RULE_PRESEND_UNTIL_S 12: a tail to 11 s is none — dropped; the others in force
+    let r = rig_with(start(), store, FakePredict::new(), &[("RULE_PRESEND_UNTIL_S", "12"), ("RULE_PRESEND_TAIL_MS", "150")]);
+    let t = r.me.borrow();
+    let p = &t.settings.presend;
+    assert_eq!((p.ms, p.until_s, p.part, p.shares, p.tail_s, p.tail_ms), (40.0, 12.0, 10, 150, 0.0, 150.0));
+    let kept: Vec<&str> = t.saved_settings.keys().map(String::as_str).collect();
+    assert_eq!(kept, vec!["RULE_PRESEND_MS", "RULE_PRESEND_PART", "RULE_PRESEND_SHARES"]);
+}
+
+/// RULE_PRESEND_TAIL_S: past the dense seconds an order every RULE_PRESEND_TAIL_MS, each RULE_PRESEND_TAIL_SHARES, within
+/// what the dense ones may come to — for the maker who posts late that day.
+#[test]
+fn sparse_pre_sent_orders_go_on_past_the_dense_seconds_until_their_own_end() {
+    run(async {
+        let pairs = [("RULE_PRESEND_SHARES", "10"), ("RULE_PRESEND_TAIL_S", "20"), ("RULE_PRESEND_TAIL_SHARES", "30")];
+        let r = presend_rig(10_400, &pairs).await;
+        presend_turn(&r).await;
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), r.taker_amount(0), r.taker_amount(1)), (2, 10 * WEI, 10 * WEI), "the dense ones");
+        assert!(r.word().contains("预发中：已发 2 张（每张 10 份"), "{}", r.word());
+        // past RULE_PRESEND_UNTIL_S: none at the dense interval — one RULE_PRESEND_TAIL_MS (200 ms) after the last
+        r.advance(50);
+        presend_turn(&r).await;
+        r.advance(149);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2, "{}", r.word());
+        r.advance(1);
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), r.taker_amount(2)), (3, 30 * WEI), "{}", r.word());
+        assert!(r.word().contains("预发中（稀疏）：已发 3 张（每张 30 份，≤58¢）"), "{}", r.word());
+        assert_eq!(r.order(2).i("presend"), 3);
+        // the ceiling is the dense ones' (five of 10): 10 + 10 + 30 on their way leave no room for another of 30
+        r.advance(200);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 3);
+        assert!(r.word().contains("在路上的预发单已到上限（5 张 × 10 份）"), "{}", r.word());
+        // those known to have bought nothing: the next sparse one, and the next 200 ms on
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), r.taker_amount(3)), (4, 30 * WEI), "{}", r.word());
+        r.advance(199);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 4);
+        r.advance(1);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 4, "30 on its way and 30 more would pass the 50: {}", r.word());
+        // the wallet's events stay subscribed through the sparse seconds and PRESEND_FEED_TAIL_MS past them
+        {
+            let t = r.me.borrow();
+            assert_eq!((t.presend_span(), t.presend_end()), ((1_500, 10_500), 20_000));
+            let w = taker::Win { start: start(), rule: "gold_shut", market: Some(Obj::new()), open_ms: 1, ..Default::default() };
+            let phase = |after: i64| t.presend_phase(&w, moment() + after);
+            assert_eq!((phase(1_499), phase(1_500), phase(10_499)), (None, Some(false), Some(false)));
+            assert_eq!((phase(10_500), phase(19_999), phase(20_000)), (Some(true), Some(true), None));
+            assert_eq!((t.presend_gap(false), t.presend_gap(true)), (50, 200));
+        }
+        // the status says them
+        let text = r.me.borrow().presend_text();
+        assert!(
+            text.contains("一场最多可能买到 50 份）；之后到 20 秒每 200 ms 一张（每张 30 份）；已发 4 张，买到 0 张"),
+            "{text}"
+        );
+        let state = r.me.borrow().state();
+        assert_eq!((state["presend"]["tail_s"].as_f64(), state["presend"]["tail_ms"].as_f64()), (Some(20.0), Some(200.0)));
+        assert_eq!(state["presend"]["tail_shares"].as_i64(), Some(30));
+        // to RULE_PRESEND_TAIL_S, not past it
+        r.advance(300);
+        r.api.trip();
+        r.clock.set(moment() + 19_999);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 5, "{}", r.word());
+        r.advance(300);
+        r.api.trip();
+        r.clock.set(moment() + 20_000);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 5);
+        {
+            let t = r.me.borrow();
+            assert!(t.presend_live.is_empty());
+            assert!(t.presend_feed_wanted(moment() + 20_000 + taker::PRESEND_FEED_TAIL_MS - 1));
+            assert!(!t.presend_feed_wanted(moment() + 20_000 + taker::PRESEND_FEED_TAIL_MS));
+        }
+        // an offer seen in the sparse seconds ends them, as it ends the dense ones
+        let r = presend_rig(12_000, &pairs).await;
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), r.taker_amount(0)), (1, 30 * WEI));
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        assert!(presend_over(&r));
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        r.advance(200);
+        presend_turn(&r).await;
+        assert!(r.created().iter().skip(1).all(|b| b["data"]["strategy"] != "MARKET"), "no pre-sent order more");
+        // a sparse one asked larger than all the dense ones may come to (two of 10): that much, not more
+        let pairs = [
+            ("RULE_PRESEND_SHARES", "10"),
+            ("RULE_PRESEND_PART", "2"),
+            ("RULE_PRESEND_TAIL_S", "20"),
+            ("RULE_PRESEND_TAIL_SHARES", "30"),
+        ];
+        let r = presend_rig(12_000, &pairs).await;
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), r.taker_amount(0)), (1, 20 * WEI), "{}", r.word());
+    });
+}
+
+#[test]
+fn a_sparse_pre_sent_order_s_shares() {
+    let d = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+    // none of their own: as the dense ones' (a fifth of the rule's; RULE_PRESEND_SHARES)
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_PRESEND_TAIL_S", "30")]);
+    assert_eq!(r.me.borrow().presend_tail_slice(50, d("0.58")), d("10"));
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_PRESEND_SHARES", "150"), ("RULE_PRESEND_TAIL_S", "30")]);
+    assert_eq!(r.me.borrow().presend_tail_slice(500, d("0.6")), d("150"));
+    // RULE_PRESEND_TAIL_SHARES: that many, the rule's shares at the most, a dollar's at the least
+    let r = rig(
+        start(),
+        &[
+            ("RULE_PRESEND_MS", "50"),
+            ("RULE_PRESEND_SHARES", "150"),
+            ("RULE_PRESEND_TAIL_S", "30"),
+            ("RULE_PRESEND_TAIL_SHARES", "300"),
+        ],
+    );
+    let t = r.me.borrow();
+    for (shares, limit, want) in [(500, "0.6", "300"), (300, "0.6", "300"), (200, "0.6", "200"), (1, "0.58", "2")] {
+        assert_eq!(t.presend_tail_slice(shares, d(limit)), d(want), "{shares} at {limit}");
+    }
+    assert_eq!(t.presend_slice(500, d("0.6")), d("150"), "the dense ones keep theirs");
+    // no sparse seconds without RULE_PRESEND_TAIL_S: the end is RULE_PRESEND_UNTIL_S
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")]);
+    let t = r.me.borrow();
+    assert_eq!(t.presend_end(), 10_500);
+    let w = taker::Win { start: start(), rule: "gold_shut", market: Some(Obj::new()), open_ms: 1, ..Default::default() };
+    assert_eq!((t.presend_phase(&w, moment() + 10_499), t.presend_phase(&w, moment() + 10_500)), (Some(false), None));
+    assert!(!t.presend_text().contains("之后到"));
+}
+
+/// RULE_PRESEND_MS is the interval on the average: the clock turns every 11 ms or so, and an order a few ms late is not
+/// followed by one a whole turn later still.
+#[test]
+fn the_pre_sent_orders_keep_their_interval_on_the_average() {
+    run(async {
+        // (2 shares each, twenty at once: none waits for room in this second)
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "2"), ("RULE_PRESEND_PART", "20")]).await;
+        for _ in 0..=90 {
+            presend_turn(&r).await;
+            r.advance(11);
+        }
+        // turns at 0, 11, … 990 ms: due at 0, 50, … 950 — twenty (each sent at the first turn past its due moment; counted
+        // from the one before, a turn late each time, there would be nineteen: one every 55 ms)
+        assert_eq!(r.created().len(), 20, "{}", r.word());
+        // one late by two intervals or more (it waited for room): the next is counted from it — no burst to make up
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "2"), ("RULE_PRESEND_PART", "20")]).await;
+        presend_turn(&r).await;
+        r.advance(500);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2);
+        for _ in 0..4 {
+            r.advance(11);
+            presend_turn(&r).await;
+        }
+        assert_eq!(r.created().len(), 2, "44 ms on: none yet");
+        r.advance(11);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 3);
     });
 }
 

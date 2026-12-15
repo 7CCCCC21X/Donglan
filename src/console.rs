@@ -218,7 +218,90 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                 ),
             ],
         ),
+        (
+            "预发单",
+            vec![
+                f(
+                    "RULE_PRESEND_MS",
+                    "每隔多久发一张",
+                    "number",
+                    json!(["0", "40", "50"]),
+                    "ms",
+                    "不开",
+                    "对手挂单时刻后、卖单出现之前，每隔这么多毫秒发一张不高于规则价的市价买单（0 = 不开，或 20～1000）：没碰到卖单的 Predict 自己撤掉，不花钱。只在真实吃单时发",
+                ),
+                f(
+                    "RULE_PRESEND_FROM_S",
+                    "从第几秒开始发",
+                    "number",
+                    json!(["1", "1.5", "2"]),
+                    "秒",
+                    "",
+                    "对手挂单时刻后第几秒开始发（0～60）",
+                ),
+                f(
+                    "RULE_PRESEND_UNTIL_S",
+                    "密集发到第几秒",
+                    "number",
+                    json!(["10.5", "15", "20", "25"]),
+                    "秒",
+                    "",
+                    "按上面的间隔发到对手挂单时刻后第几秒（比开始的秒数大，最多 60）",
+                ),
+                f(
+                    "RULE_PRESEND_PART",
+                    "最多几张同时在路上",
+                    "number",
+                    json!(["5", "10", "15", "20"]),
+                    "张",
+                    "",
+                    "1～20。“每张买多少份”是 0 时：每场份数平分成这么多份，每张买一份，一场不超过每场份数",
+                ),
+                f(
+                    "RULE_PRESEND_SHARES",
+                    "每张买多少份",
+                    "number",
+                    json!(["0", "100", "150", "300"]),
+                    "份",
+                    "每场份数平分",
+                    "每张预发单买多少份（不超过每场份数）。设了以后，几张在路上的同时碰上一笔大卖单时，一场最多可能买到“这个数 × 最多几张在路上”；看到卖单后发的单还是按每场份数",
+                ),
+                f(
+                    "RULE_PRESEND_TAIL_S",
+                    "之后稀疏地发到第几秒",
+                    "number",
+                    json!(["0", "30", "60", "120"]),
+                    "秒",
+                    "不发",
+                    "密集的发完后接着稀疏地发，到对手挂单时刻后第几秒（0 = 不发，或比“密集发到第几秒”大，最多 900）：对手哪天挂得晚，也有一张单已经等在减速带里",
+                ),
+                f(
+                    "RULE_PRESEND_TAIL_MS",
+                    "稀疏段每隔多久一张",
+                    "number",
+                    json!(["100", "150", "200", "250"]),
+                    "ms",
+                    "",
+                    "20～5000。不超过减速带的 250 ms，就一直有一张单在等",
+                ),
+                f(
+                    "RULE_PRESEND_TAIL_SHARES",
+                    "稀疏段每张买多少份",
+                    "number",
+                    json!(["0", "150", "300", "500"]),
+                    "份",
+                    "和密集段一样",
+                    "稀疏段每张预发单买多少份（不超过每场份数）；在路上的合计还是不超过密集段的上限",
+                ),
+            ],
+        ),
     ]
+}
+
+/// A setting's number as the settings file would write it: whole ones without a point, the others as short as reads back
+/// the same.
+fn num(v: f64) -> String {
+    format!("{v}")
 }
 
 pub fn field(key: &str) -> Option<Field> {
@@ -318,6 +401,15 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_MAX_DAILY_LOSS_USD".into(), g(cap));
     out.insert("RULE_FAST_HOURS".into(), day_spans_text(&settings.fast));
     out.insert("RULE_LEAD_MINUTES".into(), settings.lead_minutes.to_string());
+    let p = &settings.presend;
+    out.insert("RULE_PRESEND_MS".into(), num(p.ms));
+    out.insert("RULE_PRESEND_FROM_S".into(), num(p.from_s));
+    out.insert("RULE_PRESEND_UNTIL_S".into(), num(p.until_s));
+    out.insert("RULE_PRESEND_PART".into(), p.part.to_string());
+    out.insert("RULE_PRESEND_SHARES".into(), p.shares.to_string());
+    out.insert("RULE_PRESEND_TAIL_S".into(), num(p.tail_s));
+    out.insert("RULE_PRESEND_TAIL_MS".into(), num(p.tail_ms));
+    out.insert("RULE_PRESEND_TAIL_SHARES".into(), p.tail_shares.to_string());
     out
 }
 
@@ -364,6 +456,28 @@ mod tests {
         let cur = current(&s, 0.0);
         assert_eq!(cur["RULE_FAST_HOURS"], "01:00-07:00");
         assert_eq!(cur["RULE_MAX_DAY_USD"], "0");
-        assert_eq!(view(&s, 0.0, &keep).as_array().unwrap().len(), 3);
+        assert_eq!(view(&s, 0.0, &keep).as_array().unwrap().len(), 4);
+        // the pre-sent orders' settings: written as the settings file would, each read back the same
+        let p = env(&[
+            ("RULE_PRESEND_MS", "33.5"),
+            ("RULE_PRESEND_FROM_S", "2.0004"),
+            ("RULE_PRESEND_UNTIL_S", "12"),
+            ("RULE_PRESEND_PART", "10"),
+            ("RULE_PRESEND_SHARES", "150"),
+            ("RULE_PRESEND_TAIL_S", "60"),
+            ("RULE_PRESEND_TAIL_MS", "150"),
+            ("RULE_PRESEND_TAIL_SHARES", "300"),
+        ]);
+        let s = RuleSettings::parse(&p, Some("on")).unwrap();
+        let cur = current(&s, 0.0);
+        for (k, v) in &p {
+            assert_eq!(&cur[k.as_str()], v, "{k}");
+        }
+        let back: Env = cur.into_iter().collect();
+        assert_eq!(RuleSettings::parse(&back, Some("on")).unwrap(), s);
+        assert_eq!(current(&RuleSettings::default(), 0.0)["RULE_PRESEND_MS"], "0");
+        // every field of the page has its value in force
+        let cur = current(&s, 0.0);
+        assert!(groups().iter().flat_map(|(_, fs)| fs).all(|fd| cur.contains_key(fd.key)));
     }
 }

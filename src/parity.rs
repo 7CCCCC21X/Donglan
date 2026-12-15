@@ -138,7 +138,8 @@ fn settings_match_python() {
                 assert_eq!(c.api_key, case["ok"]["api_key"].as_str().unwrap());
                 if let Some(want) = case["ok"].get("presend") {
                     // (RULE_PRESEND_MS, RULE_PRESEND_FROM_S, RULE_PRESEND_UNTIL_S, RULE_PRESEND_PART)
-                    let got = serde_json::json!([c.presend_ms, c.presend_from_s, c.presend_until_s, c.presend_part]);
+                    let p = &c.rules.presend;
+                    let got = serde_json::json!([p.ms, p.from_s, p.until_s, p.part]);
                     same(&got, want, "presend").unwrap_or_else(|e| panic!("{}: {e}", case["env"]));
                 }
             }
@@ -146,7 +147,11 @@ fn settings_match_python() {
         }
     }
     let base = env_of(&v["base"]);
-    let mine: Env = crate::console::current(&RuleSettings::parse(&Env::new(), None).unwrap(), 0.0).into_iter().collect();
+    // (the pre-sent orders' settings are this version's alone on the console: the frozen Python version's base has none)
+    let mine: Env = crate::console::current(&RuleSettings::parse(&Env::new(), None).unwrap(), 0.0)
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with("RULE_PRESEND_"))
+        .collect();
     assert_eq!(mine, base);
     for case in v["settle"].as_array().unwrap() {
         let saved: crate::console::Saved =
