@@ -208,6 +208,8 @@ impl Default for Presend {
 
 /// The longest the sparse pre-sent orders may go on after the makers' moment (s): to the next quarter's moment.
 pub const PRESEND_TAIL_MAX_S: f64 = 900.0;
+/// RULE_PRESEND_PART at the most: the pre-sent orders' requests have as many slots of their own (PredictApi::PRESEND_PARALLEL).
+pub const PRESEND_PART_MAX: i64 = 20;
 
 impl Presend {
     pub fn parse(e: &Env) -> Result<Presend, String> {
@@ -224,7 +226,7 @@ impl Presend {
                 g(from_s)
             ));
         }
-        let part = bounded(e, "RULE_PRESEND_PART", 5.0, 1.0, 20.0, true)? as i64;
+        let part = bounded(e, "RULE_PRESEND_PART", 5.0, 1.0, PRESEND_PART_MAX as f64, true)? as i64;
         let shares = bounded(e, "RULE_PRESEND_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
         let tail_s = bounded(e, "RULE_PRESEND_TAIL_S", 0.0, 0.0, PRESEND_TAIL_MAX_S, false)?;
         if tail_s > 0.0 && tail_s <= until_s {

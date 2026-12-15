@@ -4988,6 +4988,46 @@ fn the_pre_sent_orders_keep_their_interval_on_the_average() {
     });
 }
 
+/// Predict slow to answer (a POST took 0.3 to 1.2 s in the windows of 12-15 and 12-16): the pre-sent orders go out on slots of
+/// their own — none waits for another's answer, and a read (the window's own order, a cancel) never waits behind them.
+#[test]
+fn pre_sent_orders_wait_for_no_slot_and_hold_none_of_the_others() {
+    run(async {
+        assert_eq!(PredictApi::PRESEND_PARALLEL as i64, crate::config::PRESEND_PART_MAX, "as many slots as may be on their way");
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "2"), ("RULE_PRESEND_PART", "20")]).await;
+        r.api.create_delay.set(0.3); // (each order's answer 0.3 s on)
+        for _ in 0..12 {
+            taker::presend::presend_tick(&r.me);
+            r.advance(50);
+        }
+        crate::sync::sleep(0.03).await;
+        assert_eq!(r.created().len(), 12, "twelve on their way at once, where six slots held the rest back: {}", r.word());
+        // a read meanwhile: answered at once — the slots the pre-sent orders wait on are not the reads' and the orders'
+        let api = r.me.borrow().api.clone();
+        let read = tokio::time::timeout(std::time::Duration::from_millis(100), api.orderbook(MID)).await;
+        assert!(read.is_ok_and(|got| got.is_ok()), "a read behind none of them");
+        r.sends().await;
+        assert_eq!(rec_orders(&r).iter().filter(|(pre, state, _)| *pre && state == "open").count(), 12);
+        // the other orders keep to the slots they had: six at once, the seventh waits its turn — never the pre-sent orders' twenty
+        let body = Rc::new(r.api.created.borrow()[0].clone());
+        let landed = r.created().len();
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (api, body) = (api.clone(), body.clone());
+                tokio::task::spawn_local(async move {
+                    let _ = api.create_order(body, None).await;
+                })
+            })
+            .collect();
+        crate::sync::sleep(0.03).await;
+        assert_eq!(r.created().len() - landed, PredictApi::PARALLEL);
+        for task in tasks {
+            let _ = task.await;
+        }
+        assert_eq!(r.created().len() - landed, 8);
+    });
+}
+
 /// presend_rig with oil's shut window as well (its market listed, RULE_OIL_SHUT_CENTS 58): two windows due a pre-sent order
 /// in each turn. Also the oil window's slug.
 async fn presend_two(after_ms: i64, pairs: &[(&str, &str)]) -> (Rig, String) {

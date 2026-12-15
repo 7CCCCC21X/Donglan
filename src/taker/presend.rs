@@ -570,7 +570,7 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
         t.api.clone()
     };
     let gate = api.order_gate(&hash);
-    let mut request = std::pin::pin!(api.create_order(body, gate));
+    let mut request = std::pin::pin!(api.create_presend(body, gate));
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx))).await;
     me.borrow().record_order(&key, &hash, "order");
     let result = match first {

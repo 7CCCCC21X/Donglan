@@ -307,6 +307,7 @@ pub struct PredictApi {
     auth_lock: Mutex<()>,
     gate: Semaphore,
     read_gate: Semaphore,
+    presend_gate: Semaphore,
     pub calls: Cell<u64>,
     pub limited: RefCell<VecDeque<f64>>,
     /// (method, ms): the request alone, after the pace and the gate
@@ -323,6 +324,10 @@ pub struct PredictApi {
 impl PredictApi {
     pub const PARALLEL: usize = 6;
     pub const READ_PARALLEL: usize = 4;
+    /// The pre-sent orders' own slots (create_presend), as many as may be on their way at once (RULE_PRESEND_PART at the
+    /// most): with Predict slow to answer — 0.3 to 1.2 s a POST in the windows of 12-15 and 12-16 — they neither wait for one
+    /// another nor hold a slot of the PARALLEL the window's own order, a cancel or a read goes through.
+    pub const PRESEND_PARALLEL: usize = crate::config::PRESEND_PART_MAX as usize;
     pub const BACKOFF_SECONDS: f64 = 20.0;
 
     pub fn new(base: &str, api_key: &str, wallet: Option<Rc<Wallet>>, per_min: f64, transport: Rc<dyn Transport>) -> PredictApi {
@@ -347,6 +352,7 @@ impl PredictApi {
             auth_lock: Mutex::new(()),
             gate: Semaphore::new(Self::PARALLEL),
             read_gate: Semaphore::new(Self::READ_PARALLEL),
+            presend_gate: Semaphore::new(Self::PRESEND_PARALLEL),
             calls: Cell::new(0),
             limited: RefCell::new(VecDeque::new()),
             trips: RefCell::new(VecDeque::new()),
@@ -483,9 +489,9 @@ impl PredictApi {
         RemoteError::retry(format!("Predict 接口限流冷却中（{n} 秒后重试）"), n)
     }
 
-    /// One request: the key's token, a slot (a read takes one of the reads' slots first), then the request. ``gate``: an
-    /// order's check, judged inside the slot right before the bytes go out (and again once a new connection is up). An
-    /// explicit success=false is a refusal.
+    /// One request: the key's token, a slot (a read takes one of the reads' slots first; a pre-sent order — its trace says
+    /// so — one of the pre-sent orders' own), then the request. ``gate``: an order's check, judged inside the slot right
+    /// before the bytes go out (and again once a new connection is up). An explicit success=false is a refusal.
     pub async fn call(
         &self,
         method: &str,
@@ -520,7 +526,10 @@ impl PredictApi {
         let payload = if method == "POST" && payload.is_none() { Some(Rc::new(b"{}".to_vec())) } else { payload };
         pacer_take(&self.pacer, priority).await;
         self.calls.set(self.calls.get() + 1);
-        let (raw, began) = if priority {
+        let (raw, began) = if trace.as_ref().is_some_and(|t| t.presend.get()) {
+            let _slot = self.presend_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
+            self.send(path, payload, timeout, gate, trace).await?
+        } else if priority {
             let _slot = self.gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
             self.send(path, payload, timeout, gate, trace).await?
         } else {
@@ -817,7 +826,17 @@ impl PredictApi {
     /// POST /orders -> the order's id and hash; ``body`` the request's bytes made beforehand, ``gate`` its last check (a rule
     /// order's before_send, the order test's own). A 2xx answer without an order id is no refusal: the order may be there.
     pub async fn create_order(&self, body: Rc<Vec<u8>>, gate: Option<Gate>) -> Res<Created> {
+        self.create(body, gate, false).await
+    }
+
+    /// create_order() for a pre-sent order: through the pre-sent orders' own slots (PRESEND_PARALLEL).
+    pub async fn create_presend(&self, body: Rc<Vec<u8>>, gate: Option<Gate>) -> Res<Created> {
+        self.create(body, gate, true).await
+    }
+
+    async fn create(&self, body: Rc<Vec<u8>>, gate: Option<Gate>, presend: bool) -> Res<Created> {
         let trace = Rc::new(crate::http::Trace::default());
+        trace.presend.set(presend);
         let answer = self.authed_traced("POST", "/orders", Some(body), ORDER_TIMEOUT, true, gate, Some(trace.clone())).await?;
         let shown = || brief_error(&serde_json::to_string(&answer).unwrap_or_default(), 120);
         let Some(data) = answer.get("data").and_then(Value::as_object) else {

@@ -292,6 +292,9 @@ pub struct Trace {
     pub wrote_wall: Cell<i64>,
     /// this request's own answer's rate-limit headers, as Net::limits keeps them ("" when it had none)
     pub limits: RefCell<String>,
+    /// a pre-sent order's request (PredictApi::create_presend): it waits for one of the pre-sent orders' own slots, never
+    /// for one of those the other requests go through
+    pub presend: Cell<bool>,
 }
 
 pub struct Http {
