@@ -2176,6 +2176,14 @@ fn the_oil_break_rule_records_its_side_only_record_too() {
         let o = crate::rules::orders(&rec).next().unwrap().clone();
         assert!(o.t("paper") && (o.f("avg") - 0.55).abs() < 1e-9 && (o.f("premium") + 10.0).abs() < 0.01, "{o:?}");
         assert!(oil_word(&r).starts_with("只记录：跌 55.0¢"), "{}", oil_word(&r));
+        // Up as well — the side the premium chose, not the one the rule's table names (Down, from the version that always bought
+        // it)
+        let (r, feed) = follow_rig(start() - 120_000, &[("RULE_TAKER", "paper")]).await;
+        binance(&r, &feed, "60.000", "60.060");
+        r.push(OIL_MID, next_book(&[("0.57", "100")], &[("0.30", "100")]));
+        let rec = oil_rec(&r, "paper");
+        assert_eq!((rec.s("side"), rec.i("index_set")), ("up".to_string(), 1));
+        assert!(oil_word(&r).starts_with("只记录：涨 57.0¢"), "{}", oil_word(&r));
     });
 }
 
