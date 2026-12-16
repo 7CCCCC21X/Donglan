@@ -99,6 +99,33 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "开场后也吃：币安指数比这一场的起点低 0.02% 以上（跌已经领先）时才买；开场后第 1 分钟最高按盘前的价格",
                 ),
                 f(
+                    "RULE_GOLD_LIVE_JUDGE",
+                    "黄金盘中：怎么判断",
+                    "choice",
+                    json!([["lead", "指数领先起点（原来的）"], ["premium", "按币安价差（同原油）"]]),
+                    "",
+                    "",
+                    "黄金两条盘中吃单（休市 4 档、开盘第一档）开场后什么时候买。lead：币安指数比起点领先上面写的幅度就买（原来的做法）。premium：和原油一样，按指数已经走的 + 币安标记价相对指数的溢价还会把它拉多远，算预期领先，到“黄金盘中·门槛”才买。2026-05～12 的数据：休市 4 档 lead 赢 96.7%（每天 3.2 场）、premium 98.8%（每天 1.4 场）；开盘第一档 87.5% / 91.5%",
+                ),
+                f(
+                    "RULE_GOLD_LIVE_BPS",
+                    "黄金盘中·门槛（按价差时）",
+                    "number",
+                    json!(["1", "3", "5", "8"]),
+                    "基点",
+                    "",
+                    "0.5～100（1 基点 = 0.01%）：按价差判断时，预期领先到这个数才买。越大越准、场次越少（休市 4 档：3 → 每天 1.4 场赢 98.8%，5 → 每天 0.4 场；开盘第一档：3 → 91.5%，5 → 96.2%）",
+                ),
+                f(
+                    "RULE_GOLD_LIVE_MID_BPS",
+                    "黄金盘中·中性点（按价差时）",
+                    "number",
+                    json!(["0.6", "0", "-1"]),
+                    "基点",
+                    "",
+                    "-50～50：溢价在这里时黄金指数在休市里基本不动（2026-05～12 的数据：+0.6 左右）",
+                ),
+                f(
                     "RULE_GOLD_0515_CENTS",
                     "纽约 05:15：买跌不高于",
                     "number",
@@ -437,6 +464,10 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_MAX_DAILY_LOSS_USD".into(), g(cap));
     out.insert("RULE_FAST_HOURS".into(), day_spans_text(&settings.fast));
     out.insert("RULE_LEAD_MINUTES".into(), settings.lead_minutes.to_string());
+    let gl = &settings.gold_live;
+    out.insert("RULE_GOLD_LIVE_JUDGE".into(), gl.judge.clone());
+    out.insert("RULE_GOLD_LIVE_BPS".into(), num(gl.bps));
+    out.insert("RULE_GOLD_LIVE_MID_BPS".into(), num(gl.mid_bps));
     let f = &settings.follow;
     out.insert("RULE_OIL_SHUT_BPS".into(), num(f.bps));
     out.insert("RULE_OIL_SHUT_MID_BPS".into(), num(f.mid_bps));

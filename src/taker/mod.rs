@@ -134,6 +134,17 @@ pub struct Lean {
     pub edge: f64,
     pub why: String,
 }
+
+/// Binance's numbers for a window as a rule on its premium judges them (Taker::premium_view): how far the index is expected to
+/// end ahead of the start on each side — (Up, Down), basis points (rules::follow_edges) —, the mark price's premium over the index
+/// as read, and in the course where the index stands against the start line each side is judged by — (above the Up one, below
+/// the Down one).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PremiumView {
+    pub edges: (f64, f64),
+    pub raw: f64,
+    pub stands: Option<(f64, f64)>,
+}
 pub const SWEEP_SHARES: i64 = 20;
 pub const SWEEP_PART: i64 = 4;
 pub const MAX_OPEN_ORDERS: usize = 3;

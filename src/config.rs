@@ -228,6 +228,44 @@ impl Default for Follow {
     }
 }
 
+/// How gold's rules judge their windows' course (盘中) before they buy there (RULE_GOLD_LIVE_JUDGE): "lead" — the index stands
+/// ahead of the start on the rule's side by Rule.lead (as always); "premium" — Binance's premium, as the oil break rule judges
+/// its course (rules::follow_edges, the rule's side): where the index stands against the start plus the part of the mark
+/// price's premium over it (less ``mid_bps``, where gold's index stands still) it still creeps through by the end, ``bps`` or
+/// more ahead on the rule's side. XAUUSDT 2026-05-08 … 12-14, the first minute that said so on: the shut windows' Up 96.7% by
+/// "lead" (3.2 windows a day), 98.8% by "premium" at 3 basis points (1.4 a day); the reopen's Down 87.5% (0.9 a day) and 91.5%
+/// (0.8 a day).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoldLive {
+    pub judge: String,
+    pub bps: f64,
+    pub mid_bps: f64,
+}
+
+impl Default for GoldLive {
+    fn default() -> GoldLive {
+        GoldLive { judge: "lead".into(), bps: 3.0, mid_bps: 0.6 }
+    }
+}
+
+impl GoldLive {
+    pub fn parse(e: &Env) -> Result<GoldLive, String> {
+        let judge = get(e, "RULE_GOLD_LIVE_JUDGE", "lead").trim().to_lowercase();
+        let judge = if judge.is_empty() { "lead".to_string() } else { judge };
+        if judge != "lead" && judge != "premium" {
+            return Err(
+                "RULE_GOLD_LIVE_JUDGE 只能是 lead（指数比起点领先才买，原来的）或 premium（按币安价差算预期领先，和原油一样）".into()
+            );
+        }
+        let bps = bounded(e, "RULE_GOLD_LIVE_BPS", 3.0, 0.5, 100.0, false)?;
+        let mid_bps = bounded(e, "RULE_GOLD_LIVE_MID_BPS", 0.6, -50.0, 50.0, false)?;
+        Ok(GoldLive { judge, bps, mid_bps })
+    }
+    pub fn by_premium(&self) -> bool {
+        self.judge == "premium"
+    }
+}
+
 /// RULE_OIL_SHUT_FROM_S at the most (s): an hour before the start.
 pub const FOLLOW_FROM_MAX_S: f64 = 3600.0;
 
@@ -291,6 +329,7 @@ pub struct RuleSettings {
     pub lead_minutes: i64,
     pub presend: Presend,
     pub follow: Follow,
+    pub gold_live: GoldLive,
 }
 
 impl Default for RuleSettings {
@@ -306,6 +345,7 @@ impl Default for RuleSettings {
             lead_minutes: 300,
             presend: Presend::default(),
             follow: Follow::default(),
+            gold_live: GoldLive::default(),
         }
     }
 }
@@ -391,6 +431,7 @@ impl RuleSettings {
         // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
         let presend = Presend::parse(e)?;
         let follow = Follow::parse(e)?;
+        let gold_live = GoldLive::parse(e)?;
         Ok(RuleSettings {
             mode,
             cents,
@@ -402,6 +443,7 @@ impl RuleSettings {
             lead_minutes: lead,
             presend,
             follow,
+            gold_live,
         })
     }
 }

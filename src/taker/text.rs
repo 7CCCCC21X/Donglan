@@ -462,7 +462,16 @@ impl Taker {
                     )
                 };
                 if during > 0 {
-                    line += &format!("｜盘中 ≤{during}¢（{}）", lead_note(rule));
+                    let note = if rule.market == "gold" && s.gold_live.by_premium() {
+                        format!(
+                            "按币安价差：已走的加上价差还会拉的，预期领先 ≥{} 基点才买，中性 {} 基点",
+                            g(s.gold_live.bps),
+                            g(s.gold_live.mid_bps)
+                        )
+                    } else {
+                        lead_note(rule)
+                    };
+                    line += &format!("｜盘中 ≤{during}¢（{note}）");
                 }
                 if rule.follow {
                     let f = &s.follow;

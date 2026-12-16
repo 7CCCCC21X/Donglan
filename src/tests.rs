@@ -2260,6 +2260,129 @@ fn the_oil_break_rule_s_settings_are_checked_and_set_from_the_bot() {
     }
 }
 
+/// gold's course judged by Binance's premium (RULE_GOLD_LIVE_JUDGE premium): live_rig's rig so set, XAUUSDT's feed.
+fn gold_premium_rig(clock_ms: i64, pairs: &[(&str, &str)]) -> (Rig, Rc<crate::index::IndexFeed>) {
+    let feed =
+        Rc::new(crate::index::IndexFeed::new(&["XAUUSDT"], "https://fapi.binance.test", "wss://fstream.binance.test/market"));
+    let mut all = vec![("RULE_GOLD_SHUT_LIVE_CENTS", "80"), ("RULE_GOLD_LIVE_JUDGE", "premium")];
+    all.extend_from_slice(pairs);
+    let r = rig_full(clock_ms, Store::memory(), FakePredict::new(), &all, Some(feed.clone()));
+    (r, feed)
+}
+
+/// XAUUSDT now: the index and the mark price, of one moment (100 ms ago), the clock 100 ms on first (each newer than the last).
+fn gold_binance(r: &Rig, feed: &crate::index::IndexFeed, index: &str, mark: &str) {
+    r.advance(100);
+    let now = r.clock.get();
+    feed.push_mark("XAUUSDT", dec(mark), now - 100);
+    feed.push_index("XAUUSDT", dec(index), now - 100, now);
+}
+
+#[test]
+fn gold_s_course_can_be_judged_by_binance_s_premium() {
+    run(async {
+        let (r, feed) = gold_premium_rig(start() - 60_000, &[]);
+        r.found().await;
+        r.clock.set(start() + 90_000); // a minute and a half into the window
+        r.me.borrow().track.get(&slug_of(start())).unwrap().borrow_mut().look_ms = 0;
+        feed.candles.borrow_mut().insert(("XAUUSDT".into(), start() - 60_000), dec("4000"));
+        // the index 1 basis point ahead — what the old judge (0.5) buys on —, the mark price 10 under it: the creep back takes
+        // 10.6 × (1 − e^(−13.5/31)) = 3.7 of it — Up expected 2.7 behind
+        gold_binance(&r, &feed, "4000.4", "3996.4");
+        r.push(MID, book(&[("0.70", "100")], &[]));
+        assert!(r.created().is_empty(), "{}", r.word());
+        assert!(r.word().starts_with("盘中：按价差：溢价 -10.0 基点、指数比起点 +1.0 基点，涨预期领先 -2.7 基点，不到门槛 3 基点"), "{}", r.word());
+        // the mark price 10 over it: Up expected 4.3 ahead — bought, at the course's price
+        gold_binance(&r, &feed, "4000.41", "4004.41");
+        let created = r.created();
+        assert_eq!(created.len(), 1, "{}", r.word());
+        assert_eq!(created[0]["data"]["order"]["tokenId"], TOKEN_UP);
+        assert_eq!(created[0]["data"]["pricePerShare"], (80 * 10u128.pow(16)).to_string());
+        r.sends().await;
+        assert!(r.order(0).is_true("live"));
+        // the last check before an order goes out: on the premium as well — turned, the order would not go
+        let hash = r.order(0).s("hash");
+        r.me.borrow_mut().sending.insert(hash.clone(), slug_of(start()));
+        assert_eq!(r.me.borrow().before_send(&hash), "");
+        gold_binance(&r, &feed, "4000.42", "3996.42");
+        let why = r.me.borrow().before_send(&hash);
+        assert!(why.starts_with("盘中：按价差：溢价 -10.0 基点"), "{why}");
+        // a stale feed: no judging at all
+        r.advance(6_000);
+        assert!(r.me.borrow().before_send(&hash).starts_with("盘中：币安指数 7 秒没更新"), "{}", r.me.borrow().before_send(&hash));
+        // /status says how the course is judged
+        let status = r.me.borrow().status();
+        assert!(status.contains("｜盘中 ≤80¢（按币安价差：已走的加上价差还会拉的，预期领先 ≥3 基点才买，中性 0.6 基点）"), "{status}");
+    });
+}
+
+#[test]
+fn gold_s_reopen_judged_by_the_premium_buys_down_on_its_own_side() {
+    run(async {
+        let (r, feed) = gold_premium_rig(start() + 3_600_000 + 120_000, &[("RULE_GOLD_OPEN_LIVE_CENTS", "80")]);
+        let at = start() + 3_600_000; // 18:00 New York: the reopen's first window
+        let w = r.me.borrow_mut().new_win("gold_open", at);
+        feed.candles.borrow_mut().insert(("XAUUSDT".into(), at - 60_000), dec("4000"));
+        let rule = crate::rules::rule_of("gold_open").unwrap();
+        let guard = || {
+            let t = r.me.borrow();
+            let now = t.now();
+            t.premium_guard(rule, &w.borrow(), now)
+        };
+        // 2 basis points under the start, the mark price 5 under the index (5.6 from where it stands still): Down 3.9 ahead
+        gold_binance(&r, &feed, "3999.2", "3997.2");
+        assert_eq!(guard(), "");
+        // the mark price 5 over it: the creep up eats the lead — Down 0.5 ahead, not 3
+        gold_binance(&r, &feed, "3999.21", "4001.21");
+        assert!(guard().contains("指数比起点 -2.0 基点，跌预期领先 0.5 基点，不到门槛 3 基点"), "{}", guard());
+        // RULE_GOLD_LIVE_BPS and RULE_GOLD_LIVE_MID_BPS are the settings': a threshold of 0.3 — bought; the index standing still
+        // at 5 over it — nothing pulls back: Down 2.0 ahead
+        r.me.borrow_mut().settings.gold_live.bps = 0.3;
+        assert_eq!(guard(), "");
+        r.me.borrow_mut().settings.gold_live.bps = 3.0;
+        r.me.borrow_mut().settings.gold_live.mid_bps = 5.0;
+        assert!(guard().contains("跌预期领先 2.0 基点"), "{}", guard());
+    });
+}
+
+#[test]
+fn gold_s_course_judge_is_a_setting_the_old_one_the_default() {
+    use crate::config::{Env, GoldLive, RuleSettings};
+    let s = RuleSettings::parse(&Env::new(), None).unwrap();
+    assert_eq!(s.gold_live, GoldLive { judge: "lead".into(), bps: 3.0, mid_bps: 0.6 });
+    assert!(!s.gold_live.by_premium());
+    // (the settings a Config falls back on are the ones an empty settings file parses to — the oil break rule's as well)
+    assert_eq!((RuleSettings::default().gold_live, RuleSettings::default().follow), (s.gold_live.clone(), s.follow.clone()));
+    assert_eq!(
+        RuleSettings::parse(&env_of(&[("RULE_GOLD_LIVE_JUDGE", "spread")]), None).unwrap_err(),
+        "RULE_GOLD_LIVE_JUDGE 只能是 lead（指数比起点领先才买，原来的）或 premium（按币安价差算预期领先，和原油一样）"
+    );
+    assert!(RuleSettings::parse(&env_of(&[("RULE_GOLD_LIVE_JUDGE", " Premium ")]), None).unwrap().gold_live.by_premium());
+    assert_eq!(
+        RuleSettings::parse(&env_of(&[("RULE_GOLD_LIVE_BPS", "0.1")]), None).unwrap_err(),
+        "RULE_GOLD_LIVE_BPS 应在 0.5～100 之间，现在是 0.1"
+    );
+    // the bot's /set: fields of the gold group, saved over the settings file and written back as it would be
+    let fields: Vec<&str> =
+        crate::console::groups().into_iter().find(|(name, _)| *name == "黄金").unwrap().1.iter().map(|f| f.key).collect();
+    for k in ["RULE_GOLD_LIVE_JUDGE", "RULE_GOLD_LIVE_BPS", "RULE_GOLD_LIVE_MID_BPS"] {
+        assert!(fields.contains(&k), "{k}");
+    }
+    let values: serde_json::Map<String, Value> =
+        [("RULE_GOLD_LIVE_JUDGE", "PREMIUM"), ("RULE_GOLD_LIVE_BPS", "5"), ("RULE_GOLD_LIVE_MID_BPS", "-1")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+    let saved = crate::console::clean(&values).unwrap();
+    let (s, _) = crate::console::build(&Env::new(), &saved, "paper").unwrap();
+    assert_eq!(s.gold_live, GoldLive { judge: "premium".into(), bps: 5.0, mid_bps: -1.0 });
+    let now = crate::console::current(&s, 0.0);
+    assert_eq!(
+        ["RULE_GOLD_LIVE_JUDGE", "RULE_GOLD_LIVE_BPS", "RULE_GOLD_LIVE_MID_BPS"].map(|k| now.get(k).cloned().unwrap_or_default()),
+        ["premium".to_string(), "5".to_string(), "-1".to_string()]
+    );
+}
+
 #[test]
 fn an_order_in_the_last_two_minutes_is_signed_to_expire_where_predict_takes_it() {
     use crate::taker::look::expiry_for;

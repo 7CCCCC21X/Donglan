@@ -286,46 +286,15 @@ impl Taker {
     /// (FOLLOW_STALE_MS), the two are not of one moment, or the index stands still (FOLLOW_STILL_MS: CME's break before
     /// 2026-05-11 — the premium then says nothing of where the window settles).
     pub fn lean(&self, slug: &str, w: &Win, now: i64) -> Lean {
-        let none = |why: String| Lean { side: "", premium: None, edge: 0.0, why };
-        let Some(feed) = &self.index else { return none("没有币安行情（按价差要用）".into()) };
-        let symbol = w.rule().spec().symbol;
-        let Some(index) = feed.price(symbol).filter(|p| *p > Decimal::ZERO) else {
-            return none("还没有币安实时指数".into());
-        };
-        let priced = *feed.priced_ms.borrow().get(symbol).unwrap_or(&0);
-        if now - priced > FOLLOW_STALE_MS {
-            return none(format!("币安指数 {} 秒没更新，不按价差买", (now - priced + 999) / 1000));
-        }
-        let Some((mark, mark_at)) = feed.mark(symbol).filter(|m| m.0 > Decimal::ZERO) else {
-            return none("还没有币安标记价".into());
-        };
-        let apart = (mark_at - feed.index_at(symbol)).abs();
-        if apart > FOLLOW_PAIR_MS {
-            return none(format!("标记价和指数不是同一刻的（差 {} 秒），不按价差买", (apart + 999) / 1000));
-        }
-        if let Some(still) = feed.still_ms(symbol, now).filter(|s| *s > FOLLOW_STILL_MS) {
-            return none(format!("币安指数 {} 秒没动（休市里指数不动时价差说明不了结果），不买", still / 1000));
-        }
         let f = &self.settings.follow;
-        let raw = (crate::rules::dec_f64(mark) / crate::rules::dec_f64(index) - 1.0) * 1e4;
-        let premium = raw - f.mid_bps;
-        let price = crate::rules::dec_f64(index);
-        let (edges, stood) = if now < w.start {
-            (crate::rules::follow_edges(premium, None), String::new())
-        } else {
-            let lines = self.start_lines(w);
-            if lines.is_empty() {
-                return Lean { premium: Some(raw), ..none("还没读到这一场的起点价".into()) };
-            }
-            let up_line = crate::rules::dec_f64(*lines.iter().max().unwrap_or(&lines[0]));
-            let down_line = crate::rules::dec_f64(*lines.iter().min().unwrap_or(&lines[0]));
-            let (up, down) = ((price / up_line - 1.0) * 1e4, (1.0 - price / down_line) * 1e4);
-            let left = (w.end() - now) as f64 / 60_000.0;
-            let edges = crate::rules::follow_edges(premium, Some((up, down, left)));
-            // (where it stands, from the start line of the side that leads: the two lines are the same, or a hair apart)
-            let stands = if edges.1 > edges.0 { -down } else { up };
-            (edges, format!("、指数比起点 {stands:+.1} 基点"))
+        let view = match self.premium_view(w, now, f.mid_bps) {
+            Ok(view) => view,
+            Err((why, premium)) => return Lean { side: "", premium, edge: 0.0, why },
         };
+        let (edges, raw) = (view.edges, view.raw);
+        // (where it stands, from the start line of the side that leads: the two lines are the same, or a hair apart)
+        let stood = view.stands.map(|(up, down)| format!("、指数比起点 {:+.1} 基点", if edges.1 > edges.0 { -down } else { up }));
+        let stood = stood.unwrap_or_default();
         let mut side = crate::rules::follow_side(edges, f.bps);
         let edge = if side == "down" { edges.1 } else { edges.0.max(edges.1) };
         let mut why = String::new();
@@ -340,6 +309,70 @@ impl Taker {
             side = "";
         }
         Lean { side, premium: Some(raw), edge, why }
+    }
+
+    /// Binance's numbers for window ``w`` now, as a rule on its premium judges them (premium_view's PremiumView), the point the
+    /// index stands still at ``mid_bps``; Err((why, the premium as read when it was)) while they cannot be judged: no index or
+    /// mark price, one stale (FOLLOW_STALE_MS), the two not of one moment (FOLLOW_PAIR_MS), the index standing still
+    /// (FOLLOW_STILL_MS: CME's break before 2026-05-08 — the premium then says nothing of where the window settles), in the
+    /// course its start line not read yet.
+    pub fn premium_view(&self, w: &Win, now: i64, mid_bps: f64) -> Result<PremiumView, (String, Option<f64>)> {
+        let Some(feed) = &self.index else { return Err(("没有币安行情（按价差要用）".into(), None)) };
+        let symbol = w.rule().spec().symbol;
+        let Some(index) = feed.price(symbol).filter(|p| *p > Decimal::ZERO) else {
+            return Err(("还没有币安实时指数".into(), None));
+        };
+        let priced = *feed.priced_ms.borrow().get(symbol).unwrap_or(&0);
+        if now - priced > FOLLOW_STALE_MS {
+            return Err((format!("币安指数 {} 秒没更新，不按价差买", (now - priced + 999) / 1000), None));
+        }
+        let Some((mark, mark_at)) = feed.mark(symbol).filter(|m| m.0 > Decimal::ZERO) else {
+            return Err(("还没有币安标记价".into(), None));
+        };
+        let apart = (mark_at - feed.index_at(symbol)).abs();
+        if apart > FOLLOW_PAIR_MS {
+            return Err((format!("标记价和指数不是同一刻的（差 {} 秒），不按价差买", (apart + 999) / 1000), None));
+        }
+        if let Some(still) = feed.still_ms(symbol, now).filter(|s| *s > FOLLOW_STILL_MS) {
+            return Err((format!("币安指数 {} 秒没动（休市里指数不动时价差说明不了结果），不买", still / 1000), None));
+        }
+        let raw = (crate::rules::dec_f64(mark) / crate::rules::dec_f64(index) - 1.0) * 1e4;
+        let premium = raw - mid_bps;
+        if now < w.start {
+            return Ok(PremiumView { edges: crate::rules::follow_edges(premium, None), raw, stands: None });
+        }
+        let lines = self.start_lines(w);
+        if lines.is_empty() {
+            return Err(("还没读到这一场的起点价".into(), Some(raw)));
+        }
+        let price = crate::rules::dec_f64(index);
+        let up_line = crate::rules::dec_f64(*lines.iter().max().unwrap_or(&lines[0]));
+        let down_line = crate::rules::dec_f64(*lines.iter().min().unwrap_or(&lines[0]));
+        let (up, down) = ((price / up_line - 1.0) * 1e4, (1.0 - price / down_line) * 1e4);
+        let left = (w.end() - now) as f64 / 60_000.0;
+        Ok(PremiumView { edges: crate::rules::follow_edges(premium, Some((up, down, left))), raw, stands: Some((up, down)) })
+    }
+
+    /// A fixed rule's course judged by Binance's premium (gold's, RULE_GOLD_LIVE_JUDGE premium): "" while the index is expected to
+    /// end RULE_GOLD_LIVE_BPS or more ahead of the start on the rule's side, why not otherwise.
+    pub fn premium_guard(&self, rule: &Rule, w: &Win, now: i64) -> String {
+        let g = &self.settings.gold_live;
+        let view = match self.premium_view(w, now, g.mid_bps) {
+            Ok(view) => view,
+            Err((why, _)) => return why,
+        };
+        let up = rule.side == "up";
+        let edge = if up { view.edges.0 } else { view.edges.1 };
+        if edge >= g.bps {
+            return String::new();
+        }
+        let stood = view.stands.map(|(u, d)| format!("、指数比起点 {:+.1} 基点", if up { u } else { -d })).unwrap_or_default();
+        format!(
+            "按价差：溢价 {:+.1} 基点{stood}，{}预期领先 {edge:.1} 基点，不到门槛 {} 基点，不买",
+            view.raw,
+            rule.word(),
+            crate::util::g(g.bps)
+        )
     }
 
     /// Why window ``slug``'s order of ``side`` (a follow rule's) does not go out now ("" while it may): the premium no longer
@@ -365,7 +398,11 @@ impl Taker {
         }
         let Some(feed) = &self.index else { return "没有币安指数行情（盘中吃单要用）".into() };
         let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
-        let w = w.borrow();
+        let Ok(w) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
+        if rule.market == "gold" && self.settings.gold_live.by_premium() {
+            // (RULE_GOLD_LIVE_JUDGE premium: gold's course on Binance's premium, as the oil break rule's)
+            return self.premium_guard(rule, &w, now);
+        }
         let symbol = rule.spec().symbol;
         let lines = self.start_lines(&w);
         let price = feed.price(symbol);
