@@ -37,6 +37,11 @@ pub struct IndexFeed {
     pub index_ms: RefCell<HashMap<String, i64>>,
     pub priced_ms: RefCell<HashMap<String, i64>>,
     pub candles: RefCell<BTreeMap<(String, i64), Decimal>>,
+    /// the perpetual's mark price (field p of the same pushes, markPrice over REST) and its own time (E): a follow rule's premium
+    pub marks: RefCell<HashMap<String, (Decimal, i64)>>,
+    /// when the index last changed (as priced_ms: this machine's clock, never past the index's own time) — a follow rule stands
+    /// down while it does not move (CME's break before 2026-05-11: the index stood still)
+    pub moved_ms: RefCell<HashMap<String, i64>>,
     pub candle_error: RefCell<BTreeMap<(String, i64), String>>,
     /// (symbol, the index's own time) — the in-play looks
     pub on_change: RefCell<Option<Rc<dyn Fn(&str, i64)>>>,
@@ -67,6 +72,8 @@ impl IndexFeed {
             index_ms: RefCell::new(HashMap::new()),
             priced_ms: RefCell::new(HashMap::new()),
             candles: RefCell::new(BTreeMap::new()),
+            marks: RefCell::new(HashMap::new()),
+            moved_ms: RefCell::new(HashMap::new()),
             candle_error: RefCell::new(BTreeMap::new()),
             on_change: RefCell::new(None),
             needed: RefCell::new(None),
@@ -119,6 +126,31 @@ impl IndexFeed {
         )
     }
 
+    /// The mark price held and its own time (ms).
+    pub fn mark(&self, symbol: &str) -> Option<(Decimal, i64)> {
+        self.marks.borrow().get(&symbol.to_uppercase()).copied()
+    }
+
+    /// The index's own time (ms) of the index held; 0 — none.
+    pub fn index_at(&self, symbol: &str) -> i64 {
+        *self.index_ms.borrow().get(&symbol.to_uppercase()).unwrap_or(&0)
+    }
+
+    /// How long the index has stood still at ``now_ms`` (ms); None before any index.
+    pub fn still_ms(&self, symbol: &str, now_ms: i64) -> Option<i64> {
+        self.moved_ms.borrow().get(&symbol.to_uppercase()).map(|at| (now_ms - at).max(0))
+    }
+
+    /// A mark price (pushed, or read) at its own time: taken when newer than the one held.
+    pub fn push_mark(&self, symbol: &str, mark: Decimal, at_ms: i64) {
+        let symbol = symbol.to_uppercase();
+        let mut marks = self.marks.borrow_mut();
+        if mark <= Decimal::ZERO || marks.get(&symbol).is_some_and(|(_, held)| *held >= at_ms) {
+            return;
+        }
+        marks.insert(symbol, (mark, at_ms));
+    }
+
     /// The start line of the window starting at ``start_ms``: the close of the index's 1-minute candle ending there.
     pub fn close_of(&self, symbol: &str, start_ms: i64) -> Option<Decimal> {
         self.candles.borrow().get(&(symbol.to_uppercase(), start_ms - 60_000)).copied()
@@ -135,6 +167,7 @@ impl IndexFeed {
         self.prices.borrow_mut().insert(symbol.clone(), price);
         self.priced_ms.borrow_mut().insert(symbol.clone(), now_ms.min(at_ms));
         if moved {
+            self.moved_ms.borrow_mut().insert(symbol.clone(), now_ms.min(at_ms));
             self.told(&symbol, at_ms);
         }
         moved
@@ -230,6 +263,9 @@ impl IndexFeed {
         let at = data.get("time").map(as_i64).filter(|t| *t != 0).unwrap_or(now);
         self.reads.set(self.reads.get() + 1);
         let price = data.get("indexPrice").and_then(dec_of).ok_or_else(|| RemoteError::new("币安指数应答没有 indexPrice"))?;
+        if let Some(mark) = data.get("markPrice").and_then(dec_of) {
+            self.push_mark(symbol, mark, at); // (before the index: one that moved wakes the looks, the mark beside it in hand)
+        }
         self.push_index(symbol, price, at, now);
         Ok(())
     }
@@ -335,6 +371,9 @@ impl IndexFeed {
             return;
         };
         self.pushes.set(self.pushes.get() + 1);
+        if let Some(mark) = data.get("p").and_then(dec_of) {
+            self.push_mark(&symbol, mark, at); // (before the index: one that moved wakes the looks, the mark beside it in hand)
+        }
         self.push_index(&symbol, price, at, now_ms());
     }
 }
@@ -355,6 +394,41 @@ mod tests {
         assert!(!f.push_index("XAUUSDT", Decimal::from_str("4013").unwrap(), now - 1, now)); // older
         assert_eq!(f.price_problem("XAUUSDT", now + 600_000, now), "");
         assert!(f.price_problem("XAUUSDT", now + 60_000, now + 30_000).starts_with("指数 30 秒未更新"));
+    }
+
+    #[test]
+    fn the_mark_price_rides_with_the_index_and_a_still_index_is_timed() {
+        let d = |x: &str| Decimal::from_str(x).unwrap();
+        let f = IndexFeed::new(&["clusdt"], "https://fapi.binance.com", "wss://fstream.binance.com/market");
+        let now = now_ms();
+        let push = |i: &str, p: &str, at: i64| {
+            f.take(&format!(r#"{{"stream":"x","data":{{"e":"markPriceUpdate","s":"CLUSDT","i":"{i}","p":"{p}","E":{at}}}}}"#))
+        };
+        assert_eq!((f.mark("CLUSDT"), f.still_ms("CLUSDT", now)), (None, None));
+        push("60.00", "60.06", now - 2_000);
+        assert_eq!(f.mark("CLUSDT"), Some((d("60.06"), now - 2_000)));
+        assert_eq!((f.index_at("CLUSDT"), f.still_ms("CLUSDT", now)), (now - 2_000, Some(2_000)));
+        // the same index a second on: no move — the still time runs on from the change; the mark taken all the same
+        push("60.00", "60.05", now - 1_000);
+        assert_eq!(f.mark("CLUSDT"), Some((d("60.05"), now - 1_000)));
+        assert_eq!(f.still_ms("CLUSDT", now), Some(2_000));
+        // a mark older than the one held is not taken; a moved index restarts the still time (this machine's clock, never past
+        // the index's own)
+        f.push_mark("CLUSDT", d("61"), now - 5_000);
+        assert_eq!(f.mark("CLUSDT").unwrap().0, d("60.05"));
+        push("60.01", "60.07", now - 500);
+        assert_eq!(f.still_ms("CLUSDT", now), Some(500));
+        // over REST (premiumIndex) the mark comes as markPrice beside indexPrice
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let at = now + 1_000;
+            let getter: Getter = Rc::new(move |_, _| {
+                Box::pin(async move { Ok(serde_json::json!({"indexPrice": "60.02", "markPrice": "60.10", "time": at})) })
+            });
+            *f.getter.borrow_mut() = Some(getter);
+            f.read_price("CLUSDT").await.unwrap();
+        });
+        assert_eq!((f.price("CLUSDT"), f.mark("CLUSDT")), (Some(d("60.02")), Some((d("60.10"), now + 1_000))));
     }
 
     #[test]

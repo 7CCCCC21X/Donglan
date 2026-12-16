@@ -116,6 +116,24 @@ pub const VERIFY_AGAIN_S: f64 = 1.0;
 pub const LIVE_START_MS: i64 = 3_000;
 pub const LIVE_FULL_MS: i64 = 60_000;
 pub const LIVE_STOP_MS: i64 = 15_000;
+/// A follow rule (原油休市 4 档 on Binance's premium) buys only on an index and a mark price this fresh (ms) …
+pub const FOLLOW_STALE_MS: i64 = 5_000;
+/// … the two of one moment (their own times this close, ms) …
+pub const FOLLOW_PAIR_MS: i64 = 3_000;
+/// … and an index that moved within this (ms): in CME's break it creeps on every second; one standing still (as it did before
+/// 2026-05-11) says nothing of where the window settles.
+pub const FOLLOW_STILL_MS: i64 = 60_000;
+
+/// A follow rule's side for a window now (Taker::lean): "up" / "down", "" — none, and ``why``; the premium it was judged on
+/// (Binance's mark price over its index, basis points; None — not read) and the lead it expects on the side, RULE_OIL_SHUT_MID_BPS
+/// taken off (the larger of the two without one).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lean {
+    pub side: &'static str,
+    pub premium: Option<f64>,
+    pub edge: f64,
+    pub why: String,
+}
 pub const SWEEP_SHARES: i64 = 20;
 pub const SWEEP_PART: i64 = 4;
 pub const MAX_OPEN_ORDERS: usize = 3;
@@ -261,11 +279,20 @@ pub struct Win {
     pub presend_last: i64,
     pub presend_n: u64,
     pub presend_over: bool,
+    /// a follow rule's side for the window as its last look chose it from Binance's premium ("" — none yet): side()
+    pub chosen: &'static str,
+    /// that look's premium (the mark price over the index) and the lead it expects on the side chosen, basis points: on the order
+    pub lean: Option<(f64, f64)>,
 }
 
 impl Win {
     pub fn rule(&self) -> &'static Rule {
         rule_of(self.rule).expect("a window's rule is one of RULES")
+    }
+    /// The side the window buys: a follow rule's as its last look chose it ("" before any), a fixed rule's own.
+    pub fn side(&self) -> &'static str {
+        let rule = self.rule();
+        if rule.follow { self.chosen } else { rule.side }
     }
     pub fn mid(&self) -> Option<String> {
         self.market.as_ref().map(|m| m.get("id").map(crate::util::py_str).unwrap_or_default())
@@ -1071,8 +1098,14 @@ impl Taker {
                 );
             }
         }
-        if order.t("live") {
-            if let Some(rule) = rule_of(&rec.s("rule")) {
+        if let Some(rule) = rule_of(&rec.s("rule")) {
+            if rule.follow {
+                // (the premium still says the record's side, by the threshold: before the start as in the course)
+                let why = self.follow_guard(slug, &rec.s("side"), now);
+                if !why.is_empty() {
+                    return format!("按价差：{why}");
+                }
+            } else if order.t("live") {
                 let why = self.live_guard(slug, rule, now);
                 if !why.is_empty() {
                     return format!("盘中：{why}");

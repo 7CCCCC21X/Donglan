@@ -159,12 +159,48 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                 ),
                 f(
                     "RULE_OIL_SHUT_CENTS",
-                    "休市 4 档：买跌不高于",
+                    "休市 4 档·按价差：开场前不高于",
                     "number",
-                    json!(["0", "35", "40", "45"]),
+                    json!(["0", "55", "60", "65"]),
                     "¢",
-                    "不做",
-                    "纽约 17:00–17:45、周一至周四：指数不动时按涨结算，跌只占 42%，默认不做",
+                    "开场前不买",
+                    "纽约 17:00–17:45、周一至周四（北京冬令时 06:00–06:45）：休市时币安原油指数慢慢靠向永续合约，按币安 CLUSDT 标记价相对指数的溢价选涨跌，开场前“提前多少秒”起买，不高于这个价",
+                ),
+                f(
+                    "RULE_OIL_SHUT_LIVE_CENTS",
+                    "休市 4 档·按价差：盘中不高于",
+                    "number",
+                    json!(["0", "70", "80", "90"]),
+                    "¢",
+                    "盘中不买",
+                    "开场后接着买（开场 3 秒后到结束前 15 秒）：按指数已经比起点走了多少、加上价差还会把它拉多远来算，预期领先到门槛才买。第 1 分钟最高按开场前的价格",
+                ),
+                f(
+                    "RULE_OIL_SHUT_BPS",
+                    "休市 4 档·按价差：门槛",
+                    "number",
+                    json!(["3", "5", "8", "10"]),
+                    "基点",
+                    "",
+                    "0.5～100（1 基点 = 0.01%）：溢价减去中性点后 ≥ 这个数买涨、≤ 负这个数买跌，中间不买（开场后按预期领先算）。越大越准、场次越少",
+                ),
+                f(
+                    "RULE_OIL_SHUT_MID_BPS",
+                    "休市 4 档·按价差：中性点",
+                    "number",
+                    json!(["-1", "0", "3.5"]),
+                    "基点",
+                    "",
+                    "-50～50：溢价在这里时指数基本不动。2026 年 5–12 月的数据是 −1 左右；报告里那个账号像是用 +3.5",
+                ),
+                f(
+                    "RULE_OIL_SHUT_FROM_S",
+                    "休市 4 档·按价差：提前多少秒开始",
+                    "number",
+                    json!(["120", "300", "600"]),
+                    "秒",
+                    "",
+                    "20～3600：开场前这么多秒起按价差买（到开场前 15 秒为止）",
                 ),
                 f(
                     "RULE_OIL_0045_CENTS",
@@ -401,6 +437,10 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_MAX_DAILY_LOSS_USD".into(), g(cap));
     out.insert("RULE_FAST_HOURS".into(), day_spans_text(&settings.fast));
     out.insert("RULE_LEAD_MINUTES".into(), settings.lead_minutes.to_string());
+    let f = &settings.follow;
+    out.insert("RULE_OIL_SHUT_BPS".into(), num(f.bps));
+    out.insert("RULE_OIL_SHUT_MID_BPS".into(), num(f.mid_bps));
+    out.insert("RULE_OIL_SHUT_FROM_S".into(), num(f.from_s));
     let p = &settings.presend;
     out.insert("RULE_PRESEND_MS".into(), num(p.ms));
     out.insert("RULE_PRESEND_FROM_S".into(), num(p.from_s));

@@ -4,7 +4,7 @@ use super::*;
 use crate::predict::{
     DOWN_WORDS, MATCH_HASHES, Resolution, UP_WORDS, order_execution, order_fill, order_final, predict_resolution, won_index_set,
 };
-use crate::rules::{book_execution, cost, filled, in_flight, net, order_avg, pay_of, price_wanted, untold};
+use crate::rules::{book_execution, cost, filled, in_flight, net, order_avg, pay_of, price_wanted, untold, word_of};
 use crate::util::{DUST, Res, g, round_to};
 
 /// The orders due a read, read (one by one: the answers are small, the key's budget is not).
@@ -634,7 +634,9 @@ pub fn tell_fills(t: &mut Taker) {
         }
         t.save_key(&key);
         let rule = rule_of(&rule_key);
-        let word = rule.map(|r| r.word().to_string()).unwrap_or(side);
+        // (the record's own side: a follow rule's is the window's)
+        let word =
+            if side.is_empty() { rule.map(|r| r.word().to_string()).unwrap_or_default() } else { word_of(&side).to_string() };
         let bought = if first {
             format!("{:.1}¢ × {} 份（累计 {}/{}", avg * 100.0, g(fresh), g(shares), g(total))
         } else {
@@ -807,7 +809,7 @@ pub async fn settle(me: &Me) {
                 "➖"
             },
             if mode == "paper" { "（只记录）" } else { "" },
-            rule.map(|r| r.word().to_string()).unwrap_or(side),
+            if side.is_empty() { rule.map(|r| r.word().to_string()).unwrap_or_default() } else { word_of(&side).to_string() },
             g(bought),
             if up == 1.0 {
                 "涨"

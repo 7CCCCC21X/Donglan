@@ -450,7 +450,7 @@ impl Taker {
         }
         let wallet = self.wallet.clone()?;
         let info = parse_market(b.market.as_ref()?, self.config.fee_bps);
-        let (outcome, assumed) = outcome_for_side(rule.side, &info.outcomes);
+        let (outcome, assumed) = outcome_for_side(b.side(), &info.outcomes);
         let outcome = outcome.filter(|_| assumed.is_empty())?;
         // (the exchange's allowance as last read — none read yet: sent, the real order's way reads it): one known short
         // never sends orders Predict refuses

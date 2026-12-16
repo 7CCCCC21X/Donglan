@@ -101,11 +101,51 @@ pub struct Rule {
     /// 盘中: bought in the window's course while the index is ahead of the start on the rule's side by this much (relative);
     /// 0 — only before the window
     pub lead: &'static str,
+    /// its side chosen window by window from Binance's premium (RuleSettings.follow, follow_edges) — ``side`` unused — before
+    /// the start (RULE_OIL_SHUT_FROM_S on) and in the course
+    pub follow: bool,
+}
+
+/// 涨 / 跌: the word of a side.
+pub fn word_of(side: &str) -> &'static str {
+    if side == "up" { "涨" } else { "跌" }
+}
+
+/// A follow rule's index: how fast it creeps toward the perpetual in CME's break — the gap left shrinks as e^(−minutes / this).
+/// CLUSDT 2026-05-11 … 12-14, the break's minutes: 31 (each minute the index moves about 3% of the mark price's premium over
+/// it, from where it stands still: about −1 basis point).
+pub const FOLLOW_PULL_MIN: f64 = 31.0;
+
+/// A follow rule's view of a window, in basis points (1 = 0.01%): how far the index is expected to end ahead of the start on
+/// each side — (Up, Down). ``premium``: the mark price over the index less RULE_OIL_SHUT_MID_BPS. Before the start (``course``
+/// None) the premium alone says which way the index is headed. In the course, ``course`` = (how far the index stands above the
+/// start line the Up side is judged by, how far below the one the Down side is: the lines are the same, or within a hair — the
+/// one less favourable to each) and the minutes left: the expected end is where it stands plus the part of the premium it still
+/// creeps through by then (1 − e^(−left / FOLLOW_PULL_MIN)).
+pub fn follow_edges(premium: f64, course: Option<(f64, f64, f64)>) -> (f64, f64) {
+    match course {
+        None => (premium, -premium),
+        Some((up, down, left_min)) => {
+            let pull = 1.0 - (-left_min.max(0.0) / FOLLOW_PULL_MIN).exp();
+            (up + premium * pull, down - premium * pull)
+        }
+    }
+}
+
+/// The side the edges point to by at least ``bps``: "up", "down", "" — neither (both are never: their sum is never above 0).
+pub fn follow_side(edges: (f64, f64), bps: f64) -> &'static str {
+    if edges.0 >= bps {
+        "up"
+    } else if edges.1 >= bps {
+        "down"
+    } else {
+        ""
+    }
 }
 
 impl Rule {
     pub fn word(&self) -> &'static str {
-        if self.side == "up" { "涨" } else { "跌" }
+        word_of(self.side)
     }
     pub fn spec(&self) -> &'static WindowCard {
         card(self.card)
@@ -117,7 +157,7 @@ impl Rule {
         Decimal::from_str(self.lead).unwrap_or(Decimal::ZERO)
     }
     pub fn in_play(&self) -> bool {
-        self.lead() > Decimal::ZERO
+        self.follow || self.lead() > Decimal::ZERO
     }
 }
 
@@ -131,6 +171,7 @@ pub static RULES: [Rule; 8] = [
         when: "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45）",
         matcher: Matcher::DailyBreak,
         lead: "0.00005",
+        follow: false,
     },
     Rule {
         key: "gold_open",
@@ -141,6 +182,7 @@ pub static RULES: [Rule; 8] = [
         when: "纽约 18:00，周一至周四（北京冬令时 07:00、夏令时 06:00；周一早上那场不做）",
         matcher: Matcher::DailyReopen,
         lead: "0.0002",
+        follow: false,
     },
     Rule {
         key: "gold_0515",
@@ -151,6 +193,7 @@ pub static RULES: [Rule; 8] = [
         when: "纽约 05:15，周一至周五（北京冬令时 18:15、夏令时 17:15）",
         matcher: Matcher::Slot(5, 15),
         lead: "0",
+        follow: false,
     },
     Rule {
         key: "gold_0500",
@@ -161,6 +204,7 @@ pub static RULES: [Rule; 8] = [
         when: "纽约 05:00，周一至周五（北京冬令时 18:00、夏令时 17:00）",
         matcher: Matcher::Slot(5, 0),
         lead: "0",
+        follow: false,
     },
     Rule {
         key: "gold_1645",
@@ -171,16 +215,20 @@ pub static RULES: [Rule; 8] = [
         when: "纽约 16:45，周一至周五（北京冬令时 05:45、夏令时 04:45）",
         matcher: Matcher::Slot(16, 45),
         lead: "0",
+        follow: false,
     },
     Rule {
         key: "oil_shut",
         market: "oil",
         card: "CL-15M",
+        // (its side is chosen window by window — follow —: this one stands for the records of the version that always bought
+        // Down, and for the review's rows of a rule that names none)
         side: "down",
         name: "原油休市 4 档",
         when: "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45）",
         matcher: Matcher::DailyBreak,
         lead: "0",
+        follow: true,
     },
     Rule {
         key: "oil_0045",
@@ -191,6 +239,7 @@ pub static RULES: [Rule; 8] = [
         when: "纽约 00:45，周一至周五（北京冬令时 13:45、夏令时 12:45）",
         matcher: Matcher::Slot(0, 45),
         lead: "0",
+        follow: false,
     },
     Rule {
         key: "oil_open",
@@ -201,6 +250,7 @@ pub static RULES: [Rule; 8] = [
         when: "纽约 18:00，周一至周四（北京冬令时 07:00、夏令时 06:00；周一早上那场不做）",
         matcher: Matcher::DailyReopen,
         lead: "0",
+        follow: false,
     },
 ];
 
@@ -236,6 +286,9 @@ pub fn live_price_of(settings: &RuleSettings, rule: &Rule) -> i64 {
 }
 
 pub fn lead_note(rule: &Rule) -> String {
+    if rule.follow {
+        return "按已走的和价差算，预期领先到门槛才买".into();
+    }
     let pct = rule.lead().to_string().parse::<f64>().unwrap_or(0.0) * 100.0;
     format!("指数比起点{} {}% 以上才买", if rule.side == "up" { "高" } else { "低" }, g(pct))
 }
@@ -586,7 +639,16 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
         let mut row = Obj::new();
         row.insert("slug".into(), r.get("slug").cloned().unwrap_or(Value::Null));
         row.insert("rule".into(), r.get("rule").cloned().unwrap_or(Value::Null));
-        row.insert("name".into(), json!(rule.map(|x| x.name.to_string()).unwrap_or_else(|| r.s("rule"))));
+        // (a follow rule's window: the side the premium chose for it, beside the rule's name — the review page shows the name)
+        let follow = r.t("follow");
+        let mut name = rule.map(|x| x.name.to_string()).unwrap_or_else(|| r.s("rule"));
+        if follow {
+            name += &format!("·按价差买{}", word_of(&r.s("side")));
+        }
+        row.insert("name".into(), json!(name));
+        if follow {
+            row.insert("follow".into(), json!(true));
+        }
         row.insert("window".into(), r.get("name").cloned().unwrap_or(Value::Null));
         row.insert("start_ms".into(), json!(start_ms));
         row.insert("cents".into(), json!(cents));
@@ -664,6 +726,14 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
                 opt_i(if both("sent_wall", "signed_wall") { Some(o.i("sent_wall") - o.i("signed_wall")) } else { None }),
             );
             x.insert("presigned".into(), json!(o.t("presigned")));
+            if follow {
+                // (what it went out on: the premium — the mark price over the index —, the expected lead, and when — from the start)
+                for k in ["premium", "edge"] {
+                    x.insert(k.into(), o.get(k).cloned().unwrap_or(Value::Null));
+                }
+                // (``at``: when it was decided, on the taker's clock — the window's start's)
+                x.insert("from_start".into(), opt_i(if o.t("at") { Some(o.i("at") - start_ms) } else { None }));
+            }
             x.insert("open_wait".into(), o.get("open_wait").cloned().unwrap_or(Value::Null));
             x.insert("open_reads".into(), o.get("open_reads").cloned().unwrap_or(Value::Null));
             x.insert(
@@ -717,7 +787,10 @@ pub fn closed_by_predict(o: &Obj) -> Value {
 pub fn race_text(row: &Obj) -> String {
     let mut text = format!("{} {}：", bj(row.i("start_ms"), true), row.s("name"));
     let open = row.t("open");
-    if row.t("offer_at") {
+    if row.t("follow") {
+        // (no makers' ladder to time: the side was the premium's, each order says what it went out on)
+        text += "按币安 CLUSDT 标记价相对指数的溢价选边";
+    } else if row.t("offer_at") {
         text += &format!("≤{}¢ 的卖单 {} 出现", row.i("cents"), bj_clock(row.i("offer_at")));
         if let Some(lead) = row.of("lead_min") {
             text += &format!("（开场前 {} 分钟）", g(lead));
@@ -794,6 +867,17 @@ pub fn race_text(row: &Obj) -> String {
         }
         let num = |k: &str| o.get(k).and_then(Value::as_i64);
         let mut parts: Vec<String> = vec![];
+        if let Some(at) = num("from_start") {
+            let lean = match (o.of("premium"), o.of("edge")) {
+                (Some(p), Some(e)) => format!("（溢价 {p:+.1} 基点、预期领先 {e:.1} 基点）"),
+                _ => String::new(),
+            };
+            parts.push(if at < 0 {
+                format!("开场前 {}发出{lean}", sec(-at))
+            } else {
+                format!("开场后 {}发出{lean}", sec(at))
+            });
+        }
         if let (Some(a), true) = (num("after"), o.t("presend")) {
             parts.push(if a < 0 { format!("卖单出现前 {} ms 就发出了", -a) } else { format!("卖单出现后 {a} ms 发出") });
         } else if let Some(q) = num("quarter") {
@@ -1023,6 +1107,35 @@ mod tests {
         assert_eq!(up, vec![(d("0.58"), d("20")), (d("0.60"), d("10"))]);
         assert_eq!(without(&up, d("25")), vec![(d("0.60"), d("5"))]);
         assert_eq!(walk(&up, d("30")).round_dp(6), d("0.586667"));
+    }
+
+    #[test]
+    fn a_follow_rule_s_side_is_where_the_index_is_expected_to_end() {
+        // before the start the premium alone: Up, Down, or nothing between ±bps (the bound itself counts)
+        assert_eq!(follow_edges(6.0, None), (6.0, -6.0));
+        assert_eq!(follow_side(follow_edges(6.0, None), 5.0), "up");
+        assert_eq!(follow_side(follow_edges(-6.0, None), 5.0), "down");
+        assert_eq!(follow_side(follow_edges(4.9, None), 5.0), "");
+        assert_eq!(follow_side(follow_edges(5.0, None), 5.0), "up");
+        assert_eq!(follow_side(follow_edges(-5.0, None), 5.0), "down");
+        // in the course: where it stands, plus the part of the premium it creeps through in the minutes left
+        let pull = |left: f64| 1.0 - (-left / FOLLOW_PULL_MIN).exp();
+        let (up, down) = follow_edges(6.0, Some((1.0, -1.0, 10.0)));
+        assert!((up - (1.0 + 6.0 * pull(10.0))).abs() < 1e-12 && (down - (-1.0 - 6.0 * pull(10.0))).abs() < 1e-12);
+        assert_eq!(follow_side((up, down), 5.0), "");
+        assert_eq!(follow_side((up, down), 2.0), "up");
+        // 8 below the start with a premium of +10 and 13 minutes left: the creep back is not enough — Down by 4.6
+        let (up, down) = follow_edges(10.0, Some((-8.0, 8.0, 13.0)));
+        assert!((down - 4.576).abs() < 0.01, "{down}");
+        assert_eq!(follow_side((up, down), 4.0), "down");
+        assert_eq!(follow_side((up, down), 5.0), "");
+        // at the end nothing is left to creep: where it stands (minutes past the end count as none)
+        assert_eq!(follow_edges(10.0, Some((2.0, -2.0, -1.0))), (2.0, -2.0));
+        assert_eq!(word_of("up"), "涨");
+        assert_eq!(word_of("down"), "跌");
+        let oil = rule_of("oil_shut").unwrap();
+        assert!(oil.follow && oil.in_play());
+        assert!(RULES.iter().filter(|r| r.key != "oil_shut").all(|r| !r.follow));
     }
 
     #[test]

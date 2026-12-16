@@ -24,8 +24,20 @@ impl Taker {
     }
 
     pub fn moment(&self, w: &Win) -> i64 {
+        // (a follow rule buys on Binance's premium near the start: no makers' moment of its own — nor its pre-sent orders)
         let lead = self.settings.lead_minutes * 60_000;
-        if lead > 0 { w.start - lead } else { 0 }
+        if lead > 0 && !w.rule().follow { w.start - lead } else { 0 }
+    }
+
+    /// Where a follow rule's window begins to buy before its start (RULE_OIL_SHUT_FROM_S before it), ms.
+    pub fn follow_from(&self, w: &Win) -> i64 {
+        w.start - (self.settings.follow.from_s * 1000.0).round() as i64
+    }
+
+    /// Whether window ``w`` is a follow rule's in its seconds before the start (RULE_OIL_SHUT_FROM_S on, its price set).
+    pub fn follow_ahead(&self, w: &Win, now: i64) -> bool {
+        let rule = w.rule();
+        rule.follow && live_rule(&self.settings, rule) && self.follow_from(w) <= now && w.start - now > STOP_MS
     }
 
     pub fn sprinting(&self, w: &Win, now: i64) -> bool {
@@ -72,7 +84,7 @@ impl Taker {
 
     /// Whether any rule buys in its windows' course by the settings in force: the index feed keeps its connection only then.
     pub fn index_wanted(&self) -> bool {
-        self.settings.mode != "off" && RULES.iter().any(|r| self.live_cents(r) > 0)
+        self.settings.mode != "off" && RULES.iter().any(|r| self.live_cents(r) > 0 || (r.follow && live_rule(&self.settings, r)))
     }
 
     /// Whether a window in (or about to begin) its course needs the index now: the REST read's pace.
@@ -83,7 +95,9 @@ impl Taker {
         let now = self.now();
         self.track.values().any(|w| {
             let w = w.borrow();
-            self.live_cents(w.rule()) > 0 && w.start - WARM_MS <= now && now < w.end()
+            let rule = w.rule();
+            (self.live_cents(rule) > 0 && w.start - WARM_MS <= now && now < w.end())
+                || (rule.follow && live_rule(&self.settings, rule) && self.follow_from(&w) - WARM_MS <= now && now < w.start)
         })
     }
 
@@ -137,6 +151,9 @@ impl Taker {
             let w = w.borrow();
             let mut spans =
                 vec![(w.start - NEAR_MS, if self.live_cents(w.rule()) > 0 { w.end() - LIVE_STOP_MS } else { w.start - STOP_MS })];
+            if w.rule().follow && live_rule(&self.settings, w.rule()) {
+                spans.push((self.follow_from(&w) - WARM_MS, w.start - STOP_MS));
+            }
             let at = self.moment(&w);
             if at != 0 {
                 spans.push((at - WARM_MS, at + SPRINT_MS));
@@ -165,8 +182,9 @@ impl Taker {
                 let w = w.borrow();
                 let rule = w.rule();
                 sprint |= self.sprinting(&w, now);
-                course |= self.phase(&w, now) == "live";
-                near |= now >= w.start - WARM_MS && self.live_cents(rule) > 0;
+                course |= self.phase(&w, now) == "live" || self.follow_ahead(&w, now);
+                near |= (now >= w.start - WARM_MS && self.live_cents(rule) > 0)
+                    || (rule.follow && live_rule(&self.settings, rule) && now >= self.follow_from(&w) - WARM_MS);
                 soon |= w.market.is_some() && 0 <= w.start - now && w.start - now <= NEAR_MS && self.settings.price(rule.key) > 0;
                 listed |= w.market.is_some();
             }
@@ -233,13 +251,11 @@ impl Taker {
         String::new()
     }
 
-    /// Why the rule's side is not bought in the window's course right now ("" while it may be).
-    pub fn live_guard(&self, slug: &str, rule: &Rule, now: i64) -> String {
-        let Some(feed) = &self.index else { return "没有币安指数行情（盘中吃单要用）".into() };
-        let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
-        let w = w.borrow();
-        let symbol = rule.spec().symbol;
-        let candle = feed.close_of(symbol, w.start);
+    /// A window's start lines in its course: the close of the index's 1-minute candle ending at the start, and Predict's own
+    /// start price when it is within 0.1% of that (each side is judged by the one less favourable to it); none until read.
+    pub fn start_lines(&self, w: &Win) -> Vec<Decimal> {
+        let Some(feed) = &self.index else { return vec![] };
+        let candle = feed.close_of(w.rule().spec().symbol, w.start);
         let mut line_used = candle;
         if let (Some(c), Some(strike)) = (candle, w.strike) {
             if strike > Decimal::ZERO && (strike - c).abs() <= c * Decimal::from_str("0.001").unwrap_or_default() {
@@ -252,6 +268,106 @@ impl Taker {
                 lines.push(x);
             }
         }
+        lines
+    }
+
+    /// A follow rule's window: the side its record holds once an order of it went out (or was recorded, only-record) — one
+    /// side a window, never both; None before.
+    pub fn follow_held(&self, slug: &str) -> Option<&'static str> {
+        let rec = self.record(slug, None)?;
+        let placed = rec_orders(rec).any(|o| o.t("paper") || !crate::rules::never_placed(o.state()));
+        placed.then(|| if rec.s("side") == "up" { "up" } else { "down" })
+    }
+
+    /// A follow rule's side for window ``w`` (``slug``) now, from Binance's perpetual: its mark price over the index (Lean.premium)
+    /// less RULE_OIL_SHUT_MID_BPS — before the start the way the index is headed; in the course where it stands
+    /// against the start plus the part of the premium it still creeps through (rules::follow_edges). A side once the expected
+    /// lead reaches RULE_OIL_SHUT_BPS and the window has not bought the other one; none while the index or the mark is stale
+    /// (FOLLOW_STALE_MS), the two are not of one moment, or the index stands still (FOLLOW_STILL_MS: CME's break before
+    /// 2026-05-11 — the premium then says nothing of where the window settles).
+    pub fn lean(&self, slug: &str, w: &Win, now: i64) -> Lean {
+        let none = |why: String| Lean { side: "", premium: None, edge: 0.0, why };
+        let Some(feed) = &self.index else { return none("没有币安行情（按价差要用）".into()) };
+        let symbol = w.rule().spec().symbol;
+        let Some(index) = feed.price(symbol).filter(|p| *p > Decimal::ZERO) else {
+            return none("还没有币安实时指数".into());
+        };
+        let priced = *feed.priced_ms.borrow().get(symbol).unwrap_or(&0);
+        if now - priced > FOLLOW_STALE_MS {
+            return none(format!("币安指数 {} 秒没更新，不按价差买", (now - priced + 999) / 1000));
+        }
+        let Some((mark, mark_at)) = feed.mark(symbol).filter(|m| m.0 > Decimal::ZERO) else {
+            return none("还没有币安标记价".into());
+        };
+        let apart = (mark_at - feed.index_at(symbol)).abs();
+        if apart > FOLLOW_PAIR_MS {
+            return none(format!("标记价和指数不是同一刻的（差 {} 秒），不按价差买", (apart + 999) / 1000));
+        }
+        if let Some(still) = feed.still_ms(symbol, now).filter(|s| *s > FOLLOW_STILL_MS) {
+            return none(format!("币安指数 {} 秒没动（休市里指数不动时价差说明不了结果），不买", still / 1000));
+        }
+        let f = &self.settings.follow;
+        let raw = (crate::rules::dec_f64(mark) / crate::rules::dec_f64(index) - 1.0) * 1e4;
+        let premium = raw - f.mid_bps;
+        let price = crate::rules::dec_f64(index);
+        let (edges, stood) = if now < w.start {
+            (crate::rules::follow_edges(premium, None), String::new())
+        } else {
+            let lines = self.start_lines(w);
+            if lines.is_empty() {
+                return Lean { premium: Some(raw), ..none("还没读到这一场的起点价".into()) };
+            }
+            let up_line = crate::rules::dec_f64(*lines.iter().max().unwrap_or(&lines[0]));
+            let down_line = crate::rules::dec_f64(*lines.iter().min().unwrap_or(&lines[0]));
+            let (up, down) = ((price / up_line - 1.0) * 1e4, (1.0 - price / down_line) * 1e4);
+            let left = (w.end() - now) as f64 / 60_000.0;
+            let edges = crate::rules::follow_edges(premium, Some((up, down, left)));
+            // (where it stands, from the start line of the side that leads: the two lines are the same, or a hair apart)
+            let stands = if edges.1 > edges.0 { -down } else { up };
+            (edges, format!("、指数比起点 {stands:+.1} 基点"))
+        };
+        let mut side = crate::rules::follow_side(edges, f.bps);
+        let edge = if side == "down" { edges.1 } else { edges.0.max(edges.1) };
+        let mut why = String::new();
+        if side.is_empty() {
+            why = format!("溢价 {raw:+.1} 基点{stood}，预期领先 {edge:.1} 基点，不到门槛 {} 基点，不买", crate::util::g(f.bps));
+        } else if let Some(held) = self.follow_held(slug).filter(|h| *h != side) {
+            why = format!(
+                "这一场已经买了{}，现在按价差该买{}（溢价 {raw:+.1} 基点{stood}）：不换边",
+                crate::rules::word_of(held),
+                crate::rules::word_of(side)
+            );
+            side = "";
+        }
+        Lean { side, premium: Some(raw), edge, why }
+    }
+
+    /// Why window ``slug``'s order of ``side`` (a follow rule's) does not go out now ("" while it may): the premium no longer
+    /// points to that side by RULE_OIL_SHUT_BPS.
+    pub fn follow_guard(&self, slug: &str, side: &str, now: i64) -> String {
+        let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
+        let Ok(b) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
+        let lean = self.lean(slug, &b, now);
+        if lean.side == side {
+            String::new()
+        } else if lean.side.is_empty() {
+            lean.why
+        } else {
+            format!("现在该买{}，不是{}", crate::rules::word_of(lean.side), crate::rules::word_of(side))
+        }
+    }
+
+    /// Why the rule's side is not bought in the window's course right now ("" while it may be).
+    pub fn live_guard(&self, slug: &str, rule: &Rule, now: i64) -> String {
+        if rule.follow {
+            let side = self.track.get(slug).map(|w| w.borrow().side()).unwrap_or("");
+            return self.follow_guard(slug, side, now);
+        }
+        let Some(feed) = &self.index else { return "没有币安指数行情（盘中吃单要用）".into() };
+        let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
+        let w = w.borrow();
+        let symbol = rule.spec().symbol;
+        let lines = self.start_lines(&w);
         let price = feed.price(symbol);
         if lines.is_empty() {
             return "还没读到这一场的起点价".into();
@@ -796,11 +912,13 @@ pub fn on_index(me: &Me, symbol: &str, at_ms: i64) {
         for (slug, w) in &t.track {
             let b = w.borrow();
             let rule = b.rule();
+            // (a follow rule's window before its start, in its seconds: its side moves with the index as well)
+            let course = t.phase(&b, now) == "live";
             if b.market.is_none()
                 || rule.spec().symbol != symbol
-                || t.phase(&b, now) != "live"
+                || !(course || t.follow_ahead(&b, now))
                 || now < b.look_ms
-                || !t.finished(slug, rule, true).is_empty()
+                || !t.finished(slug, rule, course).is_empty()
             {
                 continue;
             }

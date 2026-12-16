@@ -773,7 +773,8 @@ pub async fn self_check(me: &Me) -> String {
             r.warn(text);
         }
     }
-    if RULES.iter().any(|rule| t.live_cents(rule) > 0) {
+    // (the index of the rules that buy in their windows' course, and of the oil break rule on Binance's premium)
+    if RULES.iter().any(|rule| t.live_cents(rule) > 0 || (rule.follow && crate::rules::live_rule(&t.settings, rule))) {
         match &t.index {
             Some(feed) if feed.connected.get() => {
                 let ages: Vec<String> = feed
@@ -782,8 +783,17 @@ pub async fn self_check(me: &Me) -> String {
                     .filter_map(|sym| {
                         let price = feed.price(sym)?;
                         let at = *feed.priced_ms.borrow().get(sym).unwrap_or(&0);
+                        // (with its mark price, a follow rule's: the premium it buys on)
+                        let premium = match feed.mark(sym) {
+                            Some((mark, _)) if price > Decimal::ZERO => format!(
+                                "、标记价 {}（溢价 {:+.1} 基点）",
+                                fmt_amount(crate::rules::dec_f64(mark)),
+                                (crate::rules::dec_f64(mark) / crate::rules::dec_f64(price) - 1.0) * 1e4
+                            ),
+                            _ => String::new(),
+                        };
                         Some(format!(
-                            "{sym} {}（{:.1} 秒前）",
+                            "{sym} {}{premium}（{:.1} 秒前）",
                             fmt_amount(crate::rules::dec_f64(price)),
                             (now - at) as f64 / 1000.0
                         ))
@@ -797,7 +807,7 @@ pub async fn self_check(me: &Me) -> String {
             feed => {
                 let error = feed.as_ref().map(|f| f.error.borrow().clone()).unwrap_or_default();
                 r.no(format!(
-                    "币安指数没连上：盘中吃单不会买{}",
+                    "币安指数没连上：盘中吃单、原油休市按价差都不会买{}",
                     if error.is_empty() { String::new() } else { format!("（{error}）") }
                 ));
             }
@@ -1566,8 +1576,17 @@ impl Taker {
             .map(|rule| {
                 let nxt = self.track.values().filter(|w| w.borrow().rule == rule.key).min_by_key(|w| w.borrow().start);
                 let nb = nxt.map(|w| w.borrow());
+                // (a follow rule names no side of its own: the one its next window holds now, if any — "follow" otherwise)
+                let (side, word) = if rule.follow {
+                    match nb.as_ref().map(|w| w.side()).filter(|x| !x.is_empty()) {
+                        Some(x) => (x, format!("按价差：现在买{}", crate::rules::word_of(x))),
+                        None => ("follow", "按价差选涨跌".to_string()),
+                    }
+                } else {
+                    (rule.side, rule.word().to_string())
+                };
                 json!({
-                    "key": rule.key, "name": rule.name, "market": rule.market, "side": rule.side, "word": rule.word(), "when": rule.when,
+                    "key": rule.key, "name": rule.name, "market": rule.market, "side": side, "word": word, "when": rule.when,
                     "cents": if s.on(rule.market) { s.price(rule.key) } else { 0 }, "live_cents": self.live_cents(rule),
                     "next_ms": nb.as_ref().map(|w| w.start), "moment_ms": nb.as_ref().map(|w| self.moment(w)),
                     "listed": nb.as_ref().is_some_and(|w| w.market.is_some()), "state": nb.as_ref().map(|w| w.word.clone()).unwrap_or_default(),

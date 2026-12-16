@@ -2,7 +2,7 @@
 //! status, the take; the order signed (beforehand when it can be), recorded, journalled and sent.
 use super::*;
 use crate::predict::{MarketInfo, Outcome, book_up_first, outcome_for_side, parse_market, says_duplicate};
-use crate::rules::{Level, claims, dec_f64, f64_dec, filled, held, offered, open_orders, spent_on, walk, without};
+use crate::rules::{Level, claims, dec_f64, f64_dec, filled, held, offered, open_orders, spent_on, walk, without, word_of};
 use crate::sync::{spawn, start_now};
 use crate::util::{Kind, Res, comma, g, round_to};
 use crate::wallet::{Amounts, MAX_SALT, Order, build_order, exchange_key, limit_amounts, order_body, to_wei};
@@ -24,6 +24,34 @@ fn same(t: &Taker, slug: &str, w: &W) -> bool {
 /// salt is made of, so no two of them are ever the same order.
 pub fn own_count(rec: &Obj) -> usize {
     rec_orders(rec).filter(|o| !o.t("presend")).count()
+}
+
+/// A follow rule's record: the window's side, and the outcome token it buys, while none of its orders went out (or was recorded)
+/// — those all came to nothing, the side the premium chose before may give way to the one it chooses now; once one went out
+/// the window keeps that side (Taker::lean never chooses the other then).
+pub fn follow_side_of(rec: &mut Obj, side: &str, index_set: i64) {
+    rec.insert("follow".into(), json!(true));
+    let placed = rec_orders(rec).any(|o| o.t("paper") || !crate::rules::never_placed(o.state()));
+    if !placed && !side.is_empty() && rec.s("side") != side {
+        rec.insert("side".into(), json!(side));
+        rec.insert("index_set".into(), json!(index_set));
+    }
+}
+
+/// A follow rule's order: the premium it went out on (the mark price over the index) and the lead it expected, basis points.
+pub fn lean_onto(order: &mut Obj, w: &Win) {
+    if let (true, Some((premium, edge))) = (w.rule().follow, w.lean) {
+        order.insert("premium".into(), jf(round_to(premium, 3)));
+        order.insert("edge".into(), jf(round_to(edge, 3)));
+    }
+}
+
+/// A follow rule's window, its last look's numbers as a clause: "（溢价 +6.2 基点、预期领先 6.2 基点）"; "" for any other.
+pub fn lean_text(w: &Win) -> String {
+    match (w.rule().follow, w.lean) {
+        (true, Some((premium, edge))) => format!("（按价差：溢价 {premium:+.1} 基点、预期领先 {edge:.1} 基点）"),
+        _ => String::new(),
+    }
 }
 
 /// ``f"{d:g}"`` of a Decimal: its digits as they stand.
@@ -53,8 +81,11 @@ impl Taker {
         r.insert("slug".into(), json!(slug));
         r.insert("rule".into(), json!(rule.key));
         r.insert("card".into(), json!(rule.card));
-        r.insert("side".into(), json!(rule.side));
+        r.insert("side".into(), json!(if rule.follow { w.side() } else { rule.side }));
         r.insert("mode".into(), json!(mode.unwrap_or(&self.settings.mode)));
+        if rule.follow {
+            r.insert("follow".into(), json!(true));
+        }
         r.insert("name".into(), json!(card.name_of(w.start)));
         r.insert("start_ms".into(), json!(w.start));
         r.insert("end_ms".into(), json!(card.end_of(w.start)));
@@ -69,6 +100,10 @@ impl Taker {
     }
 
     pub fn observe(&self, w: &mut Win, rule: &Rule, now: i64) -> bool {
+        // (a follow rule has no makers' ladder to watch: its side is Binance's premium's, near the start)
+        if rule.follow {
+            return false;
+        }
         let Some(seen) = &w.seen else { return false };
         if !seen.t("offer_ms") || seen.t("gone_ms") {
             return false;
@@ -128,7 +163,7 @@ impl Taker {
 
     pub fn save_watch(&mut self, slug: &str, w: &Win, rule: &Rule) {
         let Some(seen) = &w.seen else { return };
-        if w.market.is_none() || self.settings.mode == "off" || self.settings.price(rule.key) <= 0 {
+        if w.market.is_none() || self.settings.mode == "off" || self.settings.price(rule.key) <= 0 || rule.follow {
             return;
         }
         let mut rec = self.record(slug, None).cloned().unwrap_or_else(|| self.new_record(slug, w, rule, 0, None));
@@ -144,7 +179,12 @@ impl Taker {
         let w = w.borrow();
         let Some(seen) = &w.seen else { return };
         let rule = w.rule();
-        if !seen.t("listed_ms") || w.market.is_none() || self.settings.mode == "off" || self.settings.price(rule.key) <= 0 {
+        if !seen.t("listed_ms")
+            || w.market.is_none()
+            || self.settings.mode == "off"
+            || self.settings.price(rule.key) <= 0
+            || rule.follow
+        {
             return;
         }
         let mut rec = self.record(slug, None).cloned().unwrap_or_else(|| self.new_record(slug, &w, rule, 0, None));
@@ -160,10 +200,14 @@ impl Taker {
     pub fn paper(&mut self, slug: &str, w: &mut Win, rule: &Rule, levels: &[Level], take: Decimal, limit: Decimal, course: bool) {
         let Some(market) = &w.market else { return };
         let info = parse_market(market, self.config.fee_bps);
-        let (outcome, _) = outcome_for_side(rule.side, &info.outcomes);
+        let side = w.side();
+        let (outcome, _) = outcome_for_side(side, &info.outcomes);
         let index_set = outcome.as_ref().map(|o| o.index_set).unwrap_or(0);
         let mut rec =
             self.record(slug, Some("paper")).cloned().unwrap_or_else(|| self.new_record(slug, w, rule, index_set, Some("paper")));
+        if rule.follow {
+            follow_side_of(&mut rec, side, index_set);
+        }
         if rec.i("index_set") == 0 {
             rec.insert("index_set".into(), json!(index_set));
         }
@@ -180,21 +224,23 @@ impl Taker {
         if course {
             order.insert("live".into(), json!(true));
         }
+        lean_onto(&mut order, w);
         order.insert("book".into(), levels_json(levels));
         push_order(&mut rec, order);
         let name = rec.s("name");
         self.save(rec);
         let cents = dec_f64(avg) * 100.0;
-        w.word = format!("{}只记录：{} {:.1}¢ × {} 份", if course { "盘中 " } else { "" }, rule.word(), cents, dg(take));
+        w.word = format!("{}只记录：{} {:.1}¢ × {} 份", if course { "盘中 " } else { "" }, word_of(side), cents, dg(take));
         self.notify(&format!(
-            "🧪 规则吃单{}（只记录，没下单）：{name} 买{} 均价 {:.1}¢ × {} 份（{}{} ≤{}¢）",
+            "🧪 规则吃单{}（只记录，没下单）：{name} 买{} 均价 {:.1}¢ × {} 份（{}{} ≤{}¢{}）",
             if course { "·盘中" } else { "" },
-            rule.word(),
+            word_of(side),
             cents,
             dg(take),
             rule.name,
             if course { "盘中" } else { "" },
-            (limit * Decimal::from(100)).trunc()
+            (limit * Decimal::from(100)).trunc(),
+            lean_text(w)
         ));
     }
 
@@ -211,7 +257,11 @@ impl Taker {
     ) -> Option<(Order, Amounts, MarketInfo, Outcome, i64)> {
         let wallet = self.wallet.as_ref()?;
         let info = parse_market(w.market.as_ref()?, self.config.fee_bps);
-        let (outcome, assumed) = outcome_for_side(rule.side, &info.outcomes);
+        let side = if rule.follow { w.side() } else { rule.side };
+        if side.is_empty() {
+            return None;
+        }
+        let (outcome, assumed) = outcome_for_side(side, &info.outcomes);
         let outcome = outcome?;
         if !assumed.is_empty() {
             return None;
@@ -268,7 +318,7 @@ pub fn presign(t: &mut Taker, now: i64) {
         }
         let rule = b.rule();
         let limit = Decimal::from(t.settings.price(rule.key)) / Decimal::from(100);
-        if !crate::rules::live_rule(&t.settings, rule) || !t.finished(&slug, rule, false).is_empty() {
+        if rule.follow || !crate::rules::live_rule(&t.settings, rule) || !t.finished(&slug, rule, false).is_empty() {
             continue;
         }
         let rec = t.record(&slug, Some("on"));
@@ -368,7 +418,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         let done = t.finished(slug, rule, course);
         if !done.is_empty() {
-            if !course {
+            if !course && !rule.follow {
                 // (its shares all held — pre-sent orders on their way —: the pushed book looked at all the same, so an offer at
                 // the rule's price is on the record from its first sight and ends the pre-sending — the shares that come free
                 // are this look's to buy)
@@ -442,6 +492,24 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         let ids: std::collections::BTreeSet<String> = t.by_market.keys().cloned().collect();
         t.stream.want(&ids); // subscribed now, not at the tick's end
+    }
+    // -- a follow rule's side for this look: Binance's premium's, RULE_OIL_SHUT_FROM_S before the start on and in the course
+    // (its market found and its book subscribed long before) --
+    if rule.follow {
+        let t = me.borrow();
+        let now = t.now();
+        let mut b = w.borrow_mut();
+        if !course && now < t.follow_from(&b) {
+            b.word = format!("开场前 {} 秒起才按币安价差看", g(t.settings.follow.from_s));
+            return Ok(());
+        }
+        let lean = t.lean(slug, &b, now);
+        b.lean = lean.premium.map(|p| (p, lean.edge));
+        if lean.side.is_empty() {
+            b.word = format!("{}{}", if course { "盘中：" } else { "" }, lean.why);
+            return Ok(());
+        }
+        b.chosen = lean.side;
     }
     // -- the book --
     let (mid, pushed, asked) = {
@@ -521,7 +589,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         // (who brought the book: a REST read — the look's own, or one beside the pushes merged in — or a push)
         b.book_rest = !from_push || t.stream.via_rest(&mid);
         let limit = Decimal::from(cents) / Decimal::from(100);
-        let mut levels = if limit > Decimal::ZERO { offered(&bids, &asks, rule.side, limit) } else { vec![] };
+        let side = b.side();
+        let mut levels = if limit > Decimal::ZERO { offered(&bids, &asks, side, limit) } else { vec![] };
         if course && t.settings.mode == "paper" && !levels.is_empty() {
             if let Some(rec) = t.record(slug, None) {
                 let bought: f64 = rec_orders(rec).filter(|o| o.t("paper") && !o.t("live")).map(|o| o.f("filled")).sum();
@@ -534,20 +603,21 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         } else if !course {
             b.presend_over = true; // (an offer at the rule's price shows: the window's own order takes it from here — presend.rs)
         }
-        let best: Vec<Level> = offered(&bids, &asks, rule.side, Decimal::new(99, 2)).into_iter().take(1).collect();
-        if !course && Taker::note_offers(&mut b, &levels, &best, now) {
+        let best: Vec<Level> = offered(&bids, &asks, side, Decimal::new(99, 2)).into_iter().take(1).collect();
+        if !course && !rule.follow && Taker::note_offers(&mut b, &levels, &best, now) {
             watch_due.set(true);
         }
         if levels.is_empty() {
             let shown = (limit * Decimal::from(100)).trunc();
             b.word = format!(
-                "{}盘口没有 ≤{shown}¢ 的{}{}",
+                "{}盘口没有 ≤{shown}¢ 的{}{}{}",
                 if course { "盘中：" } else { "" },
-                rule.word(),
+                word_of(side),
                 match best.first() {
                     Some((p, _)) => format!("（最低 {}¢）", g(dec_f64(*p) * 100.0)),
                     None => "（没人卖）".into(),
-                }
+                },
+                lean_text(&b)
             );
             return Ok(());
         }
@@ -593,7 +663,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.word = format!(
                 "盘口已有 ≤{}¢ 的{} {} 份，等撮合开启就买（现在 {status}{}）",
                 (limit * Decimal::from(100)).trunc(),
-                rule.word(),
+                word_of(b.side()),
                 dg(there),
                 if Taker::rushing(&b) { format!("，每 {} 秒读一次状态", g(pace)) } else { String::new() }
             );
@@ -613,7 +683,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
             let fresh = there - f64_dec(rec.map(claims).unwrap_or(0.0));
             if fresh < Decimal::ONE {
-                b.word = format!("盘口 ≤{cents_shown}¢ 的{} {} 份，在途的单正在吃", rule.word(), dg(there));
+                b.word = format!("盘口 ≤{cents_shown}¢ 的{} {} 份，在途的单正在吃", word_of(b.side()), dg(there));
                 return Ok(());
             }
             let sweep =
@@ -642,8 +712,11 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         take = take.floor();
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
-            b.word =
-                format!("盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够一张最小订单（或额度、余额剩得不够）", rule.word(), dg(there));
+            b.word = format!(
+                "盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够一张最小订单（或额度、余额剩得不够）",
+                word_of(b.side()),
+                dg(there)
+            );
             return Ok(());
         }
         if t.settings != settings {
@@ -686,11 +759,12 @@ pub async fn place(
         let b = w.borrow();
         let Some(market) = &b.market else { return Ok(()) };
         let info = parse_market(market, t.config.fee_bps);
-        let (outcome, assumed) = outcome_for_side(rule.side, &info.outcomes);
+        let side = b.side();
+        let (outcome, assumed) = outcome_for_side(side, &info.outcomes);
         if outcome.is_none() || !assumed.is_empty() {
             drop(b);
             w.borrow_mut().word =
-                format!("认不出{}的代币：{}", rule.word(), if assumed.is_empty() { "缺字段".to_string() } else { assumed });
+                format!("认不出{}的代币：{}", word_of(side), if assumed.is_empty() { "缺字段".to_string() } else { assumed });
             return Ok(());
         }
         let exchange = exchange_key(info.neg_risk, info.yield_bearing).to_string();
@@ -747,7 +821,7 @@ pub async fn place(
             return Ok(());
         }
         let Some((order, amounts, info, outcome, expires)) = t.order_for(&b, rule, take, limit, course, count) else {
-            b.word = format!("认不出{}的代币", rule.word());
+            b.word = format!("认不出{}的代币", word_of(b.side()));
             return Ok(());
         };
         // the record's shares are the ones signed: Predict keeps 5 significant digits of a quantity (a whole number up to the
@@ -794,13 +868,18 @@ pub async fn place(
                 o.insert("index_wall".into(), json!(b.index_wall));
             }
         }
+        lean_onto(&mut o, &b);
         b.open_told = true;
         if !t.recs.contains_key(&key) {
             let rec = t.new_record(slug, &b, rule, outcome.index_set, Some("on"));
             t.recs.insert(key.clone(), rec);
         }
+        let side = b.side();
         drop(b);
         let rec = t.recs.get_mut(&key).expect("the window's record");
+        if rule.follow {
+            follow_side_of(rec, side, outcome.index_set);
+        }
         if rec.i("index_set") == 0 {
             rec.insert("index_set".into(), json!(outcome.index_set));
         }
@@ -1001,8 +1080,10 @@ pub async fn send_order(
     let order = t.order_of(&key, &hash).cloned().unwrap_or_default();
     let live = if order.t("live") { "盘中 " } else { "" };
     let cents_shown = (limit * Decimal::from(100)).trunc();
+    // (the side the record buys: a follow rule's is the window's own)
+    let bought = t.recs.get(&key).map(|r| word_of(&r.s("side"))).unwrap_or(rule.word());
     let word = match state_now.as_str() {
-        "open" => format!("{live}已下单：{} ≤{cents_shown}¢ × {} 份", rule.word(), dg(take)),
+        "open" => format!("{live}已下单：{bought} ≤{cents_shown}¢ × {} 份", dg(take)),
         "unknown" => format!("{live}下单结果未知（{}），按哈希核对", order.s("error")),
         other => format!("{live}没下成：{}", if order.t("error") { order.s("error") } else { other.to_string() }),
     };
@@ -1027,6 +1108,6 @@ pub async fn send_order(
     } else {
         b.held_back = 0;
         let trip = order.i("answered_wall") - if order.t("sent_wall") { order.i("sent_wall") } else { order.i("answered_wall") };
-        crate::info!("规则吃单下单：{name} {} ≤{cents_shown}¢ × {} 份 → {state_now}（往返 {trip} ms）", rule.word(), dg(take));
+        crate::info!("规则吃单下单：{name} {bought} ≤{cents_shown}¢ × {} 份 → {state_now}（往返 {trip} ms）", dg(take));
     }
 }

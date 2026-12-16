@@ -40,8 +40,11 @@ pub const RULE_DEFAULT_CENTS: [(&str, i64); 8] = [
 ];
 pub const RULE_MARKET_KEYS: [(&str, &str, &str); 2] =
     [("gold", "RULE_GOLD", "RULE_GOLD_SHARES"), ("oil", "RULE_OIL", "RULE_OIL_SHARES")];
-pub const RULE_LIVE_KEYS: [(&str, &str); 2] =
-    [("gold_shut", "RULE_GOLD_SHUT_LIVE_CENTS"), ("gold_open", "RULE_GOLD_OPEN_LIVE_CENTS")];
+pub const RULE_LIVE_KEYS: [(&str, &str); 3] = [
+    ("gold_shut", "RULE_GOLD_SHUT_LIVE_CENTS"),
+    ("gold_open", "RULE_GOLD_OPEN_LIVE_CENTS"),
+    ("oil_shut", "RULE_OIL_SHUT_LIVE_CENTS"),
+];
 pub const RULE_FAST_DEFAULT: &str = "01:00-07:00";
 
 pub fn default_cents(key: &str) -> i64 {
@@ -206,6 +209,37 @@ impl Default for Presend {
     }
 }
 
+/// 原油休市 4 档 follows Binance (RULE_OIL_SHUT_BPS, RULE_OIL_SHUT_MID_BPS, RULE_OIL_SHUT_FROM_S): in CME's daily break the
+/// CLUSDT index Predict settles on no longer follows CME — it creeps toward the perpetual's price —, so the rule's side is the
+/// one the index is headed: chosen from the perpetual's mark price over the index (the premium, in basis points: 1 = 0.01%)
+/// less ``mid_bps`` (where the index stands still), from ``from_s`` seconds before the window's start and in its course
+/// (rules::follow_edges). Up once the index is expected to end ``bps`` or more above the start, Down as far below, nothing
+/// between. Rule settings as the others are: the settings file's, or saved over it by the bot's /set — in force at once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Follow {
+    pub bps: f64,
+    pub mid_bps: f64,
+    pub from_s: f64,
+}
+
+impl Default for Follow {
+    fn default() -> Follow {
+        Follow { bps: 5.0, mid_bps: -1.0, from_s: 300.0 }
+    }
+}
+
+/// RULE_OIL_SHUT_FROM_S at the most (s): an hour before the start.
+pub const FOLLOW_FROM_MAX_S: f64 = 3600.0;
+
+impl Follow {
+    pub fn parse(e: &Env) -> Result<Follow, String> {
+        let bps = bounded(e, "RULE_OIL_SHUT_BPS", 5.0, 0.5, 100.0, false)?;
+        let mid_bps = bounded(e, "RULE_OIL_SHUT_MID_BPS", -1.0, -50.0, 50.0, false)?;
+        let from_s = bounded(e, "RULE_OIL_SHUT_FROM_S", 300.0, 20.0, FOLLOW_FROM_MAX_S, false)?;
+        Ok(Follow { bps, mid_bps, from_s })
+    }
+}
+
 /// The longest the sparse pre-sent orders may go on after the makers' moment (s): to the next quarter's moment.
 pub const PRESEND_TAIL_MAX_S: f64 = 900.0;
 /// RULE_PRESEND_PART at the most: the pre-sent orders' requests have as many slots of their own (PredictApi::PRESEND_PARALLEL).
@@ -256,6 +290,7 @@ pub struct RuleSettings {
     pub live: Vec<(String, i64)>,
     pub lead_minutes: i64,
     pub presend: Presend,
+    pub follow: Follow,
 }
 
 impl Default for RuleSettings {
@@ -270,6 +305,7 @@ impl Default for RuleSettings {
             live: vec![],
             lead_minutes: 300,
             presend: Presend::default(),
+            follow: Follow::default(),
         }
     }
 }
@@ -354,6 +390,7 @@ impl RuleSettings {
         }
         // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
         let presend = Presend::parse(e)?;
+        let follow = Follow::parse(e)?;
         Ok(RuleSettings {
             mode,
             cents,
@@ -364,6 +401,7 @@ impl RuleSettings {
             live,
             lead_minutes: lead,
             presend,
+            follow,
         })
     }
 }

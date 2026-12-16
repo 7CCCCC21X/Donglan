@@ -747,7 +747,7 @@ fn plan(config: &Config, days: i64) -> i32 {
         println!(
             "· {}（买{}，{state}）：{}",
             rule.name,
-            rule.word(),
+            if rule.follow { "涨或跌，按币安价差" } else { rule.word() },
             if shown.is_empty() { "没有".into() } else { shown.join("、") }
         );
     }

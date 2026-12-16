@@ -21,27 +21,42 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
     let mine: Recs = recs.iter().filter(|(_, r)| r.i("start_ms") >= since).map(|(k, r)| (k.clone(), r.clone())).collect();
     let mut rows = vec![];
     for rule in RULES.iter() {
+        // (a follow rule buys either side: a row for each — the page shows a row's side —, the records of the one side in it)
+        let sides: &[&str] = if rule.follow { &["up", "down"] } else { &[rule.side] };
         for mode in ["on", "paper"] {
-            let bought: Vec<&Obj> =
-                mine.values().filter(|r| r.s("rule") == rule.key && r.s("mode") == mode && filled(r) > DUST).collect();
-            let stats = watch_stats(&mine, rule.key, mode, since, settings.price(rule.key));
-            if bought.is_empty()
-                && stats.i("watched") == 0
-                && (mode == "paper" || !(live_rule(settings, rule) || live_price_of(settings, rule) != 0))
-            {
-                continue;
+            for &side in sides {
+                let part: Recs;
+                let mine = if rule.follow {
+                    part = mine
+                        .iter()
+                        .filter(|(_, r)| r.s("rule") != rule.key || r.s("side") == side)
+                        .map(|(k, r)| (k.clone(), r.clone()))
+                        .collect();
+                    &part
+                } else {
+                    &mine
+                };
+                let bought: Vec<&Obj> =
+                    mine.values().filter(|r| r.s("rule") == rule.key && r.s("mode") == mode && filled(r) > DUST).collect();
+                let stats = watch_stats(mine, rule.key, mode, since, settings.price(rule.key));
+                if bought.is_empty()
+                    && stats.i("watched") == 0
+                    && (mode == "paper" || !(live_rule(settings, rule) || live_price_of(settings, rule) != 0))
+                {
+                    continue;
+                }
+                let done: Vec<&Obj> = bought.iter().copied().filter(|r| !r.none("pnl")).collect();
+                rows.push(json!({
+                    "rule": rule.key, "name": rule.name, "side": side, "market": rule.market,
+                    "cents": if live_rule(settings, rule) { settings.price(rule.key) } else { 0 }, "when": rule.when,
+                    "live_cents": live_price_of(settings, rule), "course": Value::Object(course_stats(mine, rule.key, mode, since)),
+                    "mode": mode, "windows": bought.len(), "shares": jf(round_to(bought.iter().map(|r| filled(r)).sum(), 4)),
+                    "cost": jf(round_to(bought.iter().map(|r| cost(r)).sum(), 4)), "settled": done.len(),
+                    "wins": done.iter().filter(|r| r.f("pnl") > DUST).count(), "losses": done.iter().filter(|r| r.f("pnl") < -DUST).count(),
+                    "pnl": jf(round_to(done.iter().map(|r| r.f("pnl")).sum(), 4)), "open": bought.len() - done.len(),
+                    "watch": Value::Object(stats),
+                }));
             }
-            let done: Vec<&Obj> = bought.iter().copied().filter(|r| !r.none("pnl")).collect();
-            rows.push(json!({
-                "rule": rule.key, "name": rule.name, "side": rule.side, "market": rule.market,
-                "cents": if live_rule(settings, rule) { settings.price(rule.key) } else { 0 }, "when": rule.when,
-                "live_cents": live_price_of(settings, rule), "course": Value::Object(course_stats(&mine, rule.key, mode, since)),
-                "mode": mode, "windows": bought.len(), "shares": jf(round_to(bought.iter().map(|r| filled(r)).sum(), 4)),
-                "cost": jf(round_to(bought.iter().map(|r| cost(r)).sum(), 4)), "settled": done.len(),
-                "wins": done.iter().filter(|r| r.f("pnl") > DUST).count(), "losses": done.iter().filter(|r| r.f("pnl") < -DUST).count(),
-                "pnl": jf(round_to(done.iter().map(|r| r.f("pnl")).sum(), 4)), "open": bought.len() - done.len(),
-                "watch": Value::Object(stats),
-            }));
         }
     }
     let mut last: Vec<&Obj> = mine.values().filter(|r| filled(r) > DUST).collect();

@@ -147,10 +147,14 @@ fn settings_match_python() {
         }
     }
     let base = env_of(&v["base"]);
-    // (the pre-sent orders' settings are this version's alone on the console: the frozen Python version's base has none)
+    // (the pre-sent orders' settings and those of the oil break rule on Binance's premium are this version's alone on the
+    // console: the frozen Python version's base has none)
     let mine: Env = crate::console::current(&RuleSettings::parse(&Env::new(), None).unwrap(), 0.0)
         .into_iter()
-        .filter(|(k, _)| !k.starts_with("RULE_PRESEND_"))
+        .filter(|(k, _)| {
+            !k.starts_with("RULE_PRESEND_")
+                && !["RULE_OIL_SHUT_LIVE_CENTS", "RULE_OIL_SHUT_BPS", "RULE_OIL_SHUT_MID_BPS", "RULE_OIL_SHUT_FROM_S"].contains(&k.as_str())
+        })
         .collect();
     assert_eq!(mine, base);
     for case in v["settle"].as_array().unwrap() {

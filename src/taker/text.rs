@@ -46,7 +46,7 @@ impl Taker {
             let mut lags: Vec<f64> = self.stream.lags.borrow().iter().map(|x| *x as f64).collect();
             let mut trips: Vec<f64> = self.verify_ms.iter().map(|x| *x as f64).collect();
             let (lag, trip) = (median(&mut lags), median(&mut trips));
-            let in_course = self.track.values().any(|w| self.phase(&w.borrow(), now) == "live");
+            let in_course = self.track.values().any(|w| self.phase(&w.borrow(), now) == "live" || self.follow_ahead(&w.borrow(), now));
             let snipe = match self.snipe_every() {
                 Some(every) => format!(
                     "；对手挂单时刻后 {}～{} 秒每 {:.0} ms 读一次（RULE_SNIPE_MS，已读 {} 次{}）",
@@ -441,14 +441,40 @@ impl Taker {
                     None
                 };
                 let cs = if s.mode != "off" { Some(course_stats(recs, rule.key, &s.mode, now - 30 * DAY_MS)) } else { None };
-                let mut line = format!(
-                    "· {} 买{} {}",
-                    rule.name,
-                    rule.word(),
-                    if cents > 0 { format!("≤{cents}¢") } else { "盘前不买".into() }
-                );
+                let mut line = if rule.follow {
+                    let f = &s.follow;
+                    format!(
+                        "· {} 按币安 {} 价差买涨或跌 {}",
+                        rule.name,
+                        rule.spec().symbol,
+                        if cents > 0 {
+                            format!("≤{cents}¢（开场前 {} 秒起）", g(f.from_s))
+                        } else {
+                            "盘前不买".into()
+                        }
+                    )
+                } else {
+                    format!(
+                        "· {} 买{} {}",
+                        rule.name,
+                        rule.word(),
+                        if cents > 0 { format!("≤{cents}¢") } else { "盘前不买".into() }
+                    )
+                };
                 if during > 0 {
                     line += &format!("｜盘中 ≤{during}¢（{}）", lead_note(rule));
+                }
+                if rule.follow {
+                    let f = &s.follow;
+                    line += &format!(
+                        "｜溢价（标记价比指数高多少）减去 {} 基点后 ≥{} 买涨、≤−{} 买跌，中间不买；开场后再加上指数已经走的；一场只买一边",
+                        g(f.mid_bps),
+                        g(f.bps),
+                        g(f.bps)
+                    );
+                    if let Some(sum) = follow_summary(recs, rule.key, &s.mode, now - 30 * DAY_MS) {
+                        line += &format!("｜近 30 天{sum}");
+                    }
                 }
                 line += &format!("：{}", rule.when);
                 if let Some(w) = nxt {
@@ -609,4 +635,30 @@ impl Taker {
             "error": self.error,
         })
     }
+}
+
+/// A follow rule's windows bought since ``since_ms`` (the mode's own): how many, of each side, and the settled ones' result —
+/// "买了 5 场（涨 2、跌 3），已结算 4 场：赢 3 输 1，+$12.30"; None with none.
+pub fn follow_summary(recs: &crate::rules::Recs, rule: &str, mode: &str, since_ms: i64) -> Option<String> {
+    let bought: Vec<&Obj> = recs
+        .values()
+        .filter(|r| r.s("rule") == rule && r.s("mode") == mode && r.i("start_ms") >= since_ms && r.t("follow"))
+        .filter(|r| crate::rules::filled(r) > DUST)
+        .collect();
+    if bought.is_empty() {
+        return None;
+    }
+    let ups = bought.iter().filter(|r| r.s("side") == "up").count();
+    let done: Vec<f64> = bought.iter().filter(|r| !r.none("pnl")).map(|r| r.f("pnl")).collect();
+    let mut text = format!("买了 {} 场（涨 {ups}、跌 {}）", bought.len(), bought.len() - ups);
+    if !done.is_empty() {
+        text += &format!(
+            "，已结算 {} 场：赢 {} 输 {}，{}",
+            done.len(),
+            done.iter().filter(|p| **p > DUST).count(),
+            done.iter().filter(|p| **p < -DUST).count(),
+            money(done.iter().sum())
+        );
+    }
+    Some(text)
 }
