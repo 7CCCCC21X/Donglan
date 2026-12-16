@@ -2188,6 +2188,156 @@ fn the_oil_break_rule_records_its_side_only_record_too() {
 }
 
 #[test]
+fn the_oil_break_rule_reviews_each_window_bought_or_not() {
+    run(async {
+        // 5 minutes before the start: the first mark, on a record made for it (nothing bought: +3, 4 from where it stands still)
+        let (r, feed) = follow_rig(start() - 300_000, &[]).await;
+        binance(&r, &feed, "60.000", "60.018");
+        r.me.borrow_mut().follow_marks(r.clock.get());
+        let marks = |r: &Rig| oil_rec(r, "on").obj("lean").map(|l| l.arr("marks").to_vec()).unwrap_or_default();
+        let rec = oil_rec(&r, "on");
+        assert!(rec.t("follow") && crate::rules::filled(&rec) == 0.0 && rec.arr("orders").is_empty(), "{rec:?}");
+        let m = &marks(&r)[0];
+        assert_eq!((m["before"].as_i64(), m["side"].as_str(), m["toward"].as_str()), (Some(300_000), Some(""), Some("up")));
+        assert!((m["premium"].as_f64().unwrap() - 3.0).abs() < 0.01, "{m}");
+        // each mark once
+        r.me.borrow_mut().follow_marks(r.clock.get());
+        assert_eq!(marks(&r).len(), 1);
+        // 2 minutes before: +10 — Up chosen; the cheapest Up offer 62¢, over the 60¢: chosen, not bought
+        r.clock.set(start() - 120_000);
+        binance(&r, &feed, "60.001", "60.061");
+        r.me.borrow_mut().follow_marks(r.clock.get());
+        r.push(OIL_MID, next_book(&[("0.62", "100")], &[]));
+        assert!(r.created().is_empty());
+        let chose = oil_rec(&r, "on").obj("lean").unwrap().obj("chose").unwrap().clone();
+        assert_eq!((chose.s("side"), chose.f("best"), chose.f("limit")), ("up".to_string(), 0.62, 0.6), "{chose:?}");
+        // (once: a later look on a cheaper book leaves the first choice as it was)
+        r.push(OIL_MID, next_book(&[("0.63", "100")], &[]));
+        assert_eq!(oil_rec(&r, "on").obj("lean").unwrap().obj("chose").unwrap().f("best"), 0.62);
+        // the 15 s mark missed by more than FOLLOW_MARK_LATE_MS is not taken late
+        r.clock.set(start() - 15_000 + taker::FOLLOW_MARK_LATE_MS + 1_000);
+        binance(&r, &feed, "60.002", "60.062");
+        r.me.borrow_mut().follow_marks(r.clock.get());
+        assert_eq!(marks(&r).len(), 2);
+        // settled Up: a window that bought nothing learns which way — no P&L of its own
+        r.api.markets.borrow_mut().insert(OIL_MID.into(), settled(OIL_MID, ["Up", "Down"], 1));
+        r.clock.set(start() + 15 * 60_000 + taker::SETTLE_AFTER_MS + 1_000);
+        orders::settle(&r.me).await;
+        let rec = oil_rec(&r, "on");
+        assert_eq!(rec.s("result"), "up");
+        assert!(rec.none("pnl"), "{rec:?}");
+        assert!(!crate::taker::orders::review_due(&rec));
+        // its review: what the premium said, what it chose, why nothing was bought, how it settled
+        let line = crate::rules::follow_review(&rec);
+        assert!(line.contains("：前 5 分钟 溢价 +3.0→不买、前 2 分钟 溢价 +10.0→买涨、前 15 秒 没记到｜"), "{line}");
+        assert!(line.ends_with("｜开场前 120 秒选涨，涨当时最低 62¢，高于 60¢｜没买到｜结果涨（买了会赢）"), "{line}");
+        let status = r.me.borrow().status();
+        assert!(status.contains("原油按价差逐场（最近 1 场，北京时间；溢价 = 标记价比指数高多少，基点）：\n  "), "{status}");
+    });
+}
+
+#[test]
+fn the_oil_review_line_says_what_each_window_did() {
+    let mark = |before: i64, premium: f64, side: &str, toward: &str| {
+        json!({"before": before, "at": -before, "premium": premium, "side": side, "toward": toward, "edge": 1.0})
+    };
+    let obj = |v: Value| v.as_object().cloned().unwrap();
+    let day = crate::util::bj(start(), true);
+    // bought, settled
+    let rec = obj(json!({"start_ms": start(), "follow": true, "side": "down", "result": "down", "pnl": 41.5,
+        "lean": {"marks": [mark(300_000, -6.0, "down", "down"), mark(120_000, -8.2, "down", "down"), mark(15_000, -7.1, "down", "down")],
+                 "chose": {"at": -290_100, "side": "down", "premium": -6.0, "edge": 5.0, "best": 0.55, "limit": 0.6}},
+        "orders": [{"state": "final", "shares": 100.0, "filled": 100.0, "limit": 0.6, "avg": 0.551}]}));
+    assert_eq!(
+        crate::rules::follow_review(&rec),
+        format!(
+            "{day}：前 5 分钟 溢价 -6.0→买跌、前 2 分钟 溢价 -8.2→买跌、前 15 秒 溢价 -7.1→买跌｜开场前 291 秒选跌，跌当时最低 55¢｜\
+             买到 100 份 均价 55.1¢｜结果跌，+$41.50"
+        )
+    );
+    // never chose: the last mark's lean against the result; a mark that could not be judged says why
+    let rec = obj(json!({"start_ms": start(), "follow": true, "side": "", "result": "down",
+        "lean": {"marks": [mark(300_000, 1.0, "", "up"), {"before": 120_000, "at": -120_000, "why": "币安指数 7 秒没更新，不按价差买"},
+                           mark(15_000, 2.0, "", "up")]},
+        "orders": []}));
+    assert_eq!(
+        crate::rules::follow_review(&rec),
+        format!(
+            "{day}：前 5 分钟 溢价 +1.0→不买、前 2 分钟 没算（币安指数 7 秒没更新，不按价差买）、前 15 秒 溢价 +2.0→不买｜\
+             一直没到门槛，没选边｜结果跌（前 15 秒偏涨，方向错）"
+        )
+    );
+    // chosen in the course, nobody selling it, not settled yet
+    let rec = obj(json!({"start_ms": start(), "follow": true, "side": "up",
+        "lean": {"marks": [], "chose": {"at": 130_500, "side": "up", "best": null, "limit": 0.75, "live": true}}, "orders": []}));
+    assert_eq!(
+        crate::rules::follow_review(&rec),
+        format!("{day}：前 5 分钟 没记到、前 2 分钟 没记到、前 15 秒 没记到｜开场后 130 秒选涨，当时没人卖涨｜没买到｜结果待定")
+    );
+}
+
+#[test]
+fn a_replay_of_an_oil_window_on_the_premium_looks_around_its_order_on_the_side_it_chose() {
+    let s = start();
+    let head = |t: i64, side: &str| {
+        json!({"e": "window", "t": t, "name": "原油 15分涨跌 06:00–06:15", "rule": "oil_shut", "rule_name": "原油休市 4 档",
+               "side": side, "follow": true, "start": s, "moment": 0, "limit": 60, "live": 75, "shares": 100, "slug": "cl-x",
+               "market": OIL_MID})
+    };
+    let book = |t: i64, asks: Value, bids: Value| json!({"e": "book", "t": t, "src": "push", "ts": t - 5, "asks": asks, "bids": bids});
+    let lines = vec![
+        head(s - 86_400_000, ""),
+        book(s - 3_600_000, json!([["0.58", "40"]]), json!([])), // (an hour before: outside the stretch)
+        head(s - 119_000, "up"),
+        book(s - 118_950, json!([["0.55", "100"]]), json!([["0.40", "100"]])),
+        json!({"e": "order", "t": s - 118_900, "hash": "0xab", "shares": 100.0, "limit": 0.6}),
+    ];
+    let text = crate::replay::timeline(&lines, &crate::replay::Opts::default());
+    assert!(text.starts_with("原油 15分涨跌 06:00–06:15｜原油休市 4 档·按价差 买涨（≤60¢，盘中 ≤75¢）｜开场 "), "{text}");
+    // (the Up side's offers — 55¢ — told around the order: not the hour-before book's 58¢)
+    assert!(text.contains("卖 55¢×100") && !text.contains("58¢"), "{text}");
+    // a window it never chose: told so, the Up side looked at
+    let lines = vec![head(s - 86_400_000, ""), book(s - 100_000, json!([["0.52", "10"]]), json!([]))];
+    let text = crate::replay::timeline(&lines, &crate::replay::Opts::default());
+    assert!(text.contains("原油休市 4 档·按价差 还没选边，下面看的是涨（≤60¢，盘中 ≤75¢）"), "{text}");
+}
+
+#[test]
+fn an_oil_window_s_recording_says_the_side_the_premium_chose() {
+    run(async {
+        let feed =
+            Rc::new(crate::index::IndexFeed::new(&["CLUSDT"], "https://fapi.binance.test", "wss://fstream.binance.test/market"));
+        let (dir, path) = store_at("follow-record");
+        let pairs = [("RULE_GOLD", "off"), ("RULE_OIL_SHUT_CENTS", "60"), ("RULE_OIL_OPEN_CENTS", "0")];
+        let r = rig_full(start() - 120_000, Store::open(&path).unwrap(), FakePredict::new(), &pairs, Some(feed.clone()));
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+            t.planned_ms = now;
+        }
+        r.api.list(OIL_MID, &oil_slug(), "OPEN");
+        flow::turn(&r.me).await;
+        binance(&r, &feed, "60.000", "60.060");
+        r.push(OIL_MID, next_book(&[("0.55", "100")], &[]));
+        assert_eq!(r.created().len(), 1, "{}", oil_word(&r));
+        r.sends().await;
+        let rec = r.me.borrow().recorder.clone().expect("a state on disk: its books recorded beside it");
+        assert!(rec.flush(5.0));
+        let lines = crate::replay::read(&dir.join("books").join(format!("{}.jsonl", oil_slug())));
+        let heads: Vec<(String, bool)> = lines
+            .iter()
+            .filter(|l| l["e"] == "window")
+            .map(|l| (l["side"].as_str().unwrap_or("?").to_string(), l["follow"] == true))
+            .collect();
+        // (found with no side yet; written again once the premium chose Up)
+        assert_eq!(heads, [("".to_string(), true), ("up".to_string(), true)]);
+        let text = crate::replay::timeline(&lines, &crate::replay::Opts::default());
+        assert!(text.contains("原油休市 4 档·按价差 买涨（≤60¢）｜开场"), "{text}");
+    });
+}
+
+#[test]
 fn the_review_shows_the_oil_break_rule_s_sides_apart() {
     use crate::config::RuleSettings;
     let settings =

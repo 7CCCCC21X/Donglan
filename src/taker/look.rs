@@ -99,6 +99,32 @@ impl Taker {
         r
     }
 
+    /// A follow rule's window: the first side its premium chose, on its record's review ("lean", "chose") — when (ms from the
+    /// start), on what premium and expected lead, the cheapest offer of that side then (``best``; None: nobody sold it) and the
+    /// price in force; once a window.
+    pub fn note_choice(&mut self, slug: &str, w: &Win, best: Option<Decimal>, limit: Decimal, course: bool, now: i64) {
+        if self.record(slug, None).and_then(|r| r.obj("lean")).is_some_and(|l| l.contains_key("chose")) {
+            return;
+        }
+        let key = self.follow_record(slug, Some(w));
+        let mut chose = Obj::new();
+        chose.insert("at".into(), json!(now - w.start));
+        chose.insert("side".into(), json!(w.side()));
+        if let Some((premium, edge)) = w.lean {
+            chose.insert("premium".into(), jf(round_to(premium, 3)));
+            chose.insert("edge".into(), jf(round_to(edge, 3)));
+        }
+        chose.insert("best".into(), best.map(|p| jf(dec_f64(p))).unwrap_or(Value::Null));
+        chose.insert("limit".into(), jf(dec_f64(limit)));
+        if course {
+            chose.insert("live".into(), json!(true));
+        }
+        if let Some(rec) = self.recs.get_mut(&key) {
+            super::flow::lean_of(rec).insert("chose".into(), Value::Object(chose));
+        }
+        self.save_key(&key);
+    }
+
     pub fn observe(&self, w: &mut Win, rule: &Rule, now: i64) -> bool {
         // (a follow rule has no makers' ladder to watch: its side is Binance's premium's, near the start)
         if rule.follow {
@@ -509,7 +535,10 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.word = format!("{}{}", if course { "盘中：" } else { "" }, lean.why);
             return Ok(());
         }
-        b.chosen = lean.side;
+        if b.chosen != lean.side {
+            b.chosen = lean.side;
+            t.record_window(slug, &b); // (its recording's window line says the side from here on: the replay looks at that one)
+        }
     }
     // -- the book --
     let (mid, pushed, asked) = {
@@ -606,6 +635,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let best: Vec<Level> = offered(&bids, &asks, side, Decimal::new(99, 2)).into_iter().take(1).collect();
         if !course && !rule.follow && Taker::note_offers(&mut b, &levels, &best, now) {
             watch_due.set(true);
+        }
+        if rule.follow {
+            t.note_choice(slug, &b, best.first().map(|l| l.0), limit, course, now);
         }
         if levels.is_empty() {
             let shown = (limit * Decimal::from(100)).trunc();

@@ -690,6 +690,11 @@ pub fn settle_every(since_end_ms: i64) -> i64 {
     }
 }
 
+/// A follow rule's window that bought nothing, reviewed (its record has "lean") and not yet told which way it settled.
+pub fn review_due(rec: &Obj) -> bool {
+    rec.t("follow") && rec.obj("lean").is_some() && rec.s("result").is_empty() && filled(rec) <= DUST && rec.t("market_id")
+}
+
 /// What a share the record holds paid at the settlement: by the outcome it bought (its indexSet) — the winning outcome's
 /// name read only for a record without one (written before it was kept); a split pays half. None when it cannot be told.
 pub fn paid(rec: &Obj, res: &Resolution, won: Option<i64>) -> Option<f64> {
@@ -717,7 +722,8 @@ pub async fn settle(me: &Me) {
         let now = t.now();
         t.recs
             .iter()
-            .filter(|(_, r)| r.none("pnl") && !in_flight(r) && filled(r) > DUST)
+            // (and a follow rule's window reviewed that bought nothing: which way it settled, for the review — no P&L)
+            .filter(|(_, r)| r.none("pnl") && !in_flight(r) && (filled(r) > DUST || review_due(r)))
             .filter(|(_, r)| {
                 now >= r.i("end_ms") + SETTLE_AFTER_MS && now - r.i("settle_checked") >= settle_every(now - r.i("end_ms"))
             })
@@ -739,7 +745,7 @@ pub async fn settle(me: &Me) {
         };
         let market = api.market(&mid, false).await;
         let mut t = me.borrow_mut();
-        let (res, won) = match market {
+        let (res, won, up_set) = match market {
             Err(e) => {
                 if let Some(rec) = t.recs.get_mut(&key) {
                     rec.insert("settle_error".into(), json!(clean(&e)));
@@ -750,7 +756,8 @@ pub async fn settle(me: &Me) {
             Ok(m) => match predict_resolution(&m) {
                 Some(res) => {
                     let won = won_index_set(&m, &res);
-                    (res, won)
+                    let up = crate::predict::outcome_for_side("up", &crate::predict::parse_market(&m, 0).outcomes).0;
+                    (res, won, up.map(|o| o.index_set).unwrap_or(0))
                 }
                 None => {
                     t.save_key(&key);
@@ -759,6 +766,22 @@ pub async fn settle(me: &Me) {
             },
         };
         let Some(rec) = t.recs.get_mut(&key) else { continue };
+        if filled(rec) <= DUST {
+            // (a follow rule's window that bought nothing: Up's payout tells which way it settled)
+            let up: Obj = crate::obj! {"side" => "up", "index_set" => up_set};
+            match paid(&up, &res, won) {
+                Some(p) => {
+                    rec.insert("result".into(), json!(if p == 0.5 { "split" } else if p >= 1.0 { "up" } else { "down" }));
+                    rec.insert("settled_ms".into(), json!(now));
+                    rec.shift_remove("settle_error");
+                }
+                None => {
+                    rec.insert("settle_error".into(), json!(format!("结果名称认不出：{}", res.name)));
+                }
+            }
+            t.save_key(&key);
+            continue;
+        }
         let Some(pay) = paid(rec, &res, won) else {
             let first = !rec.t("settle_alarmed");
             rec.insert("settle_error".into(), json!(format!("结果名称认不出：{}", res.name)));

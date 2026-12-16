@@ -102,7 +102,14 @@ fn head_at(lines: &[Value], until: i64) -> Value {
 fn stretch(lines: &[Value], opts: &Opts) -> (i64, i64, i64) {
     let first = lines.iter().map(|l| int(l, "t")).filter(|t| *t > 0).min().unwrap_or(0);
     let last = lines.iter().map(|l| int(l, "t")).max().unwrap_or(0);
-    let moment = int(&head_at(lines, last), "moment");
+    let head = head_at(lines, last);
+    // (a follow rule's window — on Binance's premium — has no makers' moment: looked at around its own first order, else two
+    // minutes before its start)
+    let moment = if head.get("follow").and_then(Value::as_bool) == Some(true) {
+        lines.iter().filter(|l| text(l, "e") == "order").map(|l| int(l, "t")).min().unwrap_or(int(&head, "start") - 120_000)
+    } else {
+        int(&head, "moment")
+    };
     let middle = opts.at.unwrap_or(moment);
     if opts.all || middle <= 0 {
         return (first, last, if middle > 0 { middle } else { first });
@@ -220,6 +227,7 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
     }
     let (from, to, middle) = stretch(lines, opts);
     let head = head_at(lines, from.max(middle));
+    let follow = head.get("follow").and_then(Value::as_bool) == Some(true);
     let side = if text(&head, "side") == "down" { "down" } else { "up" };
     let limit_cents = int(&head, "limit");
     let limit = Decimal::from(limit_cents) / Decimal::from(100);
@@ -237,17 +245,31 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
     };
     let mut out = String::new();
     let word = if side == "up" { "涨" } else { "跌" };
-    out.push_str(&format!(
-        "{}｜{} 买{word} ≤{limit_cents}¢｜对手挂单时刻 {}｜开场 {}\n",
-        text(&head, "name"),
-        text(&head, "rule_name"),
-        if int(&head, "moment") > 0 {
-            format!("{}:{:02}", bj(int(&head, "moment"), true), int(&head, "moment").rem_euclid(60_000) / 1000)
-        } else {
-            "没有".to_string()
-        },
-        bj(int(&head, "start"), true),
-    ));
+    if follow {
+        // (the side the premium chose by then — none yet: the Up side's offers are told)
+        let chosen = text(&head, "side");
+        let live = int(&head, "live");
+        out.push_str(&format!(
+            "{}｜{}·按价差 {}（≤{limit_cents}¢{}）｜开场 {}\n",
+            text(&head, "name"),
+            text(&head, "rule_name"),
+            if chosen.is_empty() { "还没选边，下面看的是涨".to_string() } else { format!("买{word}") },
+            if live > 0 { format!("，盘中 ≤{live}¢") } else { String::new() },
+            bj(int(&head, "start"), true),
+        ));
+    } else {
+        out.push_str(&format!(
+            "{}｜{} 买{word} ≤{limit_cents}¢｜对手挂单时刻 {}｜开场 {}\n",
+            text(&head, "name"),
+            text(&head, "rule_name"),
+            if int(&head, "moment") > 0 {
+                format!("{}:{:02}", bj(int(&head, "moment"), true), int(&head, "moment").rem_euclid(60_000) / 1000)
+            } else {
+                "没有".to_string()
+            },
+            bj(int(&head, "start"), true),
+        ));
+    }
     let mut body: Vec<String> = vec![];
     let (mut books, mut pushes, mut reads, mut moved, mut ours) = (0, 0, 0, 0, 0);
     let mut last_offers: Option<Vec<Level>> = None;

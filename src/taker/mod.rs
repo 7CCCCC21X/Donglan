@@ -123,6 +123,13 @@ pub const FOLLOW_PAIR_MS: i64 = 3_000;
 /// … and an index that moved within this (ms): in CME's break it creeps on every second; one standing still (as it did before
 /// 2026-05-11) says nothing of where the window settles.
 pub const FOLLOW_STILL_MS: i64 = 60_000;
+/// A follow rule's window is reviewed at these moments (ms before its start: 5 minutes, 2 minutes, 15 seconds — the last its
+/// orders may leave before the start), whether it buys or not (Taker::follow_marks) …
+pub const FOLLOW_MARKS_MS: [i64; 3] = [300_000, 120_000, 15_000];
+/// … each within this after its moment (ms): one missed by more (the service down then) is not taken late.
+pub const FOLLOW_MARK_LATE_MS: i64 = 30_000;
+/// The status shows this many of those windows' reviews, the latest first (two mornings of the oil break rule).
+pub const FOLLOW_REVIEW_SHOWN: usize = 8;
 
 /// A follow rule's side for a window now (Taker::lean): "up" / "down", "" — none, and ``why``; the premium it was judged on
 /// (Binance's mark price over its index, basis points; None — not read) and the lead it expects on the side, RULE_OIL_SHUT_MID_BPS
@@ -879,7 +886,11 @@ impl Taker {
         head.insert("name".into(), json!(rule.spec().name_of(w.start)));
         head.insert("rule".into(), json!(rule.key));
         head.insert("rule_name".into(), json!(rule.name));
-        head.insert("side".into(), json!(rule.side));
+        // (a follow rule's: the side the premium chose for the window — "" before it chose one —, written again as it does)
+        head.insert("side".into(), json!(if rule.follow { w.side() } else { rule.side }));
+        if rule.follow {
+            head.insert("follow".into(), json!(true));
+        }
         head.insert("start".into(), json!(w.start));
         head.insert("moment".into(), json!(self.moment(w)));
         head.insert("limit".into(), json!(self.settings.price(rule.key)));

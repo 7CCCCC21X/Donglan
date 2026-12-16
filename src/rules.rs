@@ -987,6 +987,70 @@ pub fn race_summary(rows: &[Obj]) -> String {
     parts.join("；")
 }
 
+/// A follow rule's window as its review tells it (Taker::follow_marks, note_choice, the settlement), one line: what Binance's
+/// premium said 5 minutes, 2 minutes and 15 seconds before the start (its premium, the side by the threshold), the first side
+/// it chose and the cheapest offer of that side then, what was bought, how it settled — and for a window that bought nothing,
+/// whether the side chosen (or leaned to at the last mark) won.
+pub fn follow_review(rec: &Obj) -> String {
+    let empty = Obj::new();
+    let lean = rec.obj("lean").unwrap_or(&empty);
+    let marks: Vec<&Obj> = lean.arr("marks").iter().filter_map(Value::as_object).collect();
+    let mark = |before: i64| marks.iter().copied().find(|m| m.i("before") == before);
+    let mut parts = vec![];
+    for (before, label) in [(300_000, "前 5 分钟"), (120_000, "前 2 分钟"), (15_000, "前 15 秒")] {
+        parts.push(match mark(before) {
+            None => format!("{label} 没记到"),
+            Some(m) if m.t("why") => format!("{label} 没算（{}）", m.s("why")),
+            Some(m) => {
+                let side = m.s("side");
+                format!("{label} 溢价 {:+.1}→{}", m.f("premium"), if side.is_empty() { "不买".to_string() } else { format!("买{}", word_of(&side)) })
+            }
+        });
+    }
+    let mut text = format!("{}：{}", bj(rec.i("start_ms"), true), parts.join("、"));
+    let chose = lean.obj("chose");
+    match chose {
+        Some(c) => {
+            let at = c.i("at");
+            let when = if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) };
+            let w = word_of(&c.s("side"));
+            let offer = match c.of("best") {
+                Some(p) if p <= c.f("limit") + 1e-9 => format!("，{w}当时最低 {}¢", g(round_to(p * 100.0, 1))),
+                Some(p) => format!("，{w}当时最低 {}¢，高于 {}¢", g(round_to(p * 100.0, 1)), g(round_to(c.f("limit") * 100.0, 1))),
+                None => format!("，当时没人卖{w}"),
+            };
+            text += &format!("｜{when}选{w}{offer}");
+        }
+        None => text += "｜一直没到门槛，没选边",
+    }
+    let bought = filled(rec);
+    if bought > DUST {
+        text += &format!("｜买到 {} 份 均价 {:.1}¢", g(round_to(bought, 3)), avg_price(rec) * 100.0);
+    } else if chose.is_some() {
+        text += "｜没买到";
+    }
+    let result = rec.s("result");
+    if result.is_empty() {
+        return text + "｜结果待定";
+    }
+    text += &format!("｜结果{}", match result.as_str() {
+        "up" => "涨",
+        "down" => "跌",
+        _ => "平",
+    });
+    if bought > DUST && !rec.none("pnl") {
+        text += &format!("，{}", crate::util::money(rec.f("pnl")));
+    } else if result != "split" {
+        if let Some(c) = chose {
+            text += if c.s("side") == result { "（买了会赢）" } else { "（买了会输）" };
+        } else if let Some(m) = mark(15_000).filter(|m| m.t("toward")) {
+            let toward = m.s("toward");
+            text += &format!("（前 15 秒偏{}，{}）", word_of(&toward), if toward == result { "方向对" } else { "方向错" });
+        }
+    }
+    text
+}
+
 /// A record's fills bought in the window's course (盘中): (shares, what they cost, their P&L — None until settled).
 pub fn course_part(rec: &Obj) -> (f64, f64, Option<f64>) {
     let ords: Vec<&Obj> = orders(rec).filter(|o| o.t("live")).collect();

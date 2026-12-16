@@ -4,7 +4,7 @@ use super::*;
 use crate::predict::{market_start_price, parse_market};
 use crate::rules::{RULES, filled, held, in_flight, live_price_of, live_rule, windows};
 use crate::sync::{running, sleep, spawn, start_now};
-use crate::util::{Res, bj, fmt_amount, g};
+use crate::util::{Res, bj, fmt_amount, g, round_to};
 use crate::wallet::exchange_key;
 use std::str::FromStr;
 
@@ -351,6 +351,81 @@ impl Taker {
         let (up, down) = ((price / up_line - 1.0) * 1e4, (1.0 - price / down_line) * 1e4);
         let left = (w.end() - now) as f64 / 60_000.0;
         Ok(PremiumView { edges: crate::rules::follow_edges(premium, Some((up, down, left))), raw, stands: Some((up, down)) })
+    }
+
+    /// A follow rule's windows' review (FOLLOW_MARKS_MS before each start): what Binance's premium said then — the premium as read,
+    /// the lead it expected and the side the threshold gives (the one it leans to beside it), or why it could not be judged —
+    /// on the window's record under "lean", "marks"; a record made for it now if it has none (a window that buys nothing is
+    /// reviewed as well). Each mark once, within FOLLOW_MARK_LATE_MS of its moment.
+    pub fn follow_marks(&mut self, now: i64) {
+        if self.settings.mode == "off" {
+            return;
+        }
+        let mut due: Vec<(String, Obj)> = vec![];
+        for (slug, w) in &self.track {
+            let Ok(b) = w.try_borrow() else { continue };
+            let rule = b.rule();
+            if !rule.follow || b.market.is_none() || !(live_rule(&self.settings, rule) || self.live_cents(rule) > 0) {
+                continue;
+            }
+            for before in FOLLOW_MARKS_MS {
+                let at = b.start - before;
+                if now < at || now - at > FOLLOW_MARK_LATE_MS || follow_mark(self.record(slug, None), before).is_some() {
+                    continue;
+                }
+                let f = &self.settings.follow;
+                let mut mark = Obj::new();
+                mark.insert("before".into(), json!(before));
+                mark.insert("at".into(), json!(now - b.start));
+                match self.premium_view(&b, now, f.mid_bps) {
+                    Ok(view) => {
+                        let side = crate::rules::follow_side(view.edges, f.bps);
+                        let toward = if view.edges.1 > view.edges.0 { "down" } else { "up" };
+                        mark.insert("premium".into(), jf(round_to(view.raw, 3)));
+                        mark.insert("edge".into(), jf(round_to(view.edges.0.max(view.edges.1), 3)));
+                        mark.insert("side".into(), json!(side));
+                        mark.insert("toward".into(), json!(toward));
+                        mark.insert("bps".into(), jf(f.bps));
+                    }
+                    Err((why, premium)) => {
+                        mark.insert("why".into(), json!(why));
+                        if let Some(p) = premium {
+                            mark.insert("premium".into(), jf(round_to(p, 3)));
+                        }
+                    }
+                }
+                due.push((slug.clone(), mark));
+            }
+        }
+        for (slug, mark) in due {
+            let key = self.follow_record(&slug, None);
+            if let Some(lean) = self.recs.get_mut(&key).map(lean_of) {
+                let marks = lean.entry("marks").or_insert_with(|| json!([]));
+                if let Value::Array(list) = marks {
+                    list.push(Value::Object(mark));
+                }
+            }
+            self.save_key(&key);
+        }
+    }
+
+    /// Window ``slug``'s record of the mode in force, made now if it has none (from ``w``, the window as the caller holds it —
+    /// else as followed) — a follow rule's window, reviewed whether it buys or not; its key.
+    pub fn follow_record(&mut self, slug: &str, w: Option<&Win>) -> String {
+        let key = self.key_of(slug, None);
+        if !self.recs.contains_key(&key) {
+            let made = match w {
+                Some(w) => Some(self.new_record(slug, w, w.rule(), 0, None)),
+                None => self.track.get(slug).and_then(|w| w.try_borrow().ok().map(|b| self.new_record(slug, &b, b.rule(), 0, None))),
+            };
+            if let Some(rec) = made {
+                self.recs.insert(key.clone(), rec);
+            }
+        }
+        if let Some(rec) = self.recs.get_mut(&key) {
+            rec.insert("follow".into(), json!(true));
+        }
+        key
     }
 
     /// A fixed rule's course judged by Binance's premium (gold's, RULE_GOLD_LIVE_JUDGE premium): "" while the index is expected to
@@ -1004,6 +1079,7 @@ pub async fn turn(me: &Me) {
         t.hold_loss_stop();
         let now = t.now();
         t.feed_upkeep(now);
+        t.follow_marks(now);
         if now - t.planned_ms >= PLAN_EVERY_MS {
             t.plan(now);
             t.planned_ms = now;
@@ -1614,4 +1690,20 @@ pub async fn read_strike(me: Me, slug: String, w: W) {
         b.rule().spec().symbol
     };
     on_index(&me, symbol, 0);
+}
+
+/// A record's mark ``before`` ms before its window's start (follow_marks), None without one.
+pub fn follow_mark(rec: Option<&Obj>, before: i64) -> Option<&Value> {
+    rec?.obj("lean")?.get("marks")?.as_array()?.iter().find(|m| m.get("before").and_then(Value::as_i64) == Some(before))
+}
+
+/// A follow record's review ("lean": its marks, the first side chosen), made empty when it has none.
+pub fn lean_of(rec: &mut Obj) -> &mut serde_json::Map<String, Value> {
+    if !matches!(rec.get("lean"), Some(Value::Object(_))) {
+        rec.insert("lean".into(), json!({}));
+    }
+    match rec.get_mut("lean") {
+        Some(Value::Object(m)) => m,
+        _ => unreachable!("lean made an object just above"),
+    }
 }

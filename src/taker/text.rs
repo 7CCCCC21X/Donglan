@@ -580,6 +580,24 @@ impl Taker {
                 }
             }
         }
+        if s.mode != "off" {
+            // (the oil break rule on Binance's premium: its windows reviewed — bought or not)
+            let mut reviewed: Vec<&Obj> = recs
+                .values()
+                .filter(|r| r.s("mode") == s.mode && r.t("follow") && r.obj("lean").is_some() && r.i("start_ms") >= now - 7 * DAY_MS)
+                .collect();
+            reviewed.sort_by_key(|r| -r.i("start_ms"));
+            reviewed.truncate(FOLLOW_REVIEW_SHOWN);
+            if !reviewed.is_empty() {
+                lines.push(format!(
+                    "原油按价差逐场（最近 {} 场，北京时间；溢价 = 标记价比指数高多少，基点）：",
+                    reviewed.len()
+                ));
+                for r in reviewed {
+                    lines.push(format!("  {}", crate::rules::follow_review(r)));
+                }
+            }
+        }
         for (mode, word) in [("on", "今天"), ("paper", "今天（只记录，没真买）")] {
             let mine: Vec<&Obj> =
                 recs.values().filter(|r| r.s("mode") == mode && day_of(r.i("start_ms")) == today && filled(r) > DUST).collect();
