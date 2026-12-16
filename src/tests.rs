@@ -7820,6 +7820,60 @@ fn trial_run(name: &str) -> (Rig, &'static str) {
 }
 
 /// A run done: (what the operator is told, the record kept — without its copy of the lines).
+/// Where two JSON values differ: a path for each ("steps[3].orders[0].queued: 1 ≠ 0"), the first ``most`` of them — what a
+/// vector test says when it fails, instead of both values whole.
+fn json_diffs(got: &Value, want: &Value, most: usize) -> Vec<String> {
+    fn cut(v: Option<&Value>) -> String {
+        let text = v.map(|v| v.to_string()).unwrap_or_else(|| "（没有）".into());
+        if text.chars().count() > 80 { format!("{}…", text.chars().take(80).collect::<String>()) } else { text }
+    }
+    fn walk(got: &Value, want: &Value, path: &str, out: &mut Vec<String>, most: usize) {
+        if out.len() >= most {
+            return;
+        }
+        match (got, want) {
+            (Value::Object(a), Value::Object(b)) => {
+                let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+                keys.sort();
+                keys.dedup();
+                for k in keys {
+                    let at = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                    match (a.get(k), b.get(k)) {
+                        (Some(x), Some(y)) => walk(x, y, &at, out, most),
+                        (x, y) if out.len() < most => out.push(format!("{at}: {} ≠ {}", cut(x), cut(y))),
+                        _ => {}
+                    }
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                if a.len() != b.len() && out.len() < most {
+                    out.push(format!("{path}: {} 项 ≠ {} 项", a.len(), b.len()));
+                }
+                for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                    walk(x, y, &format!("{path}[{i}]"), out, most);
+                }
+            }
+            (x, y) if x != y => out.push(format!("{path}: {} ≠ {}", cut(Some(x)), cut(Some(y)))),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    walk(got, want, "", &mut out, most);
+    out
+}
+
+#[test]
+fn json_diffs_name_where_two_values_differ() {
+    let got = json!({"a": 1, "steps": [{"q": 1, "x": "s"}, {"q": 0}], "only": true});
+    let want = json!({"a": 1, "steps": [{"q": 0, "x": "s"}, {"q": 0}, {"q": 2}], "missing": 3});
+    assert_eq!(
+        json_diffs(&got, &want, 10),
+        vec!["missing: （没有） ≠ 3", "only: true ≠ （没有）", "steps: 2 项 ≠ 3 项", "steps[0].q: 1 ≠ 0"]
+    );
+    assert_eq!(json_diffs(&got, &want, 2).len(), 2);
+    assert!(json_diffs(&want, &want, 10).is_empty());
+}
+
 async fn trial_done(name: &str) -> (String, Value, Rig) {
     let (r, args) = trial_run(name);
     let text = taker::trial::trial(&r.me, args).await;
@@ -8486,8 +8540,12 @@ fn the_trial_does_what_its_vector_says() {
         for case in v.arr("runs") {
             let name = case.sv("name");
             let (text, found, r) = trial_done(name).await;
-            assert_eq!(found, case["found"], "{name}: what is kept");
-            assert_eq!(json!(text.split('\n').collect::<Vec<_>>()), case["lines"], "{name}: what is told");
+            // (where they differ said in a line or two — the VM's update shows the last lines of the tests' output alone)
+            let differ = json_diffs(&found, &case["found"], 12);
+            assert!(differ.is_empty(), "{name}: what is kept differs (got ≠ want): {}", differ.join(" ; "));
+            let told = json!(text.split('\n').collect::<Vec<_>>());
+            let differ = json_diffs(&told, &case["lines"], 6);
+            assert!(differ.is_empty(), "{name}: what is told differs (got ≠ want): {}", differ.join(" ; "));
             // (what is told is made of what is kept, and of nothing else)
             assert_eq!(json!(taker::trial::trial_report(&case["found"])), case["lines"], "{name}");
             // nothing of the account in what the operator is told: no hash, no address, no order id, no token

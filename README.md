@@ -66,7 +66,7 @@ RT_IMPL=rust bash deploy/gcp/rt.sh update     # 换回 Rust 版
 
 **Python 版停在 2026-12-09**：从这天起的修改只做在 Rust 版里（上面第三条是第一处），Python 版留着当备用，不再跟着改；换回去就没有这之后的修改。
 
-**编译**：虚拟机上用 Ubuntu 官方源里的 Rust 工具链（`rustc-1.97` / `cargo-1.97`，和别的 Ubuntu 软件包一样有签名），依赖按 `Cargo.lock` 锁定的版本编译，cargo 会逐个核对每个包的 SHA-256。第一次部署要多 3～5 分钟编译，以后 `update` 只编译改动的部分；编译完先跑全部离线测试，有一个失败就不换、原来的版本继续运行。
+**编译**：虚拟机上用 Ubuntu 官方源里的 Rust 工具链（`rustc-1.97` / `cargo-1.97`，和别的 Ubuntu 软件包一样有签名），依赖按 `Cargo.lock` 锁定的版本编译，cargo 会逐个核对每个包的 SHA-256。第一次部署要多 3～5 分钟编译，以后 `update` 只编译改动的部分；编译完先跑全部离线测试：有失败就不换、原来的版本继续运行——只有一到三项没过时，先把这几项单独再跑一次，都过了就按偶发处理照常换上（两核的虚拟机忙的时候，个别测试偶尔会因为时间抖动失败），会打印“单独重跑：通过”和第一次失败的内容。
 
 ---
 
@@ -133,7 +133,7 @@ nano ruletaker.env
 bash deploy/gcp/rt.sh deploy
 ```
 
-它会：在 **asia-northeast1-b（东京）** 建一台虚拟机 `ruletaker`（`e2-standard-2`，Ubuntu 24.04，20 GB 盘）→ 上传代码 → 装 Ubuntu 官方源的 Rust 工具链、编译 → 跑全部离线测试（有一个失败就不启动）→ 把设置文件放到虚拟机的 `/etc/ruletaker/ruletaker.env`（权限 640）→ 用 systemd 启动并设成开机自启、崩溃自动重启。第一次大约 8～10 分钟（多数时间在编译）。第一次运行 `gcloud compute ssh` 会问是否生成 SSH 密钥，直接回车。
+它会：在 **asia-northeast1-b（东京）** 建一台虚拟机 `ruletaker`（`e2-standard-2`，Ubuntu 24.04，20 GB 盘）→ 上传代码 → 装 Ubuntu 官方源的 Rust 工具链、编译 → 跑全部离线测试（有失败就不启动；一到三项没过时先单独重跑一次）→ 把设置文件放到虚拟机的 `/etc/ruletaker/ruletaker.env`（权限 640）→ 用 systemd 启动并设成开机自启、崩溃自动重启。第一次大约 8～10 分钟（多数时间在编译）。第一次运行 `gcloud compute ssh` 会问是否生成 SSH 密钥，直接回车。
 
 想换机器或区域：`MACHINE=n2-standard-2 ZONE=asia-northeast1-a bash deploy/gcp/rt.sh deploy`。
 

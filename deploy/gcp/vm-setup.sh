@@ -72,10 +72,30 @@ if [ "$IMPL" = "rust" ]; then
   echo "== 离线测试 =="
   if ! out="$("$CARGO" test --release --locked -q 2>&1)"; then
     echo "$out" | tail -60
-    echo "!! 测试没通过：服务没有动（还是原来的版本在运行）" >&2
-    exit 1
+    # One to three failed: each run once more alone. Passing then, it was this busy two-core machine's timing, not the code
+    # (12-16: one passed here every time, 200 runs, and failed once there); failing again, nothing is installed.
+    failed="$(printf '%s\n' "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [A-Za-z0-9_:]+$' | sed 's/^ *//' | sort -u || true)"
+    count="$(printf '%s\n' "$failed" | grep -c . || true)"
+    again=""
+    if [ "$count" -ge 1 ] && [ "$count" -le 3 ]; then
+      again=ok
+      for name in $failed; do
+        if "$CARGO" test --release --locked -q -- --exact "$name" 2>&1 | grep -q "test result: ok. 1 passed"; then
+          echo "（$name 单独重跑：通过）"
+        else
+          echo "（$name 单独重跑：还是没通过）"
+          again=""
+        fi
+      done
+    fi
+    if [ -z "$again" ]; then
+      echo "!! 测试没通过：服务没有动（还是原来的版本在运行）" >&2
+      exit 1
+    fi
+    echo "!! 有 $count 项第一次没通过、单独重跑都通过了：按偶发处理，照常更新（上面这段请截图发给开发者）"
+  else
+    echo "$out" | grep -E "test result" | tail -1
   fi
-  echo "$out" | grep -E "test result" | tail -1
   install -m 755 "$APP/target/release/ruletaker" "$APP/bin/ruletaker.new"
   mv -f "$APP/bin/ruletaker.new" "$APP/bin/ruletaker"
   rm -f /etc/systemd/system/ruletaker.service.d/python.conf
