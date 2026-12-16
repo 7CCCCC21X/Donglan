@@ -1984,7 +1984,8 @@ fn oil_lean(r: &Rig) -> taker::Lean {
 fn the_oil_break_rule_buys_the_side_binance_s_premium_points_to() {
     run(async {
         // 400 s before the start: its seconds (RULE_OIL_SHUT_FROM_S 300) not begun — nothing bought, however good the premium
-        let (r, feed) = follow_rig(start() - 400_000, &[]).await;
+        // (RULE_LEAD_MINUTES 300: the other rules' makers' moment set — none the less this rule's)
+        let (r, feed) = follow_rig(start() - 400_000, &[("RULE_LEAD_MINUTES", "300")]).await;
         binance(&r, &feed, "60.000", "60.060");
         r.push(OIL_MID, next_book(&[("0.55", "100")], &[]));
         assert!(r.created().is_empty());
