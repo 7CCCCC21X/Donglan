@@ -2382,8 +2382,11 @@ fn the_oil_break_rule_s_guards_pass_only_on_a_side_the_premium_points_to_now() {
         binance(&r, &feed, "60.00", "60.00");
         let (live, follow) = guards("");
         assert!(live.contains("不到门槛") && follow.contains("不到门槛"), "{live} / {follow}");
-        // the premium pointing Up now, nothing chosen before: the course may buy; an order must name its side
+        // the premium pointing Up now, before any look chose it (looks held off): the course may buy — by the premium now, not
+        // by a side the window chose earlier; an order must name its side
+        r.me.borrow().track.get(&oil_slug()).unwrap().borrow_mut().look_ms = r.clock.get() + 60_000;
         binance(&r, &feed, "60.03", "60.10");
+        assert_eq!(r.me.borrow().track.get(&oil_slug()).unwrap().borrow().side(), "");
         assert_eq!(guards("up"), (String::new(), String::new()));
         assert_eq!(guards("").1, "这一场还没定买哪一边");
         assert!(guards("down").1.starts_with("现在该买涨，不是跌"), "{}", guards("down").1);
