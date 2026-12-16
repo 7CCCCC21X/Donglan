@@ -333,8 +333,12 @@ impl Taker {
         if apart > FOLLOW_PAIR_MS {
             return Err((format!("标记价和指数不是同一刻的（差 {} 秒），不按价差买", (apart + 999) / 1000), None));
         }
-        if let Some(still) = feed.still_ms(symbol, now).filter(|s| *s > FOLLOW_STILL_MS) {
-            return Err((format!("币安指数 {} 秒没动（休市里指数不动时价差说明不了结果），不买", still / 1000), None));
+        match feed.still_ms(symbol, now) {
+            None => return Err(("币安指数刚连上、还没见它动过（不动的指数按价差说明不了结果），先不买".into(), None)),
+            Some(still) if still > FOLLOW_STILL_MS => {
+                return Err((format!("币安指数 {} 秒没动（休市里指数不动时价差说明不了结果），不买", still / 1000), None));
+            }
+            Some(_) => {}
         }
         let raw = (crate::rules::dec_f64(mark) / crate::rules::dec_f64(index) - 1.0) * 1e4;
         let premium = raw - mid_bps;
@@ -451,25 +455,30 @@ impl Taker {
     }
 
     /// Why window ``slug``'s order of ``side`` (a follow rule's) does not go out now ("" while it may): the premium no longer
-    /// points to that side by RULE_OIL_SHUT_BPS.
+    /// points to that side by RULE_OIL_SHUT_BPS. No side named never passes.
     pub fn follow_guard(&self, slug: &str, side: &str, now: i64) -> String {
         let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
         let Ok(b) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
         let lean = self.lean(slug, &b, now);
-        if lean.side == side {
-            String::new()
-        } else if lean.side.is_empty() {
+        if lean.side.is_empty() {
             lean.why
+        } else if side.is_empty() {
+            "这一场还没定买哪一边".into()
+        } else if lean.side == side {
+            String::new()
         } else {
             format!("现在该买{}，不是{}", crate::rules::word_of(lean.side), crate::rules::word_of(side))
         }
     }
 
-    /// Why the rule's side is not bought in the window's course right now ("" while it may be).
+    /// Why the rule's side is not bought in the window's course right now ("" while it may be). A follow rule's: while the
+    /// premium points to no side now (Taker::lean — the window's earlier choice not gone by: it may have changed since).
     pub fn live_guard(&self, slug: &str, rule: &Rule, now: i64) -> String {
         if rule.follow {
-            let side = self.track.get(slug).map(|w| w.borrow().side()).unwrap_or("");
-            return self.follow_guard(slug, side, now);
+            let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
+            let Ok(b) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
+            let lean = self.lean(slug, &b, now);
+            return if lean.side.is_empty() { lean.why } else { String::new() };
         }
         let Some(feed) = &self.index else { return "没有币安指数行情（盘中吃单要用）".into() };
         let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
@@ -1419,6 +1428,11 @@ pub fn verify_tick(me: &Me) {
             let rule = b.rule();
             let on = if phase == "live" { t.live_cents(rule) > 0 } else { crate::rules::live_rule(&t.settings, rule) };
             if !on || !t.finished(slug, rule, phase == "live").is_empty() {
+                continue;
+            }
+            // (a follow rule's window before its start: read only in its seconds, its premium pointing to a side — hours
+            // before them its book is nothing it would buy)
+            if rule.follow && phase == "before" && !(t.follow_ahead(&b, now) && !t.lean(slug, &b, now).side.is_empty()) {
                 continue;
             }
             drop(b);

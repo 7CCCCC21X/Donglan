@@ -193,9 +193,12 @@ pub fn review_text(data: &Value, days: i64) -> String {
     if !rules.is_empty() {
         lines.push("按规则：".into());
         for r in rules {
+            // (a follow rule's rows, one a side: the side beside the name — two rows of one name otherwise)
+            let follow = crate::rules::rule_of(&r.s("rule")).is_some_and(|x| x.follow);
             lines.push(format!(
-                "· {}（{}）：{} 场，赢 {} 输 {}，盈亏 {}",
+                "· {}{}（{}）：{} 场，赢 {} 输 {}，盈亏 {}",
                 r.s("name"),
+                if follow { format!("·买{}", crate::rules::word_of(&r.s("side"))) } else { String::new() },
                 if r.s("mode") == "on" { "真实" } else { "只记录" },
                 r.i("windows"),
                 r.i("wins"),

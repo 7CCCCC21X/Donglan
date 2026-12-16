@@ -73,11 +73,13 @@ impl Taker {
     /// Whether the wallet's events are wanted now: pre-sending on (real orders) and a window within PRESEND_FEED_LEAD_MS of its
     /// pre-send seconds or PRESEND_FEED_TAIL_MS past them — or a pre-sent order whose fate the events have yet to tell.
     pub fn presend_feed_wanted(&self, now: i64) -> bool {
-        if self.presend_every().is_none() || self.settings.mode != "on" {
-            return false;
-        }
+        // (first: a pre-sent order on its way is told by them — pre-sending switched off meanwhile (RULE_PRESEND_MS 0, the bot's
+        // /set) or the mode changed, its fate is what frees its shares)
         if !self.presend_live.is_empty() {
             return true;
+        }
+        if self.presend_every().is_none() || self.settings.mode != "on" {
+            return false;
         }
         let (from, end) = (self.presend_span().0, self.presend_end());
         self.track.values().any(|w| {
@@ -432,7 +434,9 @@ impl Taker {
         let ceiling = self.presend_ceiling(shares, dense);
         let slice = if tail { self.presend_tail_slice(shares, limit).min(ceiling) } else { dense };
         let room = ceiling - f64_dec(self.recs.get(&key).map(held).unwrap_or(0.0));
-        let why = if slice > room {
+        let why = if dec_f64(slice * limit) < 1.0 {
+            "这一场的份数太少，一张预发单不到 1 美元（Predict 不收）".to_string()
+        } else if slice > room {
             if own {
                 format!("在路上的预发单已到上限（{} 张 × {} 份），等它们的结果", self.settings.presend.part, dense.normalize())
             } else {
@@ -525,8 +529,8 @@ pub fn presend_tick(me: &Me) {
     let sends = {
         let mut held_t = me.borrow_mut();
         let t = &mut *held_t;
-        if t.presend_every().is_none() {
-            return; // (RULE_PRESEND_MS is read once, at the start: off, no feed was opened, no order sent)
+        if t.presend_every().is_none() && t.presend_feed.is_none() && t.presend_live.is_empty() {
+            return; // (off — RULE_PRESEND_MS 0 —, no feed open, none on its way: nothing to send nor to hear of)
         }
         let now = t.now();
         t.take_events(now);

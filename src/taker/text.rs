@@ -379,7 +379,7 @@ impl Taker {
                 format!("未连接{}", if error.is_empty() { String::new() } else { format!("（{error}）") })
             }
         );
-        if let (Some(index), true) = (&self.index, in_course) {
+        if let (Some(index), true) = (&self.index, in_course || self.index_wanted()) {
             let e = index.error.borrow().clone();
             head += &format!(
                 "｜币安指数 {}",

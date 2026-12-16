@@ -74,7 +74,9 @@ if [ "$IMPL" = "rust" ]; then
     echo "$out" | tail -60
     # One to three failed: each run once more alone. Passing then, it was this busy two-core machine's timing, not the code
     # (12-16: one passed here every time, 200 runs, and failed once there); failing again, nothing is installed.
-    failed="$(printf '%s\n' "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [A-Za-z0-9_:]+$' | sed 's/^ *//' | sort -u || true)"
+    # (the names under the last "failures:" before a "test result" line: the first "failures:" heads the failed tests' own
+    # output, whose indented lines are no names)
+    failed="$(printf '%s\n' "$out" | awk '/^failures:$/ { n = 0; on = 1; next } /^test result/ { for (i = 1; i <= n; i++) print names[i]; on = 0; n = 0 } on && /^    [A-Za-z0-9_:]+$/ { names[++n] = $1 }' | sort -u || true)"
     count="$(printf '%s\n' "$failed" | grep -c . || true)"
     again=""
     if [ "$count" -ge 1 ] && [ "$count" -le 3 ]; then

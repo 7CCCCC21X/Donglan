@@ -136,19 +136,32 @@ impl IndexFeed {
         *self.index_ms.borrow().get(&symbol.to_uppercase()).unwrap_or(&0)
     }
 
-    /// How long the index has stood still at ``now_ms`` (ms); None before any index.
+    /// How long the index has stood still at ``now_ms`` (ms); None before it was seen to move once (its first value is no move:
+    /// one taken just after a start may be one that stands still).
     pub fn still_ms(&self, symbol: &str, now_ms: i64) -> Option<i64> {
         self.moved_ms.borrow().get(&symbol.to_uppercase()).map(|at| (now_ms - at).max(0))
     }
 
-    /// A mark price (pushed, or read) at its own time: taken when newer than the one held.
-    pub fn push_mark(&self, symbol: &str, mark: Decimal, at_ms: i64) {
+    /// A mark price (pushed, or read) at its own time: taken when newer than the one held; true when it moved (a premium a
+    /// look judges on changed with it).
+    pub fn push_mark(&self, symbol: &str, mark: Decimal, at_ms: i64) -> bool {
         let symbol = symbol.to_uppercase();
         let mut marks = self.marks.borrow_mut();
-        if mark <= Decimal::ZERO || marks.get(&symbol).is_some_and(|(_, held)| *held >= at_ms) {
-            return;
+        let held = marks.get(&symbol).copied();
+        if mark <= Decimal::ZERO || held.is_some_and(|(_, at)| at >= at_ms) {
+            return false;
         }
         marks.insert(symbol, (mark, at_ms));
+        held.map(|(m, _)| m) != Some(mark)
+    }
+
+    /// A pushed or read pair: the mark price first (one that moved alone wakes the looks as an index that moved does — a
+    /// premium changed), then the index.
+    fn push_pair(&self, symbol: &str, index: Decimal, mark: Option<Decimal>, at_ms: i64, now_ms: i64) {
+        let marked = mark.is_some_and(|m| self.push_mark(symbol, m, at_ms));
+        if !self.push_index(symbol, index, at_ms, now_ms) && marked {
+            self.told(&symbol.to_uppercase(), at_ms);
+        }
     }
 
     /// The start line of the window starting at ``start_ms``: the close of the index's 1-minute candle ending there.
@@ -162,12 +175,15 @@ impl IndexFeed {
         if at_ms <= *self.index_ms.borrow().get(&symbol).unwrap_or(&0) || price <= Decimal::ZERO {
             return false;
         }
-        let moved = self.prices.borrow().get(&symbol) != Some(&price);
+        let before = self.prices.borrow().get(&symbol).copied();
+        let moved = before != Some(price);
         self.index_ms.borrow_mut().insert(symbol.clone(), at_ms);
         self.prices.borrow_mut().insert(symbol.clone(), price);
         self.priced_ms.borrow_mut().insert(symbol.clone(), now_ms.min(at_ms));
         if moved {
-            self.moved_ms.borrow_mut().insert(symbol.clone(), now_ms.min(at_ms));
+            if before.is_some() {
+                self.moved_ms.borrow_mut().insert(symbol.clone(), now_ms.min(at_ms));
+            }
             self.told(&symbol, at_ms);
         }
         moved
@@ -263,10 +279,7 @@ impl IndexFeed {
         let at = data.get("time").map(as_i64).filter(|t| *t != 0).unwrap_or(now);
         self.reads.set(self.reads.get() + 1);
         let price = data.get("indexPrice").and_then(dec_of).ok_or_else(|| RemoteError::new("币安指数应答没有 indexPrice"))?;
-        if let Some(mark) = data.get("markPrice").and_then(dec_of) {
-            self.push_mark(symbol, mark, at); // (before the index: one that moved wakes the looks, the mark beside it in hand)
-        }
-        self.push_index(symbol, price, at, now);
+        self.push_pair(symbol, price, data.get("markPrice").and_then(dec_of), at, now);
         Ok(())
     }
 
@@ -371,10 +384,7 @@ impl IndexFeed {
             return;
         };
         self.pushes.set(self.pushes.get() + 1);
-        if let Some(mark) = data.get("p").and_then(dec_of) {
-            self.push_mark(&symbol, mark, at); // (before the index: one that moved wakes the looks, the mark beside it in hand)
-        }
-        self.push_index(&symbol, price, at, now_ms());
+        self.push_pair(&symbol, price, data.get("p").and_then(dec_of), at, now_ms());
     }
 }
 
@@ -404,20 +414,27 @@ mod tests {
         let push = |i: &str, p: &str, at: i64| {
             f.take(&format!(r#"{{"stream":"x","data":{{"e":"markPriceUpdate","s":"CLUSDT","i":"{i}","p":"{p}","E":{at}}}}}"#))
         };
+        let woken = Rc::new(Cell::new(0));
+        let count = woken.clone();
+        *f.on_change.borrow_mut() = Some(Rc::new(move |_: &str, _: i64| count.set(count.get() + 1)));
         assert_eq!((f.mark("CLUSDT"), f.still_ms("CLUSDT", now)), (None, None));
         push("60.00", "60.06", now - 2_000);
         assert_eq!(f.mark("CLUSDT"), Some((d("60.06"), now - 2_000)));
-        assert_eq!((f.index_at("CLUSDT"), f.still_ms("CLUSDT", now)), (now - 2_000, Some(2_000)));
-        // the same index a second on: no move — the still time runs on from the change; the mark taken all the same
+        // (its first index is no move — one taken just after a start may be one standing still —, the looks woken all the same)
+        assert_eq!((f.index_at("CLUSDT"), f.still_ms("CLUSDT", now), woken.get()), (now - 2_000, None, 1));
+        // the same index a second on, the mark price moved: no move of the index — the looks woken (the premium changed)
         push("60.00", "60.05", now - 1_000);
         assert_eq!(f.mark("CLUSDT"), Some((d("60.05"), now - 1_000)));
-        assert_eq!(f.still_ms("CLUSDT", now), Some(2_000));
-        // a mark older than the one held is not taken; a moved index restarts the still time (this machine's clock, never past
+        assert_eq!((f.still_ms("CLUSDT", now), woken.get()), (None, 2));
+        // neither moved: nothing woken
+        push("60.00", "60.05", now - 900);
+        assert_eq!(woken.get(), 2);
+        // a mark older than the one held is not taken; a moved index starts the still time (this machine's clock, never past
         // the index's own)
         f.push_mark("CLUSDT", d("61"), now - 5_000);
         assert_eq!(f.mark("CLUSDT").unwrap().0, d("60.05"));
         push("60.01", "60.07", now - 500);
-        assert_eq!(f.still_ms("CLUSDT", now), Some(500));
+        assert_eq!((f.still_ms("CLUSDT", now), woken.get()), (Some(500), 3));
         // over REST (premiumIndex) the mark comes as markPrice beside indexPrice
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {

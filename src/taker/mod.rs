@@ -199,7 +199,7 @@ pub const ALLOWANCE_LONG_MS: i64 = 3_600_000;
 /// The last check's refusals whose window is looked at again at once (HELD_BACK_MAX times in a row at the most) rather than
 /// REJECT_PAUSE_MS on: nothing wrong with the window — settings changed under the order, the course's guard, the order's
 /// signed expiry come too near on its way (signed again at the next look), the taker busy at that instant.
-pub const RECHECKED: [&str; 4] = ["规则吃单的设置刚改过", "盘中：", "距订单签的到期时间不足", "内部状态正忙"];
+pub const RECHECKED: [&str; 5] = ["规则吃单的设置刚改过", "盘中：", "按价差：", "距订单签的到期时间不足", "内部状态正忙"];
 pub const HELD_BACK_MAX: i64 = 3;
 pub const CONFLICT_GRACE_MS: i64 = 90_000;
 pub const CONFLICT_MISSES: i64 = 6;

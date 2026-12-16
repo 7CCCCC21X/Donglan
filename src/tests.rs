@@ -1955,6 +1955,10 @@ async fn follow_rig(clock_ms: i64, pairs: &[(&str, &str)]) -> (Rig, Rc<crate::in
 fn binance(r: &Rig, feed: &crate::index::IndexFeed, index: &str, mark: &str) {
     r.advance(100);
     let now = r.clock.get();
+    if feed.price("CLUSDT").is_none() {
+        // (the feed's first index is no move: one a second before, a hair off — as Binance's pushes come)
+        feed.push_index("CLUSDT", dec(index) - dec("0.001"), now - 1_100, now - 1_000);
+    }
     feed.push_mark("CLUSDT", dec(mark), now - 100);
     feed.push_index("CLUSDT", dec(index), now - 100, now);
 }
@@ -1990,6 +1994,25 @@ fn the_oil_break_rule_buys_the_side_binance_s_premium_points_to() {
         r.push(OIL_MID, next_book(&[("0.55", "100")], &[]));
         assert!(r.created().is_empty());
         assert!(oil_word(&r).contains("开场前 300 秒起才按币安价差看"), "{}", oil_word(&r));
+        // (looked at: the next look by its pace, not at every turn; no read beside the pushes this early — its book is nothing
+        // it would buy hours before its seconds)
+        assert_eq!(r.me.borrow().track.get(&oil_slug()).unwrap().borrow().look_ms, r.clock.get());
+        let earlier = r.me.borrow_mut().verifying.take();
+        if let Some(task) = earlier {
+            let _ = task.await;
+        }
+        {
+            let mut t = r.me.borrow_mut();
+            t.fast = true;
+            t.verify_at = -1e9; // (not held by the reads' own pace, nor any window's)
+            for w in t.track.values() {
+                w.borrow_mut().rest_at = Some(-1e9);
+            }
+        }
+        flow::verify_tick(&r.me);
+        assert!(r.me.borrow().verifying.is_none(), "an oil window's book read hours before its seconds");
+        r.me.borrow_mut().fast = false;
+        assert!(r.me.borrow().status().contains("｜币安指数 "), "{}", r.me.borrow().status());
         {
             let t = r.me.borrow();
             let w = t.track.get(&oil_slug()).unwrap().borrow();
@@ -2138,12 +2161,15 @@ fn the_oil_break_rule_stands_down_on_a_stale_or_a_still_index() {
         let (r, feed) = follow_rig(start() - 120_000, &[]).await;
         assert_eq!(oil_lean(&r).why, "还没有币安实时指数");
         let now = r.clock.get();
-        feed.push_index("CLUSDT", dec("60.00"), now - 100, now);
+        feed.push_index("CLUSDT", dec("60.01"), now - 1_100, now - 1_000);
         assert_eq!(oil_lean(&r).why, "还没有币安标记价");
         // the mark price of another moment than the index
-        feed.push_mark("CLUSDT", dec("60.06"), now - 3_200);
+        feed.push_mark("CLUSDT", dec("60.06"), now - 4_300);
         assert!(oil_lean(&r).why.starts_with("标记价和指数不是同一刻的"), "{}", oil_lean(&r).why);
-        feed.push_mark("CLUSDT", dec("60.06"), now - 100);
+        // the index's first value is no move: one taken just after a start may be one standing still
+        feed.push_mark("CLUSDT", dec("60.06"), now - 1_100);
+        assert!(oil_lean(&r).why.starts_with("币安指数刚连上、还没见它动过"), "{}", oil_lean(&r).why);
+        feed.push_index("CLUSDT", dec("60.00"), now - 100, now);
         assert_eq!(oil_lean(&r).side, "up");
         // nothing from Binance for 6 seconds
         r.advance(6_000);
@@ -2214,6 +2240,9 @@ fn the_oil_break_rule_reviews_each_window_bought_or_not() {
         // (once: a later look on a cheaper book leaves the first choice as it was)
         r.push(OIL_MID, next_book(&[("0.63", "100")], &[]));
         assert_eq!(oil_rec(&r, "on").obj("lean").unwrap().obj("chose").unwrap().f("best"), 0.62);
+        // the premium back between the thresholds, nothing bought on the side chosen: that side is no longer the window's
+        binance(&r, &feed, "60.002", "60.020");
+        assert_eq!(r.me.borrow().track.get(&oil_slug()).unwrap().borrow().side(), "");
         // the 15 s mark missed by more than FOLLOW_MARK_LATE_MS is not taken late
         r.clock.set(start() - 15_000 + taker::FOLLOW_MARK_LATE_MS + 1_000);
         binance(&r, &feed, "60.002", "60.062");
@@ -2338,6 +2367,86 @@ fn an_oil_window_s_recording_says_the_side_the_premium_chose() {
 }
 
 #[test]
+fn the_oil_break_rule_s_guards_pass_only_on_a_side_the_premium_points_to_now() {
+    run(async {
+        let (r, feed) =
+            follow_rig(start() + 120_000, &[("RULE_OIL_SHUT_LIVE_CENTS", "80"), ("RULE_OIL_SHUT_CENTS", "0")]).await;
+        feed.candles.borrow_mut().insert(("CLUSDT".into(), start() - 60_000), dec("60.00"));
+        let rule = crate::rules::rule_of("oil_shut").unwrap();
+        let guards = |side: &str| {
+            let t = r.me.borrow();
+            let now = t.now();
+            (t.live_guard(&oil_slug(), rule, now), t.follow_guard(&oil_slug(), side, now))
+        };
+        // no side chosen, the premium in its dead zone: neither passes (no side is no match for none)
+        binance(&r, &feed, "60.00", "60.00");
+        let (live, follow) = guards("");
+        assert!(live.contains("不到门槛") && follow.contains("不到门槛"), "{live} / {follow}");
+        // the premium pointing Up now, nothing chosen before: the course may buy; an order must name its side
+        binance(&r, &feed, "60.03", "60.10");
+        assert_eq!(guards("up"), (String::new(), String::new()));
+        assert_eq!(guards("").1, "这一场还没定买哪一边");
+        assert!(guards("down").1.starts_with("现在该买涨，不是跌"), "{}", guards("down").1);
+    });
+    // (an order held back at the last moment by the premium is looked at again at once — not paused as a refusal)
+    assert!(taker::RECHECKED.iter().any(|p| "按价差：溢价 +1.0 基点，预期领先 1.4 基点，不到门槛 5 基点，不买".starts_with(p)));
+}
+
+#[test]
+fn a_move_of_binance_s_mark_price_alone_wakes_the_oil_break_rule() {
+    run(async {
+        let (r, feed) = follow_rig(start() - 120_000, &[]).await;
+        binance(&r, &feed, "60.000", "60.018"); // (+3: 4 from where it stands still, under 5)
+        r.push(OIL_MID, next_book(&[("0.55", "100")], &[]));
+        assert!(r.created().is_empty());
+        // a second on, as Binance pushes it: the index the same, the mark price up — the premium over the threshold
+        r.advance(1_000);
+        let at = r.clock.get() - 100;
+        feed.take(&format!(r#"{{"stream":"x","data":{{"e":"markPriceUpdate","s":"CLUSDT","i":"60.000","p":"60.0262","E":{at}}}}}"#));
+        assert_eq!(r.created().len(), 1, "{}", oil_word(&r));
+    });
+}
+
+#[test]
+fn a_pre_sent_order_s_fate_is_heard_after_pre_sending_was_switched_off() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        assert_eq!(r.me.borrow().presend_live.len(), 1);
+        // switched off with it on its way (the bot's /set RULE_PRESEND_MS 0): its fate still heard — its shares freed by it
+        r.me.borrow_mut().settings.presend.ms = 0.0;
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        assert!(r.me.borrow().presend_live.is_empty());
+        assert_eq!(r.created().len(), 1, "none more sent");
+    });
+}
+
+#[test]
+fn switching_pre_sending_off_keeps_the_wallet_s_events_while_a_pre_sent_order_is_out() {
+    let r = rig(start(), &[("RULE_PRESEND_MS", "50")]);
+    let mut t = r.me.borrow_mut();
+    let now = t.now();
+    t.settings.presend.ms = 0.0; // (the bot's /set RULE_PRESEND_MS 0)
+    assert!(!t.presend_feed_wanted(now));
+    t.presend_live.insert("0xab".into(), slug_of(start()));
+    assert!(t.presend_feed_wanted(now), "its fate is still to be told");
+}
+
+#[test]
+fn a_sparse_pre_sent_order_under_predict_s_dollar_is_not_sent() {
+    run(async {
+        // one share a window at 58¢: the sparse slice cut to it is $0.58
+        let pairs = [("RULE_GOLD_SHARES", "1"), ("RULE_PRESEND_TAIL_S", "20"), ("RULE_PRESEND_TAIL_SHARES", "5")];
+        let r = presend_rig(10_600, &pairs).await;
+        presend_turn(&r).await;
+        assert!(r.created().is_empty(), "{}", r.word());
+        assert!(r.word().contains("一张预发单不到 1 美元"), "{}", r.word());
+    });
+}
+
+#[test]
 fn the_review_shows_the_oil_break_rule_s_sides_apart() {
     use crate::config::RuleSettings;
     let settings =
@@ -2358,6 +2467,8 @@ fn the_review_shows_the_oil_break_rule_s_sides_apart() {
     let sides: Vec<(&str, i64, f64)> =
         rows.iter().map(|x| (x["side"].as_str().unwrap(), x["windows"].as_i64().unwrap(), x["pnl"].as_f64().unwrap())).collect();
     assert_eq!(sides, vec![("up", 1, 4.4), ("down", 1, -6.0)]);
+    let text = crate::taker::control::review_text(&got, 30);
+    assert!(text.contains("· 原油休市 4 档·买涨（真实）：1 场，赢 1 输 0") && text.contains("· 原油休市 4 档·买跌（真实）：1 场"), "{text}");
     let names: Vec<String> = got["races"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
     assert_eq!(names, ["原油休市 4 档·按价差买跌", "原油休市 4 档·按价差买涨"]);
     // with no window bought, a rule that may buy shows both sides
@@ -2424,6 +2535,9 @@ fn gold_premium_rig(clock_ms: i64, pairs: &[(&str, &str)]) -> (Rig, Rc<crate::in
 fn gold_binance(r: &Rig, feed: &crate::index::IndexFeed, index: &str, mark: &str) {
     r.advance(100);
     let now = r.clock.get();
+    if feed.price("XAUUSDT").is_none() {
+        feed.push_index("XAUUSDT", dec(index) - dec("0.01"), now - 1_100, now - 1_000); // (as binance(): a first index)
+    }
     feed.push_mark("XAUUSDT", dec(mark), now - 100);
     feed.push_index("XAUUSDT", dec(index), now - 100, now);
 }

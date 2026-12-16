@@ -527,12 +527,17 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let mut b = w.borrow_mut();
         if !course && now < t.follow_from(&b) {
             b.word = format!("开场前 {} 秒起才按币安价差看", g(t.settings.follow.from_s));
+            b.look_ms = now; // (looked at: the next due by the window's pace, not at every turn)
             return Ok(());
         }
         let lean = t.lean(slug, &b, now);
         b.lean = lean.premium.map(|p| (p, lean.edge));
         if lean.side.is_empty() {
             b.word = format!("{}{}", if course { "盘中：" } else { "" }, lean.why);
+            b.look_ms = now;
+            if t.follow_held(slug).is_none() {
+                b.chosen = ""; // (the side it pointed to before is no longer what it says: none bought on it, none kept)
+            }
             return Ok(());
         }
         if b.chosen != lean.side {
