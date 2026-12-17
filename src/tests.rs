@@ -10138,6 +10138,24 @@ fn a_gold_break_window_at_0_of_its_own_is_neither_followed_nor_bought_before_its
     // gold off: none of them
     let off = crate::config::RuleSettings::parse(&env_of(&[("RULE_GOLD", "off"), ("RULE_GOLD_SHUT_1715_CENTS", "60")]), None).unwrap();
     assert!(!live_rule_at(&off, rule, start() + quarter));
+    // followed for its course, before its start: said to be that window alone, not the rule
+    run(async {
+        let (r, _feed) = live_rig(start() - 60_000);
+        r.me.borrow_mut().settings.shut_each[0] = Some(0);
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+            t.planned_ms = now;
+        }
+        r.api.list(MID, &slug_of(start()), "OPEN");
+        flow::turn(&r.me).await;
+        assert_eq!(r.word(), taker::WINDOW_OFF_WORD);
+        // the rule off as a whole: said so
+        r.me.borrow_mut().settings.shut_each[0] = None;
+        r.me.borrow_mut().settings.markets.remove("gold");
+        assert_eq!(taker::off_word(&r.me.borrow().settings, rule_of("gold_shut").unwrap()), taker::RULE_OFF_WORD);
+    });
     // a window at 0 of its own in its course: its first minute held to its price before the start — nothing then, where the
     // rule's own 58¢ buys
     for (own, bought) in [(None, 1), (Some(0), 0)] {
@@ -10165,6 +10183,12 @@ fn a_pre_sent_order_goes_out_at_its_window_s_own_price() {
         assert_eq!(r.created().len(), 1, "{}", r.word());
         assert_eq!(r.created()[0]["data"].sv("pricePerShare"), (52 * 10u128.pow(16)).to_string());
         assert!(r.word().contains("≤52¢"), "{}", r.word());
+        // set to 0 of its own while it pre-sends: no more go out — that window alone said to be off
+        r.me.borrow_mut().settings.shut_each[0] = Some(0);
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert_eq!(r.word(), taker::WINDOW_OFF_WORD);
     });
 }
 

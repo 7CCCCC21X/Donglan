@@ -69,6 +69,13 @@ pub const INDEX_FRESH_MS: i64 = 1_500;
 pub const STOP_MS: i64 = 15_000;
 /// What a window of a rule switched off says (its market's switch off, or its price 0), and an order of its refused.
 pub const RULE_OFF_WORD: &str = "这条规则现在没开（市场开关关了，或价格是 0）";
+/// A 黄金休市 4 档 window set to 0 of its own (RULE_GOLD_SHUT_17xx_CENTS), the rule buying before others.
+pub const WINDOW_OFF_WORD: &str = "这一场单独设了 0：开场前不买";
+
+/// Why window ``start_ms`` of ``rule`` is not bought before its start: the rule off, or that window alone.
+pub fn off_word(settings: &crate::config::RuleSettings, rule: &crate::rules::Rule) -> &'static str {
+    if crate::rules::live_rule(settings, rule) { WINDOW_OFF_WORD } else { RULE_OFF_WORD }
+}
 pub const RULE_OFF: &str = "这条规则现在没开（市场开关关了，或价格是 0），这张单不发了";
 pub const EXPIRY_BEFORE_S: i64 = 5;
 /// Predict takes no order signed to expire sooner than this after it arrives ("expiry is too soon (minimum 2 minutes from

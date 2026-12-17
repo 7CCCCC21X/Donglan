@@ -435,7 +435,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
         }
         if !course && !crate::rules::live_rule_at(&t.settings, rule, b.start) {
-            b.word = super::RULE_OFF_WORD.into();
+            b.word = super::off_word(&t.settings, rule).into();
             return Ok(());
         }
         let mut cents = if course { t.live_cents(rule) } else { t.settings.price_at(rule.key, b.start) };

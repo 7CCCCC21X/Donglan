@@ -414,7 +414,7 @@ impl Taker {
         let cents = self.settings.price_at(rule.key, b.start);
         if !crate::rules::live_rule_at(&self.settings, rule, b.start) {
             drop(b);
-            w.borrow_mut().word = super::RULE_OFF_WORD.into();
+            w.borrow_mut().word = super::off_word(&self.settings, rule).into();
             return None;
         }
         // (RULE_PRESEND_SHARES: the window full by its fills — the pre-sent orders on their way may hold more than its shares)
