@@ -92,6 +92,9 @@ impl Taker {
         r.insert("market_id".into(), json!(w.mid().unwrap_or_default()));
         r.insert("index_set".into(), json!(index_set));
         r.insert("cents".into(), json!(self.settings.price_at(rule.key, w.start)));
+        if rule.momentum {
+            r.insert("hedge".into(), json!(true));
+        }
         r.insert("orders".into(), json!([]));
         r.insert("created_ms".into(), json!(self.now()));
         r.insert("result".into(), json!(""));
@@ -126,8 +129,8 @@ impl Taker {
     }
 
     pub fn observe(&self, w: &mut Win, rule: &Rule, now: i64) -> bool {
-        // (a follow rule has no makers' ladder to watch: its side is Binance's premium's, near the start)
-        if rule.follow {
+        // (a follow rule has no makers' ladder to watch: its side is Binance's premium's, near the start — nor a momentum rule)
+        if rule.follow || rule.momentum {
             return false;
         }
         let Some(seen) = &w.seen else { return false };
@@ -189,7 +192,12 @@ impl Taker {
 
     pub fn save_watch(&mut self, slug: &str, w: &Win, rule: &Rule) {
         let Some(seen) = &w.seen else { return };
-        if w.market.is_none() || self.settings.mode == "off" || self.settings.price_at(rule.key, w.start) <= 0 || rule.follow {
+        if w.market.is_none()
+            || self.settings.mode == "off"
+            || self.settings.price_at(rule.key, w.start) <= 0
+            || rule.follow
+            || rule.momentum
+        {
             return;
         }
         let mut rec = self.record(slug, None).cloned().unwrap_or_else(|| self.new_record(slug, w, rule, 0, None));
@@ -210,6 +218,7 @@ impl Taker {
             || self.settings.mode == "off"
             || self.settings.price_at(rule.key, w.start) <= 0
             || rule.follow
+            || rule.momentum
         {
             return;
         }
@@ -344,14 +353,18 @@ pub fn presign(t: &mut Taker, now: i64) {
         }
         let rule = b.rule();
         let limit = Decimal::from(t.settings.price_at(rule.key, b.start)) / Decimal::from(100);
-        if rule.follow || !crate::rules::live_rule_at(&t.settings, rule, b.start) || !t.finished(&slug, rule, false).is_empty() {
+        if rule.follow
+            || rule.momentum
+            || !crate::rules::live_rule_at(&t.settings, rule, b.start)
+            || !t.finished(&slug, rule, false).is_empty()
+        {
             continue;
         }
         let rec = t.record(&slug, Some("on"));
         if rec.map(|r| open_orders(r).iter().filter(|o| !o.t("presend")).count()).unwrap_or(0) >= MAX_OPEN_ORDERS {
             continue;
         }
-        let room = Decimal::from(t.settings.shares_of(rule.market)) - f64_dec(rec.map(held).unwrap_or(0.0));
+        let room = Decimal::from(t.settings.shares_for(rule)) - f64_dec(rec.map(held).unwrap_or(0.0));
         let count = rec.filter(|r| r.s("mode") == "on").map(own_count).unwrap_or(0);
         let take = t.clamp(room, limit, now);
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
@@ -407,11 +420,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if phase.is_empty() {
             if t.over(&w.borrow(), now) {
                 t.track.shift_remove(slug);
-                if let Some(mid) = w.borrow().mid() {
-                    t.by_market.remove(&mid);
-                    if let Some(recorder) = &t.recorder {
-                        recorder.forget(&mid);
-                    }
+                let mid = w.borrow().mid();
+                if let Some(mid) = mid {
+                    t.let_go_market(&mid);
                 }
             } else {
                 w.borrow_mut().word = "开场前后这几秒不下单（等这一场的起点价）".into();
@@ -425,8 +436,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.look_wall = now_ms();
         b.fresh = false;
         let indexed = std::mem::take(&mut b.indexed);
-        // (an index push's look: in the course, and a follow rule's before its start — its side moves with the index there too)
-        b.index_wall = if (course || rule.follow) && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
+        // (an index push's look: in the course, and a follow or momentum rule's before its start — the index decides there too)
+        b.index_wall =
+            if (course || rule.follow || rule.momentum) && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
         if let Some(mid) = b.mid() {
             b.fresh = t.stream.changed.borrow().contains(&mid) && indexed == 0;
             t.stream.changed.borrow_mut().remove(&mid);
@@ -439,7 +451,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             return Ok(());
         }
         let mut cents = if course { t.live_cents(rule) } else { t.settings.price_at(rule.key, b.start) };
-        let early = course && now - b.start < LIVE_FULL_MS;
+        // (a momentum rule's seconds in the course are the first minute's: its own price there, not held to the one before)
+        let early = course && now - b.start < LIVE_FULL_MS && !rule.momentum;
         if early {
             cents = cents.min(t.settings.price_at(rule.key, b.start));
         }
@@ -482,7 +495,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
     // -- the market, as Predict lists it --
     if w.borrow().market.is_none() {
         let now = me.borrow().now();
-        let Some(market) = api.category_market(slug).await? else {
+        let Some(market) = api.category_market(crate::rules::market_slug(slug)).await? else {
             w.borrow_mut().word = "还没发布".into();
             return Ok(());
         };
@@ -544,6 +557,18 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if b.chosen != lean.side {
             b.chosen = lean.side;
             t.record_window(slug, &b); // (its recording's window line says the side from here on: the replay looks at that one)
+        }
+    }
+    // -- a momentum rule's window: bought only once the quarter before it went its way, in its seconds around the start --
+    if rule.momentum {
+        let t = me.borrow();
+        let now = t.now();
+        let mut b = w.borrow_mut();
+        let why = t.hedge_why(&b, now);
+        if !why.is_empty() {
+            b.word = format!("{}{}", if course { "盘中：" } else { "" }, why);
+            b.look_ms = now; // (looked at: the next due by the window's pace, not at every turn)
+            return Ok(());
         }
     }
     // -- the book --
@@ -707,7 +732,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             );
             return Ok(());
         }
-        let size = t.settings.shares_of(rule.market);
+        let size = t.settings.shares_for(rule);
         let rec = t.record(slug, None);
         let room = Decimal::from(size) - f64_dec(rec.map(held).unwrap_or(0.0));
         let mut take = there.min(room);
@@ -848,7 +873,7 @@ pub async fn place(
         }
         let key = rid(slug, "on");
         let (bought, count) = t.recs.get(&key).map(|r| (held(r), own_count(r))).unwrap_or((0.0, 0));
-        let room = Decimal::from(t.settings.shares_of(rule.market)) - f64_dec(bought);
+        let room = Decimal::from(t.settings.shares_for(rule)) - f64_dec(bought);
         let take = t.clamp(take.min(room), limit, now);
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
             return Ok(());

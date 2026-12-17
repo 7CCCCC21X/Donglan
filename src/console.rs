@@ -117,6 +117,33 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "开场后也吃：币安指数比这一场的起点高 0.005% 以上（涨已经领先）时才买；开场后第 1 分钟最高按盘前的价格；和盘前共用每场份数。建议不超过 80¢",
                 ),
                 f(
+                    "RULE_GOLD_HEDGE_CENTS",
+                    "休市跌后买跌：开场前不高于",
+                    "number",
+                    json!(["0", "50", "55", "58"]),
+                    "¢",
+                    "不做",
+                    "北京冬令时 06:15、06:30、06:45 这三场（夏令时早一小时）：上一个 15 分钟跌了，这一场就买跌。开场前 60 秒起看，指数比上一个 15 分钟的起点低 0.5 基点以上才买，到开场前 15 秒。2026-05～11 上一场收跌后这一场跌 72%（43 场），12 月 5/8。和“休市 4 档”买的涨分开记，同一场可以两边都有",
+                ),
+                f(
+                    "RULE_GOLD_HEDGE_LIVE_CENTS",
+                    "休市跌后买跌·盘中：不高于",
+                    "number",
+                    json!(["0", "50", "55", "60"]),
+                    "¢",
+                    "盘中不做",
+                    "开场后 3～60 秒接着买：上一个 15 分钟正式收跌、指数没比这一场起点高 0.5 基点以上才买（第 1 分钟就按这个价，不受开场前价格限制）",
+                ),
+                f(
+                    "RULE_GOLD_HEDGE_SHARES",
+                    "休市跌后买跌：每场最多份数",
+                    "number",
+                    json!(["0", "50", "100", "150", "300"]),
+                    "份",
+                    "同“每场最多买多少份”",
+                    "0～100000：这条规则每场最多买多少份（开场前、盘中合计）；0 = 和上面黄金的“每场最多买多少份”一样",
+                ),
+                f(
                     "RULE_GOLD_OPEN_CENTS",
                     "开盘第一档：买跌不高于",
                     "number",
@@ -507,6 +534,7 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_GOLD".into(), if settings.on("gold") { "on" } else { "off" }.into());
     out.insert("RULE_OIL".into(), if settings.on("oil") { "on" } else { "off" }.into());
     out.insert("RULE_GOLD_SHARES".into(), settings.shares_of("gold").to_string());
+    out.insert("RULE_GOLD_HEDGE_SHARES".into(), settings.hedge_shares.to_string());
     out.insert("RULE_OIL_SHARES".into(), settings.shares_of("oil").to_string());
     out.insert("RULE_MAX_DAY_USD".into(), g(settings.max_day_usd));
     out.insert("RULE_MAX_DAILY_LOSS_USD".into(), g(cap));

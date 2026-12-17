@@ -18,7 +18,7 @@ fn cme_days(e: &Env) -> Result<(BTreeSet<Date>, BTreeSet<Date>), String> {
     Ok((days("CME_EARLY_DAYS", DEFAULT_CME_EARLY)?, days("CME_CLOSED_DAYS", DEFAULT_CME_CLOSED)?))
 }
 
-pub const RULE_SETTING_KEYS: [(&str, &str); 8] = [
+pub const RULE_SETTING_KEYS: [(&str, &str); 9] = [
     ("gold_shut", "RULE_GOLD_SHUT_CENTS"),
     ("gold_open", "RULE_GOLD_OPEN_CENTS"),
     ("gold_0515", "RULE_GOLD_0515_CENTS"),
@@ -27,8 +27,9 @@ pub const RULE_SETTING_KEYS: [(&str, &str); 8] = [
     ("oil_shut", "RULE_OIL_SHUT_CENTS"),
     ("oil_open", "RULE_OIL_OPEN_CENTS"),
     ("oil_0045", "RULE_OIL_0045_CENTS"),
+    ("gold_hedge", "RULE_GOLD_HEDGE_CENTS"),
 ];
-pub const RULE_DEFAULT_CENTS: [(&str, i64); 8] = [
+pub const RULE_DEFAULT_CENTS: [(&str, i64); 9] = [
     ("gold_shut", 58),
     ("gold_open", 50),
     ("gold_0515", 58),
@@ -37,6 +38,7 @@ pub const RULE_DEFAULT_CENTS: [(&str, i64); 8] = [
     ("oil_shut", 0),
     ("oil_open", 50),
     ("oil_0045", 0),
+    ("gold_hedge", 0),
 ];
 /// 黄金休市 4 档's windows' own prices before their start (¢): New York 17:00, 17:15, 17:30, 17:45 — Beijing 06:00 … 06:45 in
 /// winter, 05:00 … 05:45 in summer. Unset: RULE_GOLD_SHUT_CENTS's; 0: that window is not bought before its start (its course as
@@ -52,10 +54,11 @@ pub fn shut_slot(start_ms: i64) -> Option<usize> {
 
 pub const RULE_MARKET_KEYS: [(&str, &str, &str); 2] =
     [("gold", "RULE_GOLD", "RULE_GOLD_SHARES"), ("oil", "RULE_OIL", "RULE_OIL_SHARES")];
-pub const RULE_LIVE_KEYS: [(&str, &str); 3] = [
+pub const RULE_LIVE_KEYS: [(&str, &str); 4] = [
     ("gold_shut", "RULE_GOLD_SHUT_LIVE_CENTS"),
     ("gold_open", "RULE_GOLD_OPEN_LIVE_CENTS"),
     ("oil_shut", "RULE_OIL_SHUT_LIVE_CENTS"),
+    ("gold_hedge", "RULE_GOLD_HEDGE_LIVE_CENTS"),
 ];
 pub const RULE_FAST_DEFAULT: &str = "01:00-07:00";
 
@@ -353,6 +356,8 @@ pub struct RuleSettings {
     pub gold_live: GoldLive,
     /// 黄金休市 4 档's windows' own prices (SHUT_EACH_KEYS), None: the rule's
     pub shut_each: [Option<i64>; 4],
+    /// RULE_GOLD_HEDGE_SHARES: 黄金休市跌后买跌's shares a window (0: RULE_GOLD_SHARES)
+    pub hedge_shares: i64,
 }
 
 impl Default for RuleSettings {
@@ -370,6 +375,7 @@ impl Default for RuleSettings {
             follow: Follow::default(),
             gold_live: GoldLive::default(),
             shut_each: [None; 4],
+            hedge_shares: 0,
         }
     }
 }
@@ -410,6 +416,10 @@ impl RuleSettings {
     }
     pub fn shares_of(&self, market: &str) -> i64 {
         self.shares.iter().find(|(k, _)| k == market).map(|(_, c)| *c).unwrap_or(0)
+    }
+    /// A window's shares by ``rule``: its market's (RULE_GOLD_SHARES, RULE_OIL_SHARES) — 黄金休市跌后买跌's its own when set.
+    pub fn shares_for(&self, rule: &crate::rules::Rule) -> i64 {
+        if rule.momentum && self.hedge_shares > 0 { self.hedge_shares } else { self.shares_of(rule.market) }
     }
     pub fn with_mode(&self, mode: &str) -> RuleSettings {
         RuleSettings { mode: mode.to_string(), ..self.clone() }
@@ -481,6 +491,7 @@ impl RuleSettings {
             }
             shut_each[slot] = Some(c);
         }
+        let hedge_shares = bounded(e, "RULE_GOLD_HEDGE_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
         // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
         let presend = Presend::parse(e)?;
         let follow = Follow::parse(e)?;
@@ -498,6 +509,7 @@ impl RuleSettings {
             follow,
             gold_live,
             shut_each,
+            hedge_shares,
         })
     }
 }

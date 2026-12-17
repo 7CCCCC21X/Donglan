@@ -75,6 +75,8 @@ pub fn ny_slot(hour: u32, minute: u32, start_ms: i64) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Matcher {
     DailyBreak,
+    /// the break's quarters after its first: 17:15, 17:30, 17:45 New York
+    BreakAfterFirst,
     DailyReopen,
     Slot(u32, u32),
 }
@@ -83,6 +85,7 @@ impl Matcher {
     pub fn matches(self, start_ms: i64) -> bool {
         match self {
             Matcher::DailyBreak => daily_break(start_ms),
+            Matcher::BreakAfterFirst => daily_break(start_ms) && et_parts(start_ms).2 != 0,
             Matcher::DailyReopen => daily_reopen(start_ms),
             Matcher::Slot(h, m) => ny_slot(h, m, start_ms),
         }
@@ -104,6 +107,25 @@ pub struct Rule {
     /// its side chosen window by window from Binance's premium (RuleSettings.follow, follow_edges) — ``side`` unused — before
     /// the start (RULE_OIL_SHUT_FROM_S on) and in the course
     pub follow: bool,
+    /// bought only once the quarter before its window went its way (the index the market settles on), around its start
+    /// (HEDGE_FROM_MS before it, HEDGE_UNTIL_MS into it): 黄金休市跌后买跌. Its windows are the market's own as another rule's
+    /// are: followed apart under track_key() — its own record beside that rule's, one market and two sides.
+    pub momentum: bool,
+}
+
+/// A momentum rule's windows are followed under their market's slug and this: another rule may follow the same market.
+pub const HEDGE_SUFFIX: &str = "~down";
+
+/// The key a window of ``rule`` starting at ``start`` is followed and recorded under: its market's slug — a momentum rule's
+/// with HEDGE_SUFFIX.
+pub fn track_key(rule: &Rule, start: i64) -> String {
+    let slug = rule.spec().slug_of(start);
+    if rule.momentum { format!("{slug}{HEDGE_SUFFIX}") } else { slug }
+}
+
+/// The market's slug of a key track_key() made.
+pub fn market_slug(key: &str) -> &str {
+    key.strip_suffix(HEDGE_SUFFIX).unwrap_or(key)
 }
 
 /// 涨 / 跌: the word of a side.
@@ -157,11 +179,11 @@ impl Rule {
         Decimal::from_str(self.lead).unwrap_or(Decimal::ZERO)
     }
     pub fn in_play(&self) -> bool {
-        self.follow || self.lead() > Decimal::ZERO
+        self.follow || self.momentum || self.lead() > Decimal::ZERO
     }
 }
 
-pub static RULES: [Rule; 8] = [
+pub static RULES: [Rule; 9] = [
     Rule {
         key: "gold_shut",
         market: "gold",
@@ -172,6 +194,7 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::DailyBreak,
         lead: "0.00005",
         follow: false,
+        momentum: false,
     },
     Rule {
         key: "gold_open",
@@ -183,6 +206,7 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::DailyReopen,
         lead: "0.0002",
         follow: false,
+        momentum: false,
     },
     Rule {
         key: "gold_0515",
@@ -194,6 +218,7 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::Slot(5, 15),
         lead: "0",
         follow: false,
+        momentum: false,
     },
     Rule {
         key: "gold_0500",
@@ -205,6 +230,7 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::Slot(5, 0),
         lead: "0",
         follow: false,
+        momentum: false,
     },
     Rule {
         key: "gold_1645",
@@ -216,6 +242,7 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::Slot(16, 45),
         lead: "0",
         follow: false,
+        momentum: false,
     },
     Rule {
         key: "oil_shut",
@@ -229,6 +256,7 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::DailyBreak,
         lead: "0",
         follow: true,
+        momentum: false,
     },
     Rule {
         key: "oil_0045",
@@ -240,6 +268,7 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::Slot(0, 45),
         lead: "0",
         follow: false,
+        momentum: false,
     },
     Rule {
         key: "oil_open",
@@ -251,6 +280,19 @@ pub static RULES: [Rule; 8] = [
         matcher: Matcher::DailyReopen,
         lead: "0",
         follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "gold_hedge",
+        market: "gold",
+        card: "XAU-15M",
+        side: "down",
+        name: "黄金休市跌后买跌",
+        when: "纽约 17:15–17:45，周一至周四（北京冬令时 06:15–06:45、夏令时 05:15–05:45），上一个 15 分钟收跌时",
+        matcher: Matcher::BreakAfterFirst,
+        lead: "0",
+        follow: false,
+        momentum: true,
     },
 ];
 
@@ -675,6 +717,11 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
         if follow {
             row.insert("follow".into(), json!(true));
         }
+        // (a momentum rule's window: no makers' ladder — bought around its start once the quarter before went its way)
+        let hedge = r.t("hedge");
+        if hedge {
+            row.insert("hedge".into(), json!(true));
+        }
         row.insert("window".into(), r.get("name").cloned().unwrap_or(Value::Null));
         row.insert("start_ms".into(), json!(start_ms));
         row.insert("cents".into(), json!(cents));
@@ -752,7 +799,7 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
                 opt_i(if both("sent_wall", "signed_wall") { Some(o.i("sent_wall") - o.i("signed_wall")) } else { None }),
             );
             x.insert("presigned".into(), json!(o.t("presigned")));
-            if follow {
+            if follow || hedge {
                 // (what it went out on: the premium — the mark price over the index —, the expected lead, and when — from the start)
                 for k in ["premium", "edge"] {
                     x.insert(k.into(), o.get(k).cloned().unwrap_or(Value::Null));
@@ -818,6 +865,8 @@ pub fn race_text(row: &Obj) -> String {
     if row.t("follow") {
         // (no makers' ladder to time: the side was the premium's, each order says what it went out on)
         text += "按币安 CLUSDT 标记价相对指数的溢价选边";
+    } else if row.t("hedge") {
+        text += "上一个 15 分钟跌了，开场前后买跌";
     } else if row.t("offer_at") {
         text += &format!("≤{}¢ 的卖单 {} 出现", row.i("cents"), bj_clock(row.i("offer_at")));
         if let Some(lead) = row.of("lead_min") {

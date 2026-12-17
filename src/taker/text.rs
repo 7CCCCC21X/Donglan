@@ -462,6 +462,11 @@ impl Taker {
                         rule.word(),
                         match each {
                             Some(each) => format!("每场单独设价（{each}）"),
+                            None if cents > 0 && rule.momentum => format!(
+                                "≤{cents}¢（开场前 {} 秒起，上一个 15 分钟已经跌了 {} 基点以上才买）",
+                                HEDGE_FROM_MS / 1000,
+                                g(HEDGE_MARGIN_BPS)
+                            ),
                             None if cents > 0 => format!("≤{cents}¢"),
                             None => "盘前不买".into(),
                         }
@@ -476,6 +481,8 @@ impl Taker {
                         )
                     } else if rule.follow {
                         format!("按已走的和价差算，预期领先 ≥{} 基点才买", g(s.follow.live_bps))
+                    } else if rule.momentum {
+                        format!("开场后 {} 秒内，上一个 15 分钟收跌、指数没比起点高才买", HEDGE_UNTIL_MS / 1000)
                     } else {
                         lead_note(rule)
                     };
@@ -492,6 +499,9 @@ impl Taker {
                     if let Some(sum) = follow_summary(recs, rule.key, &s.mode, now - 30 * DAY_MS) {
                         line += &format!("｜近 30 天{sum}");
                     }
+                }
+                if rule.momentum && s.hedge_shares > 0 {
+                    line += &format!("｜每场最多 {} 份", s.hedge_shares);
                 }
                 line += &format!("：{}", rule.when);
                 if let Some(w) = nxt {

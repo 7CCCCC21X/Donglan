@@ -69,6 +69,15 @@ pub const INDEX_FRESH_MS: i64 = 1_500;
 pub const STOP_MS: i64 = 15_000;
 /// What a window of a rule switched off says (its market's switch off, or its price 0), and an order of its refused.
 pub const RULE_OFF_WORD: &str = "这条规则现在没开（市场开关关了，或价格是 0）";
+/// 黄金休市跌后买跌 (a momentum rule): its seconds around the start — from HEDGE_FROM_MS before it (to STOP_MS before it), and
+/// its first HEDGE_UNTIL_MS (from LIVE_START_MS).
+pub const HEDGE_FROM_MS: i64 = 60_000;
+pub const HEDGE_UNTIL_MS: i64 = 60_000;
+/// Before the start: the index this far under the start of the quarter before — XAUUSDT 2026-05-08 … 11-30, a minute ahead:
+/// that quarter closed Down 27 times in 27, this one went Down 74% (all Down after a Down quarter: 72%).
+pub const HEDGE_MARGIN_BPS: f64 = 0.5;
+/// In the course: none bought once the index stands this far over the start (Up leading).
+pub const HEDGE_AGAINST_BPS: f64 = 0.5;
 /// A 黄金休市 4 档 window set to 0 of its own (RULE_GOLD_SHUT_17xx_CENTS), the rule buying before others.
 pub const WINDOW_OFF_WORD: &str = "这一场单独设了 0：开场前不买";
 
@@ -206,7 +215,8 @@ pub const ALLOWANCE_LONG_MS: i64 = 3_600_000;
 /// The last check's refusals whose window is looked at again at once (HELD_BACK_MAX times in a row at the most) rather than
 /// REJECT_PAUSE_MS on: nothing wrong with the window — settings changed under the order, the course's guard, the order's
 /// signed expiry come too near on its way (signed again at the next look), the taker busy at that instant.
-pub const RECHECKED: [&str; 5] = ["规则吃单的设置刚改过", "盘中：", "按价差：", "距订单签的到期时间不足", "内部状态正忙"];
+pub const RECHECKED: [&str; 6] =
+    ["规则吃单的设置刚改过", "盘中：", "按价差：", "上一个 15 分钟：", "距订单签的到期时间不足", "内部状态正忙"];
 pub const HELD_BACK_MAX: i64 = 3;
 pub const CONFLICT_GRACE_MS: i64 = 90_000;
 pub const CONFLICT_MISSES: i64 = 6;
@@ -879,9 +889,35 @@ impl Taker {
 
     pub fn index_market(&mut self, slug: &str, w: &Win) {
         if let Some(mid) = w.mid() {
-            self.by_market.insert(mid, slug.to_string());
+            // (a momentum rule's window leaves the market to the other rule's window when one follows it)
+            if w.rule().momentum {
+                self.by_market.entry(mid).or_insert_with(|| slug.to_string());
+            } else {
+                self.by_market.insert(mid, slug.to_string());
+            }
         }
         self.record_window(slug, w);
+    }
+
+    /// A window followed no more had market ``mid``: out of by_market and the recording — kept (under the window still on it)
+    /// while another window follows the same market (one rule's and a momentum rule's).
+    pub fn let_go_market(&mut self, mid: &str) {
+        let other = self
+            .track
+            .iter()
+            .find(|(_, w)| w.try_borrow().map(|b| b.mid().as_deref() == Some(mid)).unwrap_or(false))
+            .map(|(slug, _)| slug.clone());
+        match other {
+            Some(slug) => {
+                self.by_market.insert(mid.to_string(), slug);
+            }
+            None => {
+                self.by_market.remove(mid);
+                if let Some(recorder) = &self.recorder {
+                    recorder.forget(mid);
+                }
+            }
+        }
     }
 
     /// The window as it is followed now, for its recording (its books are recorded from this on; written again only when
@@ -889,6 +925,9 @@ impl Taker {
     pub fn record_window(&self, slug: &str, w: &Win) {
         let (Some(recorder), Some(mid)) = (&self.recorder, w.mid()) else { return };
         let rule = w.rule();
+        if rule.momentum {
+            return; // (its market's books are the other rule's window's recording: one market, one recording)
+        }
         let mut head = serde_json::Map::new();
         head.insert("name".into(), json!(rule.spec().name_of(w.start)));
         head.insert("rule".into(), json!(rule.key));
@@ -902,7 +941,7 @@ impl Taker {
         head.insert("moment".into(), json!(self.moment(w)));
         head.insert("limit".into(), json!(self.settings.price_at(rule.key, w.start)));
         head.insert("live".into(), json!(self.live_cents(rule)));
-        head.insert("shares".into(), json!(self.settings.shares_of(rule.market)));
+        head.insert("shares".into(), json!(self.settings.shares_for(rule)));
         recorder.window(&mid, slug, head);
     }
 
@@ -1137,6 +1176,16 @@ impl Taker {
                 let why = self.follow_guard(slug, &rec.s("side"), now);
                 if !why.is_empty() {
                     return format!("按价差：{why}");
+                }
+            } else if rule.momentum {
+                // (the quarter before still gone its way, the seconds still its: before the start as in the course)
+                let why = match self.track.get(slug).map(|w| w.try_borrow()) {
+                    Some(Ok(b)) => self.hedge_why(&b, now),
+                    Some(Err(_)) => "内部状态正忙，这张单不发了（下一轮重新判断）".into(),
+                    None => "这一场不在跟踪".into(),
+                };
+                if !why.is_empty() {
+                    return format!("上一个 15 分钟：{why}");
                 }
             } else if order.t("live") {
                 let why = self.live_guard(slug, rule, now);

@@ -427,7 +427,7 @@ impl Taker {
         }
         let limit = Decimal::from(cents) / Decimal::from(100);
         let key = rid(slug, "on");
-        let shares = self.settings.shares_of(rule.market);
+        let shares = self.settings.shares_for(rule);
         // (the ceiling the dense ones': a sparse one, larger or not, goes out within what those may come to — never larger
         // than the ceiling itself, which none on its way would leave room for)
         let dense = self.presend_slice(shares, limit);
