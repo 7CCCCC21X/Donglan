@@ -448,7 +448,7 @@ impl Taker {
                 "再发一张就超过规则份数，等在途的单的结果".to_string()
             }
         } else if self.clamp(slice, limit, now) < slice {
-            "USDT 余额或每天上限不够一张预发单".to_string()
+            "USDT 余额、每天上限或日亏损停机线剩的额度不够一张预发单".to_string()
         } else {
             self.block(dec_f64(slice * limit), None)
         };

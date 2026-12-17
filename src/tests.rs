@@ -5831,7 +5831,7 @@ fn two_windows_pre_sending_in_the_same_turn_keep_to_the_day_s_cap_and_the_key_s_
             [gold.clone(), oil.clone()].iter().map(|s| t.track.get(s).unwrap().borrow().word.clone()).collect()
         };
         assert_eq!(r.created().len(), 1, "{:?}", words());
-        assert!(words().iter().any(|w| w.contains("USDT 余额或每天上限不够一张预发单")), "{:?}", words());
+        assert!(words().iter().any(|w| w.contains("USDT 余额、每天上限或日亏损停机线剩的额度不够一张预发单")), "{:?}", words());
         // both windows' (no cap): two
         let (r, _, _) = presend_two(2_000, &[]).await;
         presend_turn(&r).await;
@@ -10814,5 +10814,68 @@ fn a_hedge_window_set_off_by_binance_s_index_says_so_and_checks_each_second() {
         let rows = crate::rules::races(&r.me.borrow().recs, "on", 0);
         let text = crate::rules::race_text(rows.iter().find(|x| x.s("rule") == "gold_hedge").unwrap());
         assert!(text.contains("、币安指数到达→发出 "), "{text}");
+    });
+}
+
+#[test]
+fn a_pre_sent_order_keeps_within_the_day_s_loss_line_at_its_worst() {
+    run(async {
+        // $3 a day may be lost at the most: a pre-sent order of 10 shares at 58¢ ($5.80) would put more at stake
+        let r = presend_rig(1_000, &[("RULE_MAX_DAILY_LOSS_USD", "3")]).await;
+        r.advance(500);
+        presend_turn(&r).await;
+        assert!(r.created().is_empty());
+        assert!(r.word().contains("预发：USDT 余额、每天上限或日亏损停机线剩的额度不够一张预发单"), "{}", r.word());
+    });
+}
+
+#[test]
+fn a_rule_that_records_only_sends_no_pre_sent_order() {
+    run(async {
+        let r = presend_rig(1_000, &[("RULE_PAPER_RULES", "gold_shut")]).await;
+        r.advance(500);
+        presend_turn(&r).await;
+        assert!(r.created().is_empty(), "a real pre-sent order of a rule that records only");
+        assert!(r.word().contains("这条规则只记录（RULE_PAPER_RULES）：不发预发单"), "{}", r.word());
+    });
+}
+
+#[test]
+fn a_rule_that_records_only_records_while_real_orders_are_paused() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[("RULE_PAPER_RULES", "gold_shut")]);
+        r.found().await;
+        r.me.borrow_mut().paused = "测试".into();
+        r.push(MID, next_book(&[("0.55", "100")], &[]));
+        crate::sync::sleep(0.01).await;
+        assert!(r.created().is_empty());
+        let t = r.me.borrow();
+        let paper = t.record(&slug_of(start()), Some("paper")).expect("recorded though real orders are paused");
+        assert!(crate::rules::orders(paper).next().is_some_and(|o| o.t("paper")));
+    });
+}
+
+#[test]
+fn a_settlement_judges_the_rule_s_recent_form() {
+    run(async {
+        let r = rig(start(), &[]);
+        let end = start() - 3_600_000;
+        {
+            let mut t = r.me.borrow_mut();
+            // nine windows settled lost before, the tenth settling now: lost as well
+            for i in 0..9 {
+                let key = format!("old-{i}");
+                bought(&mut t, &key, "up", 1, end - (i + 1) * crate::util::DAY_MS, "m1");
+                let rec = t.recs.get_mut(&key).unwrap();
+                rec.insert("pnl".into(), json!(-5.5));
+                rec.insert("result".into(), json!("down"));
+            }
+            bought(&mut t, "now", "up", 1, end, "m1");
+        }
+        r.api.markets.borrow_mut().insert("m1".into(), settled("m1", ["Up", "Down"], 2));
+        orders::settle(&r.me).await;
+        let t = r.me.borrow();
+        assert_eq!(t.recs["now"].f("pnl"), -5.5);
+        assert!(t.form_alarmed.contains("gold_shut"), "the tenth loss settled, the rule's form not judged");
     });
 }
