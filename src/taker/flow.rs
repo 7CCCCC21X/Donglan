@@ -1237,6 +1237,7 @@ pub async fn turn(me: &Me) {
         let now = me.borrow().now();
         keep_warm(me, now);
         course_reads(me, now);
+        preopen_tick(me, now);
         super::look::presign(&mut me.borrow_mut(), now);
     }
     {
@@ -1726,6 +1727,37 @@ fn push_cap_i(q: &mut VecDeque<i64>, v: i64, cap: usize) {
     while q.len() > cap {
         q.pop_front();
     }
+}
+
+/// The pre-break premium of the latest gold break begun (PREOPEN_*): read once it began, beside the looks — kept by day,
+/// alarmed when low (Taker::note_preopen). Gold switched on, Binance's feed configured; again each PREOPEN_RETRY_MS while a
+/// read fails, to PREOPEN_UNTIL_MS into the break.
+pub fn preopen_tick(me: &Me, now: i64) {
+    let (feed, start) = {
+        let t = me.borrow();
+        if t.settings.mode == "off" || !t.settings.on("gold") || running(&t.preopen_task) || now - t.preopen_tried < PREOPEN_RETRY_MS {
+            return;
+        }
+        let (Some(feed), Some(rule)) = (t.index.clone(), crate::rules::rule_of("gold_shut")) else { return };
+        let begun = windows(rule, now - PREOPEN_UNTIL_MS, now + 1)
+            .into_iter()
+            .rev()
+            .find(|s| crate::config::shut_slot(*s) == Some(0) && *s + PREOPEN_AFTER_MS <= now);
+        let Some(start) = begun else { return };
+        if t.preopen.contains_key(&day_of(start)) {
+            return;
+        }
+        (feed, start)
+    };
+    me.borrow_mut().preopen_tried = now;
+    let m = me.clone();
+    let task = spawn(async move {
+        let symbol = crate::rules::rule_of("gold_shut").map(|r| r.spec().symbol).unwrap_or("XAUUSDT");
+        if let Ok(closes) = feed.premium_closes(symbol, start - PREOPEN_MINUTES * 60_000, start).await {
+            m.borrow_mut().note_preopen(start, &closes);
+        }
+    });
+    me.borrow_mut().preopen_task = Some(task);
 }
 
 /// 盘中: the start line of a window in (or entering) its course read once its minute is over, and Predict's own start price

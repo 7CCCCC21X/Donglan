@@ -438,6 +438,15 @@ impl Taker {
             if !s.on(market) {
                 continue;
             }
+            if market == "gold" {
+                if let Some((day, bps)) = self.preopen_latest(now) {
+                    lines.push(format!(
+                        "· 休市前 {PREOPEN_MINUTES} 分钟溢价（币安标记价比指数，每分钟收盘的中位）：{} {bps:+.1} 基点，{}",
+                        day.get(5..).unwrap_or(&day),
+                        crate::rules::preopen_note(bps).1
+                    ));
+                }
+            }
             for rule in RULES.iter().filter(|r| r.market == market) {
                 // (the dearest window's: 黄金休市 4 档's may have their own, one of them at least bought before its start)
                 let (cents, during) = (s.top_price(rule.key), self.live_cents(rule));
@@ -619,6 +628,15 @@ impl Taker {
                 // (the rules that record only: their windows beside the real ones, newest first — each order says 只记录)
                 all.extend(races(recs, "paper", now - 30 * DAY_MS).into_iter().filter(|r| s.paper_rule(&r.s("rule"))));
                 all.sort_by_key(|r| std::cmp::Reverse(r.i("start_ms")));
+            }
+            // (the break's first window: the morning's pre-break premium beside it)
+            for row in all.iter_mut() {
+                let start = row.i("start_ms");
+                if row.s("rule") == "gold_shut" && crate::config::shut_slot(start) == Some(0) {
+                    if let Some(p) = self.preopen.get(&day_of(start)) {
+                        row.insert("preopen".into(), json!(p.f("bps")));
+                    }
+                }
             }
             let rows: Vec<&Obj> = all.iter().take(RACES_SHOWN).collect();
             if !rows.is_empty() {

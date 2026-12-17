@@ -69,6 +69,19 @@ pub const INDEX_FRESH_MS: i64 = 1_500;
 pub const STOP_MS: i64 = 15_000;
 /// What a window of a rule switched off says (its market's switch off, or its price 0), and an order of its refused.
 pub const RULE_OFF_WORD: &str = "这条规则现在没开（市场开关关了，或价格是 0）";
+/// The pre-break premium: Binance's gold mark price over its index in the PREOPEN_MINUTES before CME's daily break (16:55-17:00
+/// New York, 05:55-06:00 Beijing in winter), the median of those minutes' closes — read once the break began (PREOPEN_AFTER_MS
+/// on, again each PREOPEN_RETRY_MS while it fails, to PREOPEN_UNTIL_MS), kept by day (control:preopen, PREOPEN_KEPT days).
+/// XAUUSDT 2026-05-08 … 12-16: under PREOPEN_LOW_BPS (8 mornings) the break's four windows went Up 56% — at PREOPEN_HIGH_BPS
+/// or more (58) 91%, the first of them 58 times in 58.
+pub const PREOPEN_MINUTES: i64 = 5;
+pub const PREOPEN_AFTER_MS: i64 = 5_000;
+pub const PREOPEN_UNTIL_MS: i64 = 15 * 60_000;
+pub const PREOPEN_RETRY_MS: i64 = 30_000;
+pub const PREOPEN_LOW_BPS: f64 = crate::rules::PREOPEN_LOW_BPS;
+pub const PREOPEN_HIGH_BPS: f64 = crate::rules::PREOPEN_HIGH_BPS;
+pub const PREOPEN_KEPT: usize = 90;
+
 /// 黄金休市跌后买跌 (a momentum rule): its seconds around the start — from HEDGE_FROM_MS before it (to STOP_MS before it), and
 /// its first HEDGE_UNTIL_MS (from LIVE_START_MS).
 pub const HEDGE_FROM_MS: i64 = 60_000;
@@ -475,6 +488,10 @@ pub struct Taker {
     pub key_rules: RefCell<HashMap<String, Option<&'static str>>>,
     /// The rules whose recent form is under their price's break-even, alarmed once each until it is not (check_form)
     pub form_alarmed: std::collections::BTreeSet<String>,
+    /// Each morning's pre-break premium by its Beijing day: {"start", "bps" (the median), "min", "max", "n"} (PREOPEN_*)
+    pub preopen: std::collections::BTreeMap<String, Obj>,
+    pub preopen_task: Option<JoinHandle<()>>,
+    pub preopen_tried: i64,
     pub next_win: u64,
     /// how long an order with no journal line waits for its record to reach the disk (s)
     pub flush_wait_s: f64,
@@ -597,6 +614,11 @@ impl Taker {
         let paused = store.get_str("control:paused");
         let loss_floor_at = store.get("control:loss_floor").and_then(|v| v.as_object().cloned()).unwrap_or_default();
         let loss_stop = store.get("control:loss_stop").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let preopen: std::collections::BTreeMap<String, Obj> = store
+            .get("control:preopen")
+            .and_then(|v| v.as_object().cloned())
+            .map(|m| m.into_iter().filter_map(|(k, v)| v.as_object().cloned().map(|o| (k, o))).collect())
+            .unwrap_or_default();
         let account_checked = !wallet.as_ref().map(|w| !w.predict_account.is_empty()).unwrap_or(false);
         let recs: Recs = store
             .take_prefix(PREFIX)
@@ -700,6 +722,9 @@ impl Taker {
             pnl_held: RefCell::new(None),
             key_rules: RefCell::new(HashMap::new()),
             form_alarmed: std::collections::BTreeSet::new(),
+            preopen,
+            preopen_task: None,
+            preopen_tried: 0,
             next_win: 0,
             flush_wait_s: 10.0,
             lookup_s: control::TEST_LOOKUP_S,
@@ -748,6 +773,42 @@ impl Taker {
 
     pub fn key_of(&self, slug: &str, mode: Option<&str>) -> String {
         rid(slug, mode.unwrap_or_else(|| self.mode_for(slug)))
+    }
+
+    /// The pre-break premium of the break begun at ``start``, from its minutes' ``closes`` (bps): kept by day, saved, alarmed
+    /// when under PREOPEN_LOW_BPS.
+    pub fn note_preopen(&mut self, start: i64, closes: &[f64]) {
+        if closes.is_empty() {
+            return;
+        }
+        let mut sorted = closes.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = sorted.len();
+        let median = if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 };
+        let mut kept = Obj::new();
+        kept.insert("start".into(), json!(start));
+        kept.insert("bps".into(), jf(crate::util::round_to(median, 3)));
+        kept.insert("min".into(), jf(crate::util::round_to(sorted[0], 3)));
+        kept.insert("max".into(), jf(crate::util::round_to(sorted[n - 1], 3)));
+        kept.insert("n".into(), json!(n));
+        self.preopen.insert(day_of(start), kept);
+        while self.preopen.len() > PREOPEN_KEPT {
+            self.preopen.pop_first();
+        }
+        let saved: serde_json::Map<String, Value> =
+            self.preopen.iter().map(|(k, v)| (k.clone(), Value::Object(v.clone()))).collect();
+        self.store.put("control:preopen", &Value::Object(saved));
+        if median < PREOPEN_LOW_BPS {
+            self.alarm(&format!(
+                "⚠️ 规则吃单：今天黄金休市前 {PREOPEN_MINUTES} 分钟溢价 {median:+.1} 基点（低于 {}）。2026-05 以来这种早上休市 4 档涨约一半（平常约 85%）；盘中按价差判断会少买或不买涨，跌后买跌在这种早上更准",
+                crate::util::g(PREOPEN_LOW_BPS)
+            ));
+        }
+    }
+
+    /// The latest pre-break premium kept, within a day of ``now``: (its Beijing day, the median); None without one.
+    pub fn preopen_latest(&self, now: i64) -> Option<(String, f64)> {
+        self.preopen.iter().next_back().filter(|(_, p)| now - p.i("start") < DAY_MS).map(|(day, p)| (day.clone(), p.f("bps")))
     }
 
     /// After a real window of rule ``key`` settled: its last FORM_WINDOWS settled windows won less than their average price

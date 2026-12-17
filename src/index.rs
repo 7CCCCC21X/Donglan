@@ -234,6 +234,45 @@ impl IndexFeed {
         }
     }
 
+    /// The premium (the mark price over the index, basis points) of each 1-minute candle in [from_ms, to_ms): Binance's index
+    /// and mark-price klines, closes paired by minute; an error while either cannot be read or a minute of them is missing.
+    pub async fn premium_closes(&self, symbol: &str, from_ms: i64, to_ms: i64) -> Res<Vec<f64>> {
+        let span = |key: &str| {
+            vec![
+                (key.to_string(), symbol.to_string()),
+                ("interval".to_string(), "1m".to_string()),
+                ("startTime".to_string(), from_ms.to_string()),
+                ("endTime".to_string(), (to_ms - 1).to_string()),
+                ("limit".to_string(), "30".to_string()),
+            ]
+        };
+        let index = self.get("indexPriceKlines", span("pair")).await?;
+        let mark = self.get("markPriceKlines", span("symbol")).await?;
+        let closes = |rows: &Value| -> BTreeMap<i64, f64> {
+            let mut out = BTreeMap::new();
+            for row in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let Some(a) = row.as_array().filter(|a| a.len() > 6) else { continue };
+                let open = as_i64(&a[0]);
+                let close = dec_of(&a[4]).and_then(|c| c.to_string().parse::<f64>().ok()).unwrap_or(0.0);
+                if as_i64(&a[6]) == open + 59_999 && close > 0.0 {
+                    out.insert(open, close);
+                }
+            }
+            out
+        };
+        let (index, mark) = (closes(&index), closes(&mark));
+        let mut out = vec![];
+        let mut open = from_ms;
+        while open < to_ms {
+            let (Some(i), Some(m)) = (index.get(&open), mark.get(&open)) else {
+                return Err(RemoteError::new(format!("币安没有返回 {symbol} 的 1 分钟指数或标记价 K 线（{open}）")));
+            };
+            out.push((m / i - 1.0) * 1e4);
+            open += 60_000;
+        }
+        Ok(out)
+    }
+
     /// The window's start line, read once its minute is over (and CANDLE_GRACE_MS more); None until then or while it fails.
     pub async fn ensure_start(&self, symbol: &str, start_ms: i64, now_ms: i64) -> Option<Decimal> {
         let key = (symbol.to_uppercase(), start_ms - 60_000);

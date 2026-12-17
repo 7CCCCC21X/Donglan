@@ -629,6 +629,22 @@ fn mid(xs: Vec<f64>) -> Value {
 /// What the watches of a rule's windows saw since ``since_ms``. "offered" counts the windows that had an offer at the price in
 /// force when each was watched (its range: "cents_lo" … "cents_hi"); "best_in", those whose lowest offer seen was at or under
 /// ``cents_now`` — the price set now (0: not counted) — so a price changed since is judged on what was there.
+/// The pre-break premium's marks (taker::PREOPEN_*): under the first, the break's windows were a coin's toss (Up 56%, 8
+/// mornings since 2026-05); at the second or more, Up 91% (58 mornings), the first window every time.
+pub const PREOPEN_LOW_BPS: f64 = 3.0;
+pub const PREOPEN_HIGH_BPS: f64 = 7.0;
+
+/// A pre-break premium's word: (short, with what it meant since 2026-05).
+pub fn preopen_note(bps: f64) -> (&'static str, &'static str) {
+    if bps < PREOPEN_LOW_BPS {
+        ("偏低", "偏低：2026-05 以来低于 3 基点的早上，休市 4 档涨约一半（平常约 85%）")
+    } else if bps >= PREOPEN_HIGH_BPS {
+        ("偏高", "偏高：2026-05 以来 7 基点以上的早上，休市 4 档涨 91%，06:00 那场每次都涨")
+    } else {
+        ("平常", "平常")
+    }
+}
+
 /// How many of a rule's last settled real windows its form is judged on (recent_form): fewer, none judged.
 pub const FORM_WINDOWS: usize = 10;
 
@@ -925,7 +941,16 @@ pub fn closed_by_predict(o: &Obj) -> Value {
     json!(if o.t("closed_as") { o.s("closed_as") } else { "?".to_string() })
 }
 
+/// A race's line (races()): race_body(), and the morning's pre-break premium where the row has it (the break's first window).
 pub fn race_text(row: &Obj) -> String {
+    let mut text = race_body(row);
+    if let Some(p) = row.of("preopen") {
+        text += &format!("｜休市前 5 分钟溢价 {p:+.1} 基点（{}）", preopen_note(p).0);
+    }
+    text
+}
+
+fn race_body(row: &Obj) -> String {
     let mut text = format!("{} {}：", bj(row.i("start_ms"), true), row.s("name"));
     let open = row.t("open");
     if row.t("follow") {

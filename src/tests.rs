@@ -10879,3 +10879,207 @@ fn a_settlement_judges_the_rule_s_recent_form() {
         assert!(t.form_alarmed.contains("gold_shut"), "the tenth loss settled, the rule's form not judged");
     });
 }
+
+/// 1-minute klines as Binance answers them: [open, o, h, l, close, v, close time, …] for each (open ms, close).
+fn klines(rows: &[(i64, &str)]) -> Value {
+    Value::Array(rows.iter().map(|(open, close)| json!([open, "0", "0", "0", close, "0", open + 59_999, "0", 0, "0", "0", "0"])).collect())
+}
+
+#[test]
+fn the_morning_s_pre_break_premium_is_read_kept_shown_and_alarmed_when_low() {
+    run(async {
+        // gold's break began at start() (06:00 Beijing); its five minutes before: the mark 1 to 3 bps over the index
+        let feed =
+            Rc::new(crate::index::IndexFeed::new(&["XAUUSDT"], "https://fapi.binance.test", "wss://fstream.binance.test/market"));
+        let r = rig_full(start() + 3_000, Store::memory(), FakePredict::new(), &[], Some(feed.clone()));
+        let (fake, tg) = notices(&r);
+        let asked: Rc<RefCell<Vec<(String, Vec<(String, String)>)>>> = Rc::new(RefCell::new(vec![]));
+        let seen = asked.clone();
+        let getter: crate::index::Getter = Rc::new(move |path: String, params: Vec<(String, String)>| {
+            seen.borrow_mut().push((path.clone(), params));
+            let opens: Vec<i64> = (0..5).map(|k| start() - (5 - k) * 60_000).collect();
+            let rows: Vec<(i64, &str)> = if path == "indexPriceKlines" {
+                opens.iter().map(|o| (*o, "3000")).collect()
+            } else {
+                opens.iter().zip(["3000.3", "3000.6", "3000.9", "3000.6", "3000.3"]).map(|(o, c)| (*o, c)).collect()
+            };
+            let rows = klines(&rows);
+            Box::pin(async move { Ok(rows) })
+        });
+        *feed.getter.borrow_mut() = Some(getter);
+        // 3 seconds into the break: not yet read (its last minute's candle may not be closed)
+        flow::preopen_tick(&r.me, r.clock.get());
+        assert!(r.me.borrow().preopen_task.is_none());
+        r.advance(3_000);
+        flow::preopen_tick(&r.me, r.clock.get());
+        let task = r.me.borrow_mut().preopen_task.take().expect("read once the break began");
+        task.await.unwrap();
+        // both klines asked for the five minutes before; the median kept by the day, saved
+        let calls = asked.borrow().clone();
+        assert_eq!(calls.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["indexPriceKlines", "markPriceKlines"]);
+        assert!(calls[0].1.contains(&("pair".into(), "XAUUSDT".into())) && calls[1].1.contains(&("symbol".into(), "XAUUSDT".into())));
+        assert!(calls[0].1.contains(&("startTime".into(), (start() - 300_000).to_string())));
+        let day = crate::util::day_of(start());
+        {
+            let t = r.me.borrow();
+            let p = t.preopen.get(&day).expect("kept");
+            assert!((p.f("bps") - 2.0).abs() < 1e-6 && (p.f("min") - 1.0).abs() < 1e-6 && (p.f("max") - 3.0).abs() < 1e-6, "{p:?}");
+            assert!(t.store.get("control:preopen").and_then(|v| v.get(&day).cloned()).is_some());
+            // the status: under gold's header
+            let status = t.status();
+            assert!(status.contains("· 休市前 5 分钟溢价（币安标记价比指数，每分钟收盘的中位）："), "{status}");
+            assert!(status.contains("+2.0 基点，偏低：2026-05 以来低于 3 基点的早上，休市 4 档涨约一半"), "{status}");
+        }
+        // under 3 bps: told once
+        let alarms = told(&fake, &tg, "休市前 5 分钟溢价").await;
+        assert!(alarms.len() == 1 && alarms[0].contains("+2.0 基点（低于 3）"), "{alarms:?}");
+        // kept: not read again
+        r.advance(taker::PREOPEN_RETRY_MS);
+        flow::preopen_tick(&r.me, r.clock.get());
+        assert!(r.me.borrow().preopen_task.is_none());
+        // the first window's race line says it; the other windows' do not
+        let row = |start_ms: i64| -> Obj {
+            let mut o = Obj::new();
+            o.insert("start_ms".into(), json!(start_ms));
+            o.insert("name".into(), json!("黄金休市 4 档"));
+            o.insert("preopen".into(), json!(2.0));
+            o
+        };
+        assert!(crate::rules::race_text(&row(start())).ends_with("｜休市前 5 分钟溢价 +2.0 基点（偏低）"));
+    });
+    // a normal morning: no alarm; a high one says so
+    let r = rig(start() + 10_000, &[]);
+    let (fake, tg) = notices(&r);
+    r.me.borrow_mut().note_preopen(start(), &[7.5, 8.0, 7.2, 9.0, 7.8]);
+    run(async {
+        assert!(told(&fake, &tg, "休市前").await.is_empty());
+    });
+    let status = r.me.borrow().status();
+    assert!(status.contains("+7.8 基点，偏高：2026-05 以来 7 基点以上的早上，休市 4 档涨 91%，06:00 那场每次都涨"), "{status}");
+    assert_eq!(crate::rules::preopen_note(5.0).0, "平常");
+}
+
+#[test]
+fn a_minute_missing_from_binance_s_klines_reads_no_premium() {
+    run(async {
+        let feed =
+            Rc::new(crate::index::IndexFeed::new(&["XAUUSDT"], "https://fapi.binance.test", "wss://fstream.binance.test/market"));
+        let getter: crate::index::Getter = Rc::new(move |_path: String, _| {
+            // four of the five minutes
+            let rows = klines(&(1..5).map(|k| (start() - (5 - k) * 60_000, "3000")).collect::<Vec<_>>());
+            Box::pin(async move { Ok(rows) })
+        });
+        *feed.getter.borrow_mut() = Some(getter);
+        let got = feed.premium_closes("XAUUSDT", start() - 300_000, start()).await;
+        assert!(got.is_err());
+    });
+}
+
+#[test]
+fn the_break_s_first_race_line_carries_the_morning_s_premium() {
+    // two windows of the break raced (06:00 and 06:15), one recorded only: the premium beside the first window, real or not
+    for paper in [false, true] {
+        let set: Vec<(&str, &str)> = if paper { vec![("RULE_PAPER_RULES", "gold_shut")] } else { vec![] };
+        let r = rig(start() + 3_600_000, &set);
+        let mut t = r.me.borrow_mut();
+        for (i, at) in [start(), start() + 900_000].into_iter().enumerate() {
+            let key = format!("xau-updown-15m-{}", at / 1000);
+            let mode = if paper { "paper" } else { "on" };
+            let rec = json!({"slug": key, "rule": "gold_shut", "mode": mode, "start_ms": at, "end_ms": at + 900_000, "orders": [],
+                "seen": {"start_ms": at, "cents": 60, "best": 0.58, "offer_max": 30.0 + i as f64, "offer_ms": at - 60_000}});
+            t.recs.insert(key, rec.as_object().cloned().unwrap());
+        }
+        t.note_preopen(start(), &[2.0, 2.5, 2.3]);
+        let text = t.status();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("休市前 5 分钟溢价 +2.3 基点（偏低）")).collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains("最多 30 份"), "{text}");
+        // another day's premium: not beside this day's window
+        t.preopen.clear();
+        t.note_preopen(start() - crate::util::DAY_MS, &[9.0]);
+        assert!(!t.status().contains("｜休市前 5 分钟溢价"));
+    }
+}
+
+#[test]
+fn a_failed_premium_read_is_tried_again_each_half_minute_to_a_quarter_hour_in() {
+    run(async {
+        async fn read(r: &Rig) -> bool {
+            flow::preopen_tick(&r.me, r.clock.get());
+            let task = r.me.borrow_mut().preopen_task.take();
+            match task {
+                Some(t) => {
+                    t.await.unwrap();
+                    true
+                }
+                None => false,
+            }
+        }
+        for gold in ["on", "off"] {
+            let feed =
+                Rc::new(crate::index::IndexFeed::new(&["XAUUSDT"], "https://fapi.binance.test", "wss://fstream.binance.test/market"));
+            let r = rig_full(start() + 5_000, Store::memory(), FakePredict::new(), &[("RULE_GOLD", gold)], Some(feed.clone()));
+            let calls = Rc::new(Cell::new(0));
+            let c = calls.clone();
+            let getter: crate::index::Getter = Rc::new(move |_path: String, _| {
+                c.set(c.get() + 1);
+                Box::pin(async move { Err(crate::util::RemoteError::new("binance down")) })
+            });
+            *feed.getter.borrow_mut() = Some(getter);
+            if gold == "off" {
+                // gold switched off: nothing read
+                assert!(!read(&r).await);
+                assert_eq!(calls.get(), 0);
+                continue;
+            }
+            assert!(read(&r).await);
+            assert_eq!(calls.get(), 1, "the mark klines not asked once the index's failed");
+            r.advance(1_000);
+            assert!(!read(&r).await, "again a second on");
+            r.advance(taker::PREOPEN_RETRY_MS - 1_000);
+            assert!(read(&r).await, "again half a minute on");
+            assert!(r.me.borrow().preopen.is_empty());
+            // a quarter hour into the break: given up
+            r.advance(taker::PREOPEN_UNTIL_MS);
+            assert!(!read(&r).await);
+            assert_eq!(calls.get(), 2);
+        }
+    });
+}
+
+#[test]
+fn the_premium_s_words_and_the_mornings_kept() {
+    use crate::rules::preopen_note;
+    assert_eq!(preopen_note(2.99).0, "偏低");
+    assert_eq!(preopen_note(3.0).0, "平常");
+    assert_eq!(preopen_note(6.99).0, "平常");
+    assert_eq!(preopen_note(7.0).0, "偏高");
+    let day = crate::util::day_of(start());
+    let (dir, path) = store_at("preopen");
+    {
+        let r = rig_full(start() + 10_000, Store::open(&path).unwrap(), FakePredict::new(), &[], None);
+        let mut t = r.me.borrow_mut();
+        // PREOPEN_KEPT mornings and one more: the oldest let go
+        for d in 0..=(taker::PREOPEN_KEPT as i64) {
+            t.note_preopen(start() - d * crate::util::DAY_MS, &[5.0]);
+        }
+        assert_eq!(t.preopen.len(), taker::PREOPEN_KEPT);
+        assert!(!t.preopen.contains_key(&crate::util::day_of(start() - taker::PREOPEN_KEPT as i64 * crate::util::DAY_MS)));
+        // an even count: the two middle ones' mean
+        t.note_preopen(start(), &[1.0, 5.0, 2.0, 4.0]);
+        assert!((t.preopen[&day].f("bps") - 3.0).abs() < 1e-9);
+        assert!(t.store.flush(5.0));
+    }
+    // a restart: kept
+    let again = rig_full(start() + 20_000, Store::open(&path).unwrap(), FakePredict::new(), &[], None);
+    {
+        let t = again.me.borrow();
+        assert_eq!(t.preopen.len(), taker::PREOPEN_KEPT);
+        assert!((t.preopen[&day].f("bps") - 3.0).abs() < 1e-9);
+        assert!(t.status().contains(&format!("溢价（币安标记价比指数，每分钟收盘的中位）：{} +3.0 基点，平常", &day[5..])));
+    }
+    // more than a day on: the status no longer says it
+    again.advance(crate::util::DAY_MS);
+    assert!(!again.me.borrow().status().contains("休市前 5 分钟溢价"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
