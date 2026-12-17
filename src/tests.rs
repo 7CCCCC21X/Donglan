@@ -10947,9 +10947,10 @@ fn the_morning_s_pre_break_premium_is_read_kept_shown_and_alarmed_when_low() {
         };
         assert!(crate::rules::race_text(&row(start())).ends_with("｜休市前 5 分钟溢价 +2.0 基点（偏低）"));
     });
-    // a normal morning: no alarm; a high one says so
+    // a normal morning (3 to 7) and a high one: no alarm; the high one says so
     let r = rig(start() + 10_000, &[]);
     let (fake, tg) = notices(&r);
+    r.me.borrow_mut().note_preopen(start() - crate::util::DAY_MS, &[3.0, 5.0, 6.9]);
     r.me.borrow_mut().note_preopen(start(), &[7.5, 8.0, 7.2, 9.0, 7.8]);
     run(async {
         assert!(told(&fake, &tg, "休市前").await.is_empty());
