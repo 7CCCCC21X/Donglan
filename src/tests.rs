@@ -2150,11 +2150,11 @@ fn in_the_course_the_oil_break_rule_counts_what_the_index_already_did() {
             "{}",
             oil_word(&r)
         );
-        // (the status says the course's threshold)
+        // the threshold before the start is not the course's: RULE_OIL_SHUT_BPS 4 buys nothing here (and the status says the
+        // course's 5)
+        r.me.borrow_mut().settings.follow.bps = 4.0;
         let status = r.me.borrow().status();
         assert!(status.contains("｜盘中 ≤80¢（按已走的和价差算，预期领先 ≥5 基点才买）"), "{status}");
-        // the threshold before the start is not the course's: RULE_OIL_SHUT_BPS 4 buys nothing here
-        r.me.borrow_mut().settings.follow.bps = 4.0;
         r.advance(100);
         binance(&r, &feed, "59.9502", "60.00995");
         r.push(OIL_MID, next_book(&[("0.40", "100")], &[("0.30", "100")]));
