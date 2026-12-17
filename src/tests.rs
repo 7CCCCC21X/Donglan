@@ -11200,3 +11200,36 @@ fn a_telegram_message_of_several_set_lines_is_one_save() {
         assert_eq!((t.settings.presend.shares, t.settings.presend.tail_shares, t.settings.shut_each[3]), (75, 150, Some(0)));
     });
 }
+
+#[test]
+fn the_nine_settings_leave_the_break_s_other_windows_as_they_were() {
+    run(async {
+        // 黄金休市 4 档 at 60¢ before its start and 80¢ in play, as the admin had it; the nine sent in one message
+        let r = rig(
+            start() - 6 * 3_600_000,
+            &[("RULE_GOLD_SHUT_CENTS", "60"), ("RULE_GOLD_SHUT_LIVE_CENTS", "80"), ("RULE_LEAD_MINUTES", "300")],
+        );
+        let paste = "RULE_GOLD_SHARES 150\n/set RULE_PRESEND_SHARES 75\n/set RULE_PRESEND_TAIL_SHARES 150\n\
+                     /set RULE_GOLD_SHUT_1745_CENTS 0\n/set RULE_GOLD_OPEN_CENTS 55\n/set RULE_GOLD_LIVE_JUDGE premium\n\
+                     /set RULE_GOLD_HEDGE_CENTS 55\n/set RULE_GOLD_HEDGE_LIVE_CENTS 55\n/set RULE_PAPER_RULES gold_hedge";
+        assert!(control::command(&r.me, "/set", paste).await.starts_with("✅ 已保存 9 项"));
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+            t.planned_ms = now;
+        }
+        let t = r.me.borrow();
+        let s = &t.settings;
+        assert_eq!((s.price("gold_shut"), s.top_price("gold_shut"), s.live_price("gold_shut")), (60, 60, 80));
+        for (k, want) in [(0, 60), (1, 60), (2, 60), (3, 0)] {
+            assert_eq!(s.price_at("gold_shut", start() + k * 900_000), want, "window {k}");
+        }
+        let status = t.status();
+        assert!(!status.contains("黄金休市 4 档：不做"), "{status}");
+        assert!(status.contains("06:45 开场前不买"), "{status}");
+        // the night's races: 06:00, 06:15 and 06:30's posting moments, 06:45's not
+        let next = status.lines().find(|l| l.starts_with("接下来一天")).unwrap_or("");
+        assert!(next.contains("01:00、01:15、01:30") && !next.contains("01:45"), "{next}");
+    });
+}
