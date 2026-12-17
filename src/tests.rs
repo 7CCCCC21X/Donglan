@@ -11084,3 +11084,119 @@ fn the_premium_s_words_and_the_mornings_kept() {
     assert!(!again.me.borrow().status().contains("休市前 5 分钟溢价"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn several_settings_in_one_message_are_checked_and_saved_together() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        // the admin's paste: "/set" on each line (the first one's taken off with the command), checked and saved as one
+        let paste = "RULE_GOLD_SHARES 150\n/set RULE_PRESEND_SHARES 75\n/set RULE_PRESEND_TAIL_SHARES 150\n\
+                     /set RULE_GOLD_SHUT_1745_CENTS 0\n/set RULE_GOLD_OPEN_CENTS 55\n/set RULE_GOLD_LIVE_JUDGE premium\n\
+                     /set RULE_GOLD_HEDGE_CENTS 55\n/set RULE_GOLD_HEDGE_LIVE_CENTS 55\n/set RULE_PAPER_RULES gold_hedge";
+        let said = control::command(&r.me, "/set", paste).await;
+        assert!(said.starts_with("✅ 已保存 9 项：\n· "), "{said}");
+        assert_eq!(said.lines().count(), 10, "{said}");
+        assert_eq!(said.lines().nth(1).unwrap(), "· 黄金：每场最多买多少份＝150", "{said}");
+        assert_eq!(said.lines().nth(2).unwrap(), "· 预发单：每张买多少份＝75", "{said}");
+        assert!(said.lines().nth(9).unwrap().ends_with("＝gold_hedge"), "{said}");
+        {
+            let t = r.me.borrow();
+            assert_eq!(t.saved_settings.len(), 9);
+            let s = &t.settings;
+            assert_eq!(s.shares_of("gold"), 150);
+            assert_eq!((s.presend.shares, s.presend.tail_shares), (75, 150));
+            assert_eq!(s.shut_each[3], Some(0));
+            assert_eq!(s.price("gold_open"), 55);
+            assert_eq!(s.gold_live.judge, "premium");
+            assert!(s.paper_rule("gold_hedge") && !s.paper_rule("gold_shut"));
+        }
+        // a line without "/set", blank lines, Windows' line ends, the bot's name: all the same
+        let said = control::command(&r.me, "/set", "RULE_GOLD_SHARES 120\r\n\r\nrule_oil_shares 80\n/set@Rule_Bot RULE_PRESEND_SHARES 60").await;
+        assert!(said.starts_with("✅ 已保存 3 项") && said.contains("\n· 原油：每场最多买多少份＝80\n"), "{said}");
+        assert_eq!((r.me.borrow().settings.shares_of("oil"), r.me.borrow().settings.presend.shares), (80, 60));
+        // one of them wrong: none changed — the others neither
+        let before = r.me.borrow().saved_settings.clone();
+        for (bad, word) in [
+            ("RULE_GOLD_SHARES 140\n/set RULE_GOLD_LIVE_JUDGE maybe", "只能是"),
+            ("RULE_GOLD_SHARES 140\n/set RULE_PRESEND_SHARES x", "RULE_PRESEND_SHARES"),
+            ("RULE_GOLD_SHARES 140\n/set NOPE 1", "NOPE"),
+            ("RULE_GOLD_SHARES 140\nRULE_OIL_SHARES", "第 2 行“RULE_OIL_SHARES”没有数值"),
+            ("RULE_GOLD_SHARES 140\n/status", "第 2 行是 /status"),
+            ("RULE_GOLD_SHARES 140\n/set rule_gold_shares 130", "RULE_GOLD_SHARES 写了两次"),
+        ] {
+            let said = control::command(&r.me, "/set", bad).await;
+            assert!(said.starts_with("❌ 都没改") && said.contains(word), "{bad}: {said}");
+            assert_eq!(r.me.borrow().saved_settings, before, "{bad}");
+            assert_eq!(r.me.borrow().settings.shares_of("gold"), 120, "{bad}");
+        }
+        // one line as before
+        assert!(control::command(&r.me, "/set", "RULE_GOLD_SHARES").await.starts_with("用法"));
+        assert!(control::command(&r.me, "/set", "RULE_GOLD_SHARES 9x").await.starts_with("❌ 没改："));
+        // several back to the file's values at once; an unknown name among them: none
+        let said = control::command(&r.me, "/reset", "RULE_GOLD_SHARES NOPE").await;
+        assert!(said.starts_with("❌ 都没改：NOPE"), "{said}");
+        assert!(r.me.borrow().saved_settings.contains_key("RULE_GOLD_SHARES"));
+        let said = control::command(&r.me, "/reset", "RULE_GOLD_SHARES\n/reset RULE_OIL_SHARES rule_presend_shares").await;
+        assert!(said.starts_with("✅"), "{said}");
+        let t = r.me.borrow();
+        assert!(["RULE_GOLD_SHARES", "RULE_OIL_SHARES", "RULE_PRESEND_SHARES"].iter().all(|k| !t.saved_settings.contains_key(*k)));
+        // (the nine, and the oil's shares since: the three let go)
+        assert_eq!(t.saved_settings.len(), 7);
+    });
+}
+
+#[test]
+fn a_telegram_message_of_several_set_lines_is_one_save() {
+    run(async {
+        #[derive(Default)]
+        struct Sent(RefCell<Vec<(String, Value)>>);
+        impl Transport for Sent {
+            fn request(&self, req: Req) -> LocalBoxFuture<'_, Res<Vec<u8>>> {
+                Box::pin(async move {
+                    let body: Value =
+                        serde_json::from_slice(req.payload.as_deref().map(Vec::as_slice).unwrap_or(b"{}")).unwrap_or_default();
+                    self.0.borrow_mut().push((req.url.clone(), body));
+                    Ok(br#"{"ok":true,"result":true}"#.to_vec())
+                })
+            }
+        }
+        let sent = Rc::new(Sent::default());
+        let tg =
+            Rc::new(crate::telegram::Telegram::new("111:notify", &[(-100, 0)], 42, true, true, "222:commands", sent.clone()));
+        let r = rig(start() - 3_600_000, &[]);
+        let me = r.me.clone();
+        *tg.handler.borrow_mut() = Some(Rc::new(move |c: String, a: String| {
+            let me = me.clone();
+            Box::pin(async move { control::command(&me, &c, &a).await })
+        }));
+        // as pasted: "/set" a line; and "/set" alone on the first line
+        for (id, text) in [
+            (1, "/set RULE_GOLD_SHARES 150\n/set RULE_PRESEND_SHARES 75\n/set RULE_GOLD_SHUT_1745_CENTS 0"),
+            (2, "/set\nRULE_OIL_SHARES 70\nRULE_PRESEND_TAIL_SHARES 150"),
+        ] {
+            let before = sent.0.borrow().len();
+            tg.on_update(&json!({"update_id": id, "message": {"text": text, "chat": {"id": 42}, "from": {"id": 42}}}));
+            // (the reply comes once the save is on disk)
+            for _ in 0..300 {
+                tokio::task::yield_now().await;
+                crate::sync::sleep(0.01).await;
+                tg.drain(0.1).await;
+                if sent.0.borrow().len() > before {
+                    break;
+                }
+            }
+        }
+        let replies: Vec<String> = sent
+            .0
+            .borrow()
+            .iter()
+            .filter(|(url, _)| url.contains("222:commands"))
+            .map(|(_, b)| b["text"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(replies.iter().any(|t| t.starts_with("✅ 已保存 3 项")), "{replies:?}");
+        assert!(replies.iter().any(|t| t.starts_with("✅ 已保存 2 项")), "{replies:?}");
+        let t = r.me.borrow();
+        assert_eq!((t.settings.shares_of("gold"), t.settings.shares_of("oil")), (150, 70));
+        assert_eq!((t.settings.presend.shares, t.settings.presend.tail_shares, t.settings.shut_each[3]), (75, 150, Some(0)));
+    });
+}

@@ -117,29 +117,100 @@ fn resume(me: &Me) -> String {
     }
 }
 
-/// /set KEY VALUE: one setting changed, as the control page changes it (checked whole, in force at once, kept on disk).
-async fn set_command(me: &Me, args: &str) -> String {
-    let args = args.trim();
-    let (key, value) = args.split_once(char::is_whitespace).map(|(k, v)| (k.trim(), v.trim())).unwrap_or((args, ""));
-    if key.is_empty() || value.is_empty() {
-        return "用法：/set 设置名 数值（例：/set RULE_MAX_DAILY_LOSS_USD 30）；设置名在 /settings 里点一项就能看到".into();
+const SET_USAGE: &str = "用法：/set 设置名 数值（例：/set RULE_MAX_DAILY_LOSS_USD 30）；一条消息可以写几行、每行一个，一起检查、一起生效；设置名在 /settings 里点一项就能看到";
+const RESET_USAGE: &str = "用法：/reset 设置名（回到设置文件里的值，可以写几个；设置名在 /settings 里点一项就能看到）";
+
+/// The (KEY, VALUE) of each line of a /set message, in its order — the first line's "/set" taken off already, a later line's
+/// own ("/set" or "/set@bot") taken off here: an error for a line with no value, another command, a setting named twice — or
+/// no line at all (the usage).
+pub fn set_lines(args: &str) -> Result<Vec<(String, String)>, String> {
+    let lines: Vec<&str> = args.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut pairs: Vec<(String, String)> = vec![];
+    for (n, raw) in lines.iter().enumerate() {
+        let mut line = *raw;
+        if line.starts_with('/') {
+            let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            if word.split('@').next().unwrap_or(word).to_lowercase() != "/set" {
+                return Err(format!("❌ 都没改：一条消息里只能写 /set，第 {} 行是 {word}", n + 1));
+            }
+            line = rest.trim();
+        }
+        let (key, value) = line.split_once(char::is_whitespace).map(|(k, v)| (k.trim(), v.trim())).unwrap_or((line, ""));
+        if key.is_empty() || value.is_empty() {
+            if lines.len() == 1 {
+                return Err(SET_USAGE.into());
+            }
+            return Err(format!("❌ 都没改：第 {} 行“{raw}”没有数值。{SET_USAGE}", n + 1));
+        }
+        let key = key.to_uppercase();
+        if pairs.iter().any(|(k, _)| *k == key) {
+            return Err(format!("❌ 都没改：{key} 写了两次"));
+        }
+        pairs.push((key, value.to_string()));
     }
+    if pairs.is_empty() {
+        return Err(SET_USAGE.into());
+    }
+    Ok(pairs)
+}
+
+/// /set KEY VALUE: a setting changed, as the control page changes it (checked whole, in force at once, kept on disk) — several,
+/// a line each (set_lines): checked together and saved together, or none of them.
+async fn set_command(me: &Me, args: &str) -> String {
+    let pairs = match set_lines(args) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let many = pairs.len() > 1;
     let mut values = serde_json::Map::new();
-    values.insert(key.to_uppercase(), json!(value));
+    for (key, value) in &pairs {
+        values.insert(key.clone(), json!(value));
+    }
+    // (several: each on a line of its own, in the message's order, as it was checked — its group beside it: gold's and oil's
+    // shares are both 每场最多买多少份)
+    let groups = console::groups();
+    let shown: Vec<String> = console::clean(&values)
+        .map(|clean| {
+            pairs
+                .iter()
+                .map(|(k, _)| {
+                    let v = clean.get(k).map(String::as_str).filter(|v| !v.is_empty()).unwrap_or("（空）");
+                    let group = groups.iter().find(|(_, fs)| fs.iter().any(|f| f.key == k.as_str())).map(|(g, _)| *g).unwrap_or("");
+                    format!("· {group}：{}＝{v}", console::label(k))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     match save_settings(me, &values).await {
+        SaveResult::Done(_) if many => format!("✅ 已保存 {} 项：\n{}", pairs.len(), shown.join("\n")),
         SaveResult::Done(m) => format!("✅ {m}"),
         SaveResult::NotOnDisk(m) => format!("⚠️ {m}"),
-        SaveResult::Refused(m) => format!("❌ 没改：{m}"),
+        SaveResult::Refused(m) => format!("❌ {}：{m}", if many { "都没改" } else { "没改" }),
     }
 }
 
-/// /reset KEY: one setting back to the settings file's value.
+/// /reset KEY: a setting back to the settings file's value — several (by spaces or lines, "/reset" again or not): together.
 async fn reset_command(me: &Me, args: &str) -> String {
-    let key = args.trim().to_uppercase();
-    if console::field(&key).is_none() {
-        return "用法：/reset 设置名（回到设置文件里的值；设置名在 /settings 里点一项就能看到）".into();
+    let mut keys: Vec<String> = vec![];
+    for word in args.split_whitespace() {
+        if word.starts_with('/') {
+            if word.split('@').next().unwrap_or(word).to_lowercase() == "/reset" {
+                continue;
+            }
+            return format!("❌ 都没改：一条消息里只能写 /reset，这里有 {word}");
+        }
+        let key = word.to_uppercase();
+        if console::field(&key).is_none() {
+            return format!("❌ 都没改：{key} 不是能改的设置。{RESET_USAGE}");
+        }
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
     }
-    match reset_settings(me, Some(&[key])).await {
+    if keys.is_empty() {
+        return RESET_USAGE.into();
+    }
+    match reset_settings(me, Some(&keys)).await {
         SaveResult::Done(m) => format!("✅ {m}"),
         SaveResult::NotOnDisk(m) => format!("⚠️ {m}"),
         SaveResult::Refused(m) => format!("❌ 没改：{m}"),
@@ -148,7 +219,7 @@ async fn reset_command(me: &Me, args: &str) -> String {
 
 /// /settings as text (where no buttons can be shown): each field's value and its name for /set.
 fn settings_text(view: &Value) -> String {
-    let mut lines = vec!["⚙️ 设置（改：/set 设置名 数值；回到设置文件的值：/reset 设置名）".to_string()];
+    let mut lines = vec!["⚙️ 设置（改：/set 设置名 数值，一条消息可以写几行；回到设置文件的值：/reset 设置名）".to_string()];
     for group in view.as_array().map(Vec::as_slice).unwrap_or(&[]) {
         lines.push(group.s("group"));
         for f in group["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
@@ -286,7 +357,7 @@ pub async fn command(me: &Me, command: &str, args: &str) -> String {
         // (a recording tapped in /replay's listing: /replay_1209_0630_gold)
         tap if tap.starts_with("/replay_") => replay_chat(me, &crate::replay::tapped(tap)).await,
         _ => {
-            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值｜/review 复盘｜/replay 回放｜/id"
+            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值（可写几行）｜/review 复盘｜/replay 回放｜/id"
                 .into()
         }
     }

@@ -27,7 +27,7 @@ pub const STRANGER_GAP_S: f64 = 10.0;
 pub const STRANGERS_KEPT: usize = 16;
 pub const COMMANDS: [(&str, &str); 12] = [
     ("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘、回放）"),
-    ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值）"),
+    ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值，一条消息可写几行）"),
     ("review", "复盘：近 30 天的场次、胜负、盈亏（/review 7、/review all）"),
     ("replay", "回放：录下的盘口——列出场次，点一场看它逐毫秒的经过（/replay 12-04 06:45）"),
     ("status", "状态（模式、下一场、抢单记录、今天的盈亏）"),
@@ -657,7 +657,8 @@ impl Telegram {
         if !text.starts_with('/') {
             return;
         }
-        let (word, args) = text.split_once(' ').unwrap_or((&text, ""));
+        // (the command's word ends at the first space or line break: "/set\nKEY VALUE" is /set too)
+        let (word, args) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
         let (command, to) = word.split_once('@').map_or((word, None), |(c, to)| (c, Some(to)));
         if let Some(to) = to {
             // "/pause@another_bot" in a group: that bot's command (huice's, say), never this one's
