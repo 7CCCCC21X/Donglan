@@ -331,7 +331,16 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["0", "50", "100", "200", "500"]),
                     "$",
                     "不限",
-                    "本服务今天已结算的亏损到这个数就停止开新单（明天自动恢复；在“现在”一栏点恢复会从当时的盈亏起再给一个额度）",
+                    "今天已结算的亏损到这个数就停止开新单；还没结算的仓位按全亏算——新单只买到“已结算盈亏 − 没结算的成本”不低于这条线为止（凌晨抢的几场早上才结算，只看已结算的话抢单时永远是 0）。明天自动恢复；在“现在”一栏点恢复会从当时的盈亏起再给一个额度",
+                ),
+                f(
+                    "RULE_PAPER_RULES",
+                    "只记录不下单的规则",
+                    "text",
+                    json!(["off", "gold_hedge", "gold_hedge,oil_shut"]),
+                    "",
+                    "",
+                    "规则名，逗号分开（off = 没有）：这些规则照常看盘口、按当时的卖价记下会买多少，但不真下单，其他规则照常真买。新规则先这样跑几天，在复盘和抢单记录里看它的“只记录”结果再决定开不开。规则名：gold_shut 休市 4 档、gold_open 开盘第一档、gold_0515、gold_0500、gold_1645、gold_hedge 休市跌后买跌、oil_shut 原油休市 4 档、oil_0045、oil_open",
                 ),
                 f(
                     "RULE_FAST_HOURS",
@@ -535,6 +544,7 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_OIL".into(), if settings.on("oil") { "on" } else { "off" }.into());
     out.insert("RULE_GOLD_SHARES".into(), settings.shares_of("gold").to_string());
     out.insert("RULE_GOLD_HEDGE_SHARES".into(), settings.hedge_shares.to_string());
+    out.insert("RULE_PAPER_RULES".into(), if settings.paper_rules.is_empty() { "off".into() } else { settings.paper_rules.join(",") });
     out.insert("RULE_OIL_SHARES".into(), settings.shares_of("oil").to_string());
     out.insert("RULE_MAX_DAY_USD".into(), g(settings.max_day_usd));
     out.insert("RULE_MAX_DAILY_LOSS_USD".into(), g(cap));

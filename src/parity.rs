@@ -156,6 +156,7 @@ fn settings_match_python() {
             !k.starts_with("RULE_PRESEND_")
                 && !k.starts_with("RULE_GOLD_SHUT_17")
                 && !k.starts_with("RULE_GOLD_HEDGE_")
+                && k != "RULE_PAPER_RULES"
                 && ![
                     "RULE_OIL_SHUT_LIVE_CENTS",
                     "RULE_OIL_SHUT_BPS",
@@ -232,7 +233,17 @@ fn review_matches_python() {
         .collect();
     let settings = RuleSettings::parse(&env, None).unwrap();
     for (days, key) in [(30, "review30"), (0, "review0")] {
-        let got = crate::review::review(&recs, &settings, now, days);
+        let mut got = crate::review::review(&recs, &settings, now, days);
+        // (the watch's bought-against-missed counts are this version's alone: the frozen Python version's vector has none)
+        if let Some(rules) = got.get_mut("rules").and_then(|r| r.as_array_mut()) {
+            for rule in rules {
+                if let Some(watch) = rule.get_mut("watch").and_then(|w| w.as_object_mut()) {
+                    for k in ["bought_told", "bought_right", "missed_told", "missed_right"] {
+                        watch.remove(k);
+                    }
+                }
+            }
+        }
         if let Err(e) = same(&got, &v[key], key) {
             panic!("{e}");
         }

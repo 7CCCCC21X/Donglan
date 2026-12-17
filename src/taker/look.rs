@@ -82,7 +82,7 @@ impl Taker {
         r.insert("rule".into(), json!(rule.key));
         r.insert("card".into(), json!(rule.card));
         r.insert("side".into(), json!(if rule.follow { w.side() } else { rule.side }));
-        r.insert("mode".into(), json!(mode.unwrap_or(&self.settings.mode)));
+        r.insert("mode".into(), json!(mode.unwrap_or(self.mode_of(rule))));
         if rule.follow {
             r.insert("follow".into(), json!(true));
         }
@@ -355,6 +355,7 @@ pub fn presign(t: &mut Taker, now: i64) {
         let limit = Decimal::from(t.settings.price_at(rule.key, b.start)) / Decimal::from(100);
         if rule.follow
             || rule.momentum
+            || t.mode_of(rule) != "on"
             || !crate::rules::live_rule_at(&t.settings, rule, b.start)
             || !t.finished(&slug, rule, false).is_empty()
         {
@@ -479,7 +480,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.word = done;
             return Ok(());
         }
-        if t.settings.mode == "on" {
+        if t.mode_of(rule) == "on" {
             let why = t.block(0.0, None);
             if !why.is_empty() {
                 b.word = why;
@@ -577,7 +578,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let now = t.now();
         let mut b = w.borrow_mut();
         b.look_ms = now;
-        if early && t.settings.mode == "paper" {
+        if early && t.mode_of(rule) == "paper" {
             b.word = "盘中：只记录模式从开场 1 分钟后按盘中的价格记一次（第 1 分钟的价格和盘前一样）".into();
             return Ok(());
         }
@@ -651,7 +652,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let limit = Decimal::from(cents) / Decimal::from(100);
         let side = b.side();
         let mut levels = if limit > Decimal::ZERO { offered(&bids, &asks, side, limit) } else { vec![] };
-        if course && t.settings.mode == "paper" && !levels.is_empty() {
+        if course && t.mode_of(rule) == "paper" && !levels.is_empty() {
             if let Some(rec) = t.record(slug, None) {
                 let bought: f64 = rec_orders(rec).filter(|o| o.t("paper") && !o.t("live")).map(|o| o.f("filled")).sum();
                 levels = without(&levels, f64_dec(bought));
@@ -737,7 +738,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let room = Decimal::from(size) - f64_dec(rec.map(held).unwrap_or(0.0));
         let mut take = there.min(room);
         let cents_shown = (limit * Decimal::from(100)).trunc();
-        if t.settings.mode == "on" {
+        if t.mode_of(rule) == "on" {
             // (the pre-sent orders on their way are counted whole in ``room`` — held — and in ``fresh`` — claims —, never here)
             let out: Vec<&Obj> = rec.map(open_orders).unwrap_or_default().into_iter().filter(|o| !o.t("presend")).collect();
             if out.len() >= MAX_OPEN_ORDERS {
@@ -762,7 +763,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
         }
         if t.settings.max_day_usd != 0.0 {
-            let left = t.settings.max_day_usd - spent_on(t.recent_refs(), &day_of(now), &t.settings.mode);
+            let left = t.settings.max_day_usd - spent_on(t.recent_refs(), &day_of(now), t.mode_of(rule));
             take = take.min(f64_dec(left.max(0.0)) / limit);
             if left < 1.0 {
                 b.word = format!(
@@ -771,6 +772,19 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                     g(t.settings.max_day_usd)
                 );
                 return Ok(());
+            }
+        }
+        if t.mode_of(rule) == "on" {
+            if let Some(left) = t.risk_left(None) {
+                take = take.min(f64_dec(left.max(0.0)) / limit);
+                if left < 1.0 {
+                    b.word = format!(
+                        "算上没结算的仓位 ${}，今天最坏情况已到 RULE_MAX_DAILY_LOSS_USD 的停机线 {}：不开新单",
+                        comma(t.open_risk(None), 2),
+                        crate::util::money(t.loss_floor().unwrap_or(0.0))
+                    );
+                    return Ok(());
+                }
             }
         }
         take = take.floor();
@@ -787,7 +801,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.look_ms = 0;
             return Ok(());
         }
-        (take, t.settings.mode == "paper")
+        (take, t.mode_of(rule) == "paper")
     };
     let (take, is_paper) = decided;
     if is_paper {

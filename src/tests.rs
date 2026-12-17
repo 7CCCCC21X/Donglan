@@ -7717,7 +7717,9 @@ fn a_read_of_the_match_events_cut_short_asks_about_fewer_orders_and_gives_none_u
 #[test]
 fn a_p_l_worked_out_again_at_the_prices_read_latches_the_loss_stop() {
     run(async {
-        let (r, fake, tg) = filled_rig(50.0, &[("RULE_MAX_DAILY_LOSS_USD", "5")]).await;
+        // (the day's floor set once the order was bought: set before, it would have kept the order to what it may lose)
+        let (r, fake, tg) = filled_rig(50.0, &[]).await;
+        r.me.borrow_mut().loss_cap = 5.0;
         // settled before its price was read (a loss at the limit: 50 × 58¢ for nothing), within the day's floor at the
         // limit … and past it at the price — and the fee — Predict's events give
         let key = crate::rules::rid(&slug_of(start()), "on");
@@ -10381,13 +10383,14 @@ fn the_hedge_rule_s_windows_are_the_break_s_after_its_first_followed_apart() {
 #[test]
 fn before_its_start_the_hedge_buys_down_once_the_quarter_before_is_down() {
     run(async {
-        // a minute and a half before the start: not its seconds yet
-        let (r, feed) = hedge_rig(hstart() - 90_000, &[]).await;
+        // a minute and a half before the start: not its seconds yet (RULE_LEAD_MINUTES 300: the break rule's makers' moment set)
+        let (r, feed) = hedge_rig(hstart() - 90_000, &[("RULE_LEAD_MINUTES", "300")]).await;
         {
             let t = r.me.borrow();
             assert!(t.track.contains_key(&slug_of(hstart())) && t.track.contains_key(&hedge_key()));
             let w = t.track.get(&hedge_key()).unwrap().borrow();
             assert_eq!((w.mid().as_deref(), t.moment(&w)), (Some(HEDGE_MID), 0)); // (no makers' moment: nothing pre-sent)
+            assert_ne!(t.moment(&t.track.get(&slug_of(hstart())).unwrap().borrow()), 0);
         }
         hedge_index(&r, &feed, "3000", None, "2999.7");
         r.push(HEDGE_MID, next_book(&[("0.70", "100")], &[("0.46", "100")]));
@@ -10555,5 +10558,261 @@ fn a_hedge_window_s_book_is_read_beside_the_pushes_only_in_its_seconds_with_the_
         read(&r);
         flow::verify_tick(&r.me);
         assert!(r.me.borrow().verifying.is_some(), "the hedge window's book not read in its seconds");
+    });
+}
+
+#[test]
+fn a_rule_of_rule_paper_rules_records_only_while_the_others_trade() {
+    run(async {
+        let (r, feed) = hedge_rig(hstart() - 30_000, &[("RULE_PAPER_RULES", "gold_hedge")]).await;
+        hedge_index(&r, &feed, "3000", None, "2999.7");
+        // one push: the break rule's Up bought for real; the hedge's Down recorded only, at the book's price — no request
+        r.push(HEDGE_MID, next_book(&[("0.55", "100")], &[("0.46", "100")]));
+        let created = r.created();
+        assert_eq!(created.len(), 1, "{}", hedge_word(&r));
+        assert_eq!(created[0]["data"]["order"]["tokenId"], TOKEN_UP);
+        r.sends().await;
+        let t = r.me.borrow();
+        assert!(t.record(&hedge_key(), Some("on")).is_none());
+        let paper = t.record(&hedge_key(), Some("paper")).expect("the hedge's record of what it would buy");
+        assert_eq!((paper.s("mode"), paper.s("side")), ("paper".to_string(), "down".to_string()));
+        let o = crate::rules::orders(paper).next().unwrap();
+        assert!(o.t("paper") && (o.f("filled") - 50.0).abs() < 1e-9, "{o:?}");
+        // the window's own lookups find it: once recorded, not again
+        assert_eq!(t.key_of(&hedge_key(), None), format!("paper:{}", hedge_key()));
+        assert_eq!(t.key_of(&slug_of(hstart()), None), slug_of(hstart()));
+        let rule = crate::rules::rule_of("gold_hedge").unwrap();
+        assert!(!t.finished(&hedge_key(), rule, false).is_empty()); // (its 50 shares recorded: nothing more)
+        // the status: the rules that record only named; its race beside the real ones, said to be recorded only
+        let status = t.status();
+        assert!(status.contains("｜只记录不下单的规则（RULE_PAPER_RULES）：黄金休市跌后买跌"), "{status}");
+        assert!(status.contains("黄金休市跌后买跌：上一个 15 分钟跌了，开场前后买跌；只记录 买到 50/50 份"), "{status}");
+    });
+}
+
+#[test]
+fn rule_paper_rules_is_checked_and_each_key_s_rule_is_told() {
+    use crate::config::{RuleSettings, paper_rules_of};
+    assert_eq!(paper_rules_of("").unwrap(), Vec::<String>::new());
+    assert_eq!(paper_rules_of("off").unwrap(), Vec::<String>::new());
+    assert_eq!(paper_rules_of(" gold_hedge，OIL_SHUT gold_hedge ").unwrap(), ["gold_hedge", "oil_shut"]);
+    let err = RuleSettings::parse(&env_of(&[("RULE_PAPER_RULES", "gold_hedge,bogus")]), None).unwrap_err();
+    assert!(err.starts_with("RULE_PAPER_RULES 写规则名（逗号分开，off = 没有），可选：gold_shut、") && err.ends_with("；“bogus”不是"), "{err}");
+    // each window key's rule: the slug's time on its market, the suffix's kind
+    use crate::rules::rule_for_key;
+    let quarter = 15 * 60_000;
+    assert_eq!(rule_for_key(&slug_of(start())).map(|r| r.key), Some("gold_shut"));
+    assert_eq!(rule_for_key(&slug_of(start() + 4 * quarter)).map(|r| r.key), Some("gold_open"));
+    assert_eq!(rule_for_key(&hedge_key()).map(|r| r.key), Some("gold_hedge"));
+    assert!(rule_for_key(&format!("{}{}", slug_of(start()), crate::rules::HEDGE_SUFFIX)).is_none()); // (no hedge at 17:00)
+    assert_eq!(rule_for_key(&oil_slug()).map(|r| r.key), Some("oil_shut"));
+    assert!(rule_for_key("not-a-key").is_none());
+    // written back as the settings file would
+    let saved: crate::console::Saved = [("RULE_PAPER_RULES", "gold_hedge, oil_shut")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let (s, _) = crate::console::build(&crate::config::Env::new(), &saved, "on").unwrap();
+    assert_eq!(crate::console::current(&s, 0.0).get("RULE_PAPER_RULES").map(String::as_str), Some("gold_hedge,oil_shut"));
+}
+
+#[test]
+fn the_daily_loss_stop_counts_what_is_not_settled_yet_at_its_worst() {
+    run(async {
+        // $40 a day at the most, 100 shares a window: the first offer bought only as far as $40 may be lost on it
+        let r = rig(start() - 3_600_000, &[("RULE_MAX_DAILY_LOSS_USD", "40"), ("RULE_GOLD_SHARES", "100")]);
+        r.found().await;
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert_eq!(r.taker_amount(0), 68 * WEI); // ($40 / 58¢ = 68.97: 68 shares, $39.44 at stake)
+        r.sends().await;
+        assert!((r.me.borrow().open_risk(None) - 39.44).abs() < 1e-9);
+        // nothing settled yet: $0.56 left, no more
+        r.push(MID, next_book(&[("0.55", "100"), ("0.56", "50")], &[]));
+        crate::sync::sleep(0.01).await;
+        assert_eq!(r.created().len(), 1);
+        assert!(r.word().starts_with("算上没结算的仓位 $39.44，今天最坏情况已到 RULE_MAX_DAILY_LOSS_USD 的停机线 −$40.00：不开新单"), "{}", r.word());
+        // the last check before an order leaves says the same
+        let why = r.me.borrow().block(5.0, None);
+        assert!(why.starts_with("算上没结算的仓位 $39.44，再下这张 $5.00，今天最坏亏到 −$44.44，过了 RULE_MAX_DAILY_LOSS_USD 的停机线 −$40.00"), "{why}");
+        // (the order itself, judged at its last check, is not counted twice)
+        let hash = r.order(0).s("hash");
+        assert!((r.me.borrow().risk_left(Some(&hash)).unwrap() - 40.0).abs() < 1e-9);
+        // the status says the worst case beside the floor
+        let status = r.me.borrow().status();
+        assert!(status.contains("｜日亏损停机线 −$40.00（今天已结算 +$0.00，没结算的 $39.44，全亏的话 −$39.44）"), "{status}");
+        // no cap: nothing of it
+        r.me.borrow_mut().loss_cap = 0.0;
+        assert!(r.me.borrow().risk_left(None).is_none() && r.me.borrow().block(5.0, None).is_empty());
+    });
+}
+
+#[test]
+fn the_status_sets_the_offers_bought_against_those_missed_once_they_settled() {
+    let r = rig(start() - 3_600_000, &[]);
+    let mut t = r.me.borrow_mut();
+    let now = t.now();
+    // three past windows whose offer showed at 58¢: one bought (settled Up), two that went to others (settled Down, Up)
+    for (i, (bought, result)) in [(50.0, "up"), (0.0, "down"), (0.0, "up")].iter().enumerate() {
+        let at = now - (i as i64 + 1) * crate::util::DAY_MS;
+        let key = format!("xau-updown-15m-{}", at / 1000);
+        let rec = json!({"slug": key, "rule": "gold_shut", "mode": "on", "start_ms": at, "end_ms": at + 900_000, "orders": [],
+            "market_id": "77009", "result": result,
+            "seen": {"start_ms": at, "cents": 58, "best": 0.55, "offer_max": 100.0, "offer_ms": at - 60_000, "gone_ms": at - 59_000,
+                     "bought": bought}});
+        t.recs.insert(key, rec.as_object().cloned().unwrap());
+    }
+    let st = crate::rules::watch_stats(&t.recs, "gold_shut", "on", now - 30 * crate::util::DAY_MS, 58);
+    assert_eq!(
+        (st.i("bought_told"), st.i("bought_right"), st.i("missed_told"), st.i("missed_right")),
+        (1, 1, 2, 1)
+    );
+    let text = t.status();
+    assert!(text.contains("；结算后：买到的 1 场涨 1/1（100%），没买到的 2 场买了的话涨 1/2（50%）"), "{text}");
+    // a window whose offer went to others is read at settlement (no P&L of its own); one told already, or never offered, is not
+    use taker::orders::review_due;
+    let missed = json!({"rule": "gold_shut", "market_id": "77009", "orders": [], "result": "", "seen": {"offer_ms": 1}});
+    assert!(review_due(missed.as_object().unwrap()));
+    let told = json!({"rule": "gold_shut", "market_id": "77009", "orders": [], "result": "up", "seen": {"offer_ms": 1}});
+    assert!(!review_due(told.as_object().unwrap()));
+    let never = json!({"rule": "gold_shut", "market_id": "77009", "orders": [], "result": "", "seen": {"offer_ms": 0}});
+    assert!(!review_due(never.as_object().unwrap()));
+}
+
+#[test]
+fn a_rule_whose_last_ten_windows_won_less_than_their_price_needs_is_alarmed_once_and_flagged() {
+    let r = rig(start() - 3_600_000, &[]);
+    let mut t = r.me.borrow_mut();
+    let now = t.now();
+    let put = |t: &mut taker::Taker, wins: usize| {
+        t.recs.clear();
+        for i in 0..10 {
+            let at = now - (i as i64 + 1) * crate::util::DAY_MS;
+            let key = format!("xau-updown-15m-{}", at / 1000);
+            let pnl = if i < wins { 41.5 } else { -57.0 };
+            let rec = json!({"slug": key, "rule": "gold_shut", "mode": "on", "start_ms": at, "end_ms": at + 900_000, "pnl": pnl,
+                "orders": [{"state": "final", "shares": 100.0, "filled": 100.0, "avg": 0.57, "limit": 0.58, "fee_bps": 200}]});
+            t.recs.insert(key, rec.as_object().cloned().unwrap());
+        }
+    };
+    // 4 of 10 at 57¢ (58% needed with the fee): under it
+    put(&mut t, 4);
+    let f = crate::rules::recent_form(&t.recs, "gold_shut", crate::rules::FORM_WINDOWS).unwrap();
+    assert!(f.t("below") && (f.f("even") - 0.5787).abs() < 1e-3, "{f:?}");
+    assert_eq!(crate::rules::form_text(&f), "近 10 场赢 4 场（40%），按均价 57.0¢ 不亏要 58%");
+    t.check_form("gold_shut");
+    assert!(t.form_alarmed.contains("gold_shut"));
+    let text = t.status();
+    assert!(text.contains("｜⚠️ 近 10 场赢 4 场（40%），按均价 57.0¢ 不亏要 58%"), "{text}");
+    // 6 of 10: over it — cleared, and no flag
+    put(&mut t, 6);
+    t.check_form("gold_shut");
+    assert!(!t.form_alarmed.contains("gold_shut"));
+    assert!(!t.status().contains("｜⚠️ 近 10 场"));
+    // fewer than ten settled: not judged
+    let gone: Vec<String> = t.recs.keys().take(5).cloned().collect();
+    for k in gone {
+        t.recs.shift_remove(&k);
+    }
+    assert!(crate::rules::recent_form(&t.recs, "gold_shut", crate::rules::FORM_WINDOWS).is_none());
+}
+
+#[test]
+fn a_hedge_order_is_held_back_at_the_last_moment_once_the_quarter_before_is_no_longer_down() {
+    run(async {
+        let (r, feed) = hedge_rig(hstart() - 30_000, &[("RULE_GOLD_SHUT_CENTS", "0")]).await;
+        hedge_index(&r, &feed, "3000", None, "2999.7");
+        let (f, clock) = (feed.clone(), r.clock.clone());
+        let api = r.me.borrow().api.clone();
+        *api.pre_send.borrow_mut() = Some(Rc::new(move || {
+            // the index back over the quarter's start while the request waited for its slot
+            let now = clock.get();
+            f.push_index("XAUUSDT", dec("3000.2"), now - 50, now);
+        }));
+        r.push(HEDGE_MID, next_book(&[("0.70", "100")], &[("0.46", "100")]));
+        r.sends().await;
+        assert!(r.created().is_empty());
+        let rec = r.me.borrow().record(&hedge_key(), Some("on")).cloned().unwrap();
+        let o = crate::rules::orders(&rec).next().unwrap().clone();
+        assert_eq!(o.state(), "not_sent");
+        assert!(o.s("error").starts_with("上一个 15 分钟：上一个 15 分钟现在没跌"), "{o:?}");
+    });
+}
+
+#[test]
+fn in_its_course_a_hedge_window_s_book_is_read_beside_the_pushes_only_with_the_quarter_closed_down() {
+    run(async {
+        let read = |before: &'static str, start: &'static str, now_index: &'static str| async move {
+            let (r, feed) =
+                hedge_rig(hstart() + 10_000, &[("RULE_GOLD_SHUT_CENTS", "0"), ("RULE_GOLD_HEDGE_CENTS", "0"), ("RULE_GOLD_HEDGE_LIVE_CENTS", "55")])
+                    .await;
+            hedge_index(&r, &feed, before, Some(start), now_index);
+            {
+                let mut t = r.me.borrow_mut();
+                if let Some(task) = t.verifying.take() {
+                    task.abort();
+                }
+                t.fast = true;
+                t.verify_at = -1e9;
+                for w in t.track.values() {
+                    let mut b = w.borrow_mut();
+                    b.rest_at = Some(-1e9);
+                    b.look_ms = 0;
+                }
+            }
+            flow::verify_tick(&r.me);
+            let reading = r.me.borrow().verifying.is_some();
+            reading
+        };
+        // closed Up (the index under the start: the rule's own lead would pass it) — no read; closed Down — read
+        assert!(!read("3000", "3001", "3000.9").await, "a hedge window's book read with the quarter before closed Up");
+        assert!(read("3000", "2999", "2999").await, "the hedge window's book not read in its course");
+    });
+}
+
+#[test]
+fn the_start_line_of_the_quarter_before_a_hedge_window_is_read_as_its_seconds_come() {
+    run(async {
+        let (r, feed) = hedge_rig(hstart() - 30_000, &[("RULE_GOLD_SHUT_CENTS", "0")]).await;
+        let clear = |r: &Rig| {
+            if let Some(task) = r.me.borrow().track.get(&hedge_key()).unwrap().borrow_mut().candle_task.take() {
+                task.abort();
+            }
+        };
+        assert!(feed.close_of("XAUUSDT", hstart() - 15 * 60_000).is_none());
+        clear(&r);
+        let now = r.clock.get();
+        flow::course_reads(&r.me, now);
+        assert!(r.me.borrow().track.get(&hedge_key()).unwrap().borrow().candle_task.is_some(), "no read of the quarter's start");
+        // read already: none asked again
+        clear(&r);
+        hedge_index(&r, &feed, "3000", None, "2999.7");
+        let now = r.clock.get();
+        flow::course_reads(&r.me, now);
+        assert!(r.me.borrow().track.get(&hedge_key()).unwrap().borrow().candle_task.is_none());
+    });
+}
+
+#[test]
+fn a_hedge_window_set_off_by_binance_s_index_says_so_and_checks_each_second() {
+    run(async {
+        // the per-second hours off: the hedge's seconds alone make them
+        let (r, feed) = hedge_rig(hstart() - 30_000, &[("RULE_GOLD_SHUT_CENTS", "0"), ("RULE_FAST_HOURS", "off")]).await;
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.pace(now);
+            assert!(t.fast, "the hedge's seconds are no per-second checks");
+        }
+        // Down on offer, the quarter not down yet: nothing; the index's push down: bought on it
+        hedge_index(&r, &feed, "3000", None, "3000.1");
+        r.push(HEDGE_MID, next_book(&[("0.70", "100")], &[("0.46", "100")]));
+        assert!(r.created().is_empty());
+        r.advance(100);
+        let now = r.clock.get();
+        feed.push_index("XAUUSDT", dec("2999.7"), now - 100, now);
+        crate::sync::sleep(0.01).await;
+        assert_eq!(r.created().len(), 1, "{}", hedge_word(&r));
+        r.sends().await;
+        let rows = crate::rules::races(&r.me.borrow().recs, "on", 0);
+        let text = crate::rules::race_text(rows.iter().find(|x| x.s("rule") == "gold_hedge").unwrap());
+        assert!(text.contains("、币安指数到达→发出 "), "{text}");
     });
 }

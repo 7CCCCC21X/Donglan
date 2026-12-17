@@ -343,6 +343,10 @@ impl Taker {
                 LIVE_STOP_MS / 1000
             );
         }
+        if s.mode == "on" && !s.paper_rules.is_empty() {
+            let names: Vec<&str> = s.paper_rules.iter().filter_map(|k| crate::rules::rule_of(k)).map(|r| r.name).collect();
+            head += &format!("｜只记录不下单的规则（RULE_PAPER_RULES）：{}", names.join("、"));
+        }
         if let (Some(left), Some(last)) = (self.calendar_left(now), self.cal_last) {
             if left <= super::CALENDAR_WARN_DAYS {
                 head += &if left == 0 {
@@ -360,10 +364,16 @@ impl Taker {
             );
         }
         if let Some(floor) = self.loss_floor() {
+            let open = self.open_risk(None);
             head += &format!(
-                "｜日亏损停机线 {}（今天已结算 {}{}）",
+                "｜日亏损停机线 {}（今天已结算 {}{}{}）",
                 money(floor),
                 money(day_pnl(recs, &today)),
+                if open > 0.0 {
+                    format!("，没结算的 ${}，全亏的话 {}", comma(open, 2), money(day_pnl(recs, &today) - open))
+                } else {
+                    String::new()
+                },
                 if self.loss_stop_why().is_empty() { "" } else { "，今天已停机：/resume 解除" }
             );
         }
@@ -437,11 +447,12 @@ impl Taker {
                 }
                 let nxt = self.track.values().filter(|w| w.borrow().rule == rule.key).min_by_key(|w| w.borrow().start);
                 let st = if s.mode != "off" && cents > 0 {
-                    Some(watch_stats(recs, rule.key, &s.mode, now - 30 * DAY_MS, cents))
+                    Some(watch_stats(recs, rule.key, self.mode_of(rule), now - 30 * DAY_MS, cents))
                 } else {
                     None
                 };
-                let cs = if s.mode != "off" { Some(course_stats(recs, rule.key, &s.mode, now - 30 * DAY_MS)) } else { None };
+                let cs =
+                    if s.mode != "off" { Some(course_stats(recs, rule.key, self.mode_of(rule), now - 30 * DAY_MS)) } else { None };
                 let mut line = if rule.follow {
                     let f = &s.follow;
                     format!(
@@ -496,12 +507,16 @@ impl Taker {
                         g(f.bps),
                         g(f.bps)
                     );
-                    if let Some(sum) = follow_summary(recs, rule.key, &s.mode, now - 30 * DAY_MS) {
+                    if let Some(sum) = follow_summary(recs, rule.key, self.mode_of(rule), now - 30 * DAY_MS) {
                         line += &format!("｜近 30 天{sum}");
                     }
                 }
                 if rule.momentum && s.hedge_shares > 0 {
                     line += &format!("｜每场最多 {} 份", s.hedge_shares);
+                }
+                // (its last settled windows won less than their price needs: said where it is seen first)
+                if let Some(f) = crate::rules::recent_form(recs, rule.key, crate::rules::FORM_WINDOWS).filter(|f| f.t("below")) {
+                    line += &format!("｜⚠️ {}", crate::rules::form_text(&f));
                 }
                 line += &format!("：{}", rule.when);
                 if let Some(w) = nxt {
@@ -559,6 +574,23 @@ impl Taker {
                             st.get("won_life").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0
                         );
                     }
+                    // (the offers got against the offers missed: did the others take the better ones?)
+                    if st.i("missed_told") != 0 {
+                        let rate = |right: i64, told: i64| if told > 0 { format!("{:.0}%", 100.0 * right as f64 / told as f64) } else { "—".into() };
+                        line += &format!(
+                            "；结算后：买到的 {} 场{} {}/{}（{}），没买到的 {} 场买了的话{} {}/{}（{}）",
+                            st.i("bought_told"),
+                            rule.word(),
+                            st.i("bought_right"),
+                            st.i("bought_told"),
+                            rate(st.i("bought_right"), st.i("bought_told")),
+                            st.i("missed_told"),
+                            rule.word(),
+                            st.i("missed_right"),
+                            st.i("missed_told"),
+                            rate(st.i("missed_right"), st.i("missed_told"))
+                        );
+                    }
                 }
                 if let Some(cs) = cs.filter(|cs| cs.i("windows") != 0) {
                     let shares = cs.f("shares");
@@ -582,7 +614,12 @@ impl Taker {
             }
         }
         if s.mode != "off" {
-            let all = races(recs, &s.mode, now - 30 * DAY_MS);
+            let mut all = races(recs, &s.mode, now - 30 * DAY_MS);
+            if s.mode == "on" && !s.paper_rules.is_empty() {
+                // (the rules that record only: their windows beside the real ones, newest first — each order says 只记录)
+                all.extend(races(recs, "paper", now - 30 * DAY_MS).into_iter().filter(|r| s.paper_rule(&r.s("rule"))));
+                all.sort_by_key(|r| std::cmp::Reverse(r.i("start_ms")));
+            }
             let rows: Vec<&Obj> = all.iter().take(RACES_SHOWN).collect();
             if !rows.is_empty() {
                 lines.push(format!(

@@ -128,6 +128,15 @@ pub fn market_slug(key: &str) -> &str {
     key.strip_suffix(HEDGE_SUFFIX).unwrap_or(key)
 }
 
+/// The rule whose window a key track_key() made is: the one of its kind (the key's suffix) whose windows start at the slug's
+/// time (its last part, in seconds) on its market; None for a key no rule's window has.
+pub fn rule_for_key(key: &str) -> Option<&'static Rule> {
+    let momentum = key.ends_with(HEDGE_SUFFIX);
+    let slug = market_slug(key);
+    let start = slug.rsplit('-').next()?.parse::<i64>().ok()? * 1000;
+    RULES.iter().find(|r| r.momentum == momentum && r.spec().slug_of(start) == slug && r.matches(start))
+}
+
 /// 涨 / 跌: the word of a side.
 pub fn word_of(side: &str) -> &'static str {
     if side == "up" { "涨" } else { "跌" }
@@ -620,13 +629,66 @@ fn mid(xs: Vec<f64>) -> Value {
 /// What the watches of a rule's windows saw since ``since_ms``. "offered" counts the windows that had an offer at the price in
 /// force when each was watched (its range: "cents_lo" … "cents_hi"); "best_in", those whose lowest offer seen was at or under
 /// ``cents_now`` — the price set now (0: not counted) — so a price changed since is judged on what was there.
+/// How many of a rule's last settled real windows its form is judged on (recent_form): fewer, none judged.
+pub const FORM_WINDOWS: usize = 10;
+
+/// A rule's last ``n`` settled real windows that bought (the latest ends first): how many won, the average price paid, and
+/// the share that must win at that price for no loss (Predict's fee counted: rate × min(p, 1 − p) of a share, in shares) —
+/// {"n", "wins", "avg", "even", "below"}; None with fewer than ``n``.
+pub fn recent_form(recs: &Recs, rule: &str, n: usize) -> Option<Obj> {
+    let mut done: Vec<&Obj> =
+        recs.values().filter(|r| r.s("rule") == rule && r.s("mode") == "on" && !r.none("pnl") && filled(r) > DUST).collect();
+    if done.len() < n {
+        return None;
+    }
+    done.sort_by_key(|r| -r.i("end_ms"));
+    let last = &done[..n];
+    let wins = last.iter().filter(|r| r.f("pnl") > DUST).count();
+    let (spent, shares): (f64, f64) = last.iter().map(|r| (cost(r), filled(r))).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let avg = if shares > 0.0 { spent / shares } else { 0.0 };
+    let bps = last.iter().flat_map(|r| orders(r)).map(order_bps).max().unwrap_or(200);
+    let even = if avg > 0.0 { avg / (1.0 - fee_share(avg, bps)) } else { 1.0 };
+    let mut out = Obj::new();
+    out.insert("n".into(), json!(n));
+    out.insert("wins".into(), json!(wins));
+    out.insert("avg".into(), jf(round_to(avg, 4)));
+    out.insert("even".into(), jf(round_to(even, 4)));
+    out.insert("below".into(), json!((wins as f64) < even * n as f64 - 1e-9));
+    Some(out)
+}
+
+/// recent_form() said: "近 10 场赢 4 场（40%），按均价 57.0¢ 不亏要 58%".
+pub fn form_text(f: &Obj) -> String {
+    format!(
+        "近 {} 场赢 {} 场（{:.0}%），按均价 {:.1}¢ 不亏要 {:.0}%",
+        f.i("n"),
+        f.i("wins"),
+        100.0 * f.f("wins") / f.f("n").max(1.0),
+        f.f("avg") * 100.0,
+        f.f("even") * 100.0
+    )
+}
+
 pub fn watch_stats(recs: &Recs, rule: &str, mode: &str, since_ms: i64, cents_now: i64) -> Obj {
-    let seen: Vec<&Obj> = recs
+    let pairs: Vec<(&Obj, &Obj)> = recs
         .values()
         .filter(|r| r.s("rule") == rule && r.s("mode") == mode)
-        .filter_map(|r| r.obj("seen"))
-        .filter(|x| x.i("start_ms") >= since_ms && !x.t("open"))
+        .filter_map(|r| r.obj("seen").map(|x| (r, x)))
+        .filter(|(_, x)| x.i("start_ms") >= since_ms && !x.t("open"))
         .collect();
+    let seen: Vec<&Obj> = pairs.iter().map(|(_, x)| *x).collect();
+    // (the windows whose offer showed, settled: those bought, and those whose offer went to others — the rule's side right?)
+    let side = rule_of(rule).map(|r| r.side).unwrap_or("");
+    let told = |bought: bool| -> (usize, usize) {
+        let settled: Vec<&Obj> = pairs
+            .iter()
+            .filter(|(r, x)| x.f("offer_max") > 0.0 && (x.f("bought") > DUST) == bought && !r.s("result").is_empty())
+            .map(|(r, _)| *r)
+            .collect();
+        (settled.len(), settled.iter().filter(|r| r.s("result") == side).count())
+    };
+    let (bought_told, bought_right) = told(true);
+    let (missed_told, missed_right) = told(false);
     let offers: Vec<&Obj> = seen.iter().copied().filter(|x| x.f("offer_max") > 0.0).collect();
     let lost: Vec<&Obj> = offers.iter().copied().filter(|x| x.t("gone_ms") && x.f("bought") <= DUST).collect();
     let won: Vec<&Obj> = offers.iter().copied().filter(|x| x.t("gone_ts") && x.t("offer_ts") && x.f("bought") > DUST).collect();
@@ -655,6 +717,10 @@ pub fn watch_stats(recs: &Recs, rule: &str, mode: &str, since_ms: i64, cents_now
     out.insert("life".into(), mid_i(lost.iter().map(|x| stood(x).max(0)).collect()));
     out.insert("won".into(), json!(won.len()));
     out.insert("won_life".into(), mid_i(won.iter().map(|x| stood(x).max(0)).collect()));
+    out.insert("bought_told".into(), json!(bought_told));
+    out.insert("bought_right".into(), json!(bought_right));
+    out.insert("missed_told".into(), json!(missed_told));
+    out.insert("missed_right".into(), json!(missed_right));
     let prices: Vec<i64> = seen.iter().map(|x| x.i("cents")).filter(|c| *c > 0).collect();
     out.insert("cents_lo".into(), opt_i(prices.iter().copied().min()));
     out.insert("cents_hi".into(), opt_i(prices.iter().copied().max()));

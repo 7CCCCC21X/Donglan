@@ -305,7 +305,7 @@ impl Taker {
                 )
             };
         }
-        if self.settings.mode == "paper" && rec_orders(rec).any(|o| o.t("paper") && o.t("live") == course) {
+        if self.mode_of(rule) == "paper" && rec_orders(rec).any(|o| o.t("paper") && o.t("live") == course) {
             return format!(
                 "只记录：这一场{}已记过（只记一次：没真买，盘口上的单还在，再记就重复了）",
                 if course { "盘中" } else { "" }
@@ -683,6 +683,9 @@ impl Taker {
         }
         if self.settings.max_day_usd != 0.0 && limit > Decimal::ZERO {
             let left = self.settings.max_day_usd - crate::rules::spent_on(self.recent_refs(), &day_of(now), &self.settings.mode);
+            take = take.min(crate::rules::f64_dec(left.max(0.0)) / limit);
+        }
+        if let (Some(left), true) = (self.risk_left(None), limit > Decimal::ZERO) {
             take = take.min(crate::rules::f64_dec(left.max(0.0)) / limit);
         }
         take.floor().max(Decimal::ZERO)

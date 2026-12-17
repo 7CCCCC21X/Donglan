@@ -471,6 +471,10 @@ pub struct Taker {
     pub recent_keys: HashSet<String>,
     pub pnl_epoch: u64,
     pub pnl_held: RefCell<Option<((String, u64, usize), f64)>>,
+    /// The rule each window key is (rules::rule_for_key), kept: a key's rule never changes
+    pub key_rules: RefCell<HashMap<String, Option<&'static str>>>,
+    /// The rules whose recent form is under their price's break-even, alarmed once each until it is not (check_form)
+    pub form_alarmed: std::collections::BTreeSet<String>,
     pub next_win: u64,
     /// how long an order with no journal line waits for its record to reach the disk (s)
     pub flush_wait_s: f64,
@@ -694,6 +698,8 @@ impl Taker {
             recent_keys: HashSet::new(),
             pnl_epoch: 0,
             pnl_held: RefCell::new(None),
+            key_rules: RefCell::new(HashMap::new()),
+            form_alarmed: std::collections::BTreeSet::new(),
             next_win: 0,
             flush_wait_s: 10.0,
             lookup_s: control::TEST_LOOKUP_S,
@@ -741,7 +747,56 @@ impl Taker {
     }
 
     pub fn key_of(&self, slug: &str, mode: Option<&str>) -> String {
-        rid(slug, mode.unwrap_or(&self.settings.mode))
+        rid(slug, mode.unwrap_or_else(|| self.mode_for(slug)))
+    }
+
+    /// After a real window of rule ``key`` settled: its last FORM_WINDOWS settled windows won less than their average price
+    /// needs (rules::recent_form) — alarmed once, until the form is back over it.
+    pub fn check_form(&mut self, key: &str) {
+        let form = crate::rules::recent_form(&self.recs, key, crate::rules::FORM_WINDOWS);
+        match form.filter(|f| f.t("below")) {
+            Some(f) => {
+                if self.form_alarmed.insert(key.to_string()) {
+                    let name = rule_of(key).map(|r| r.name).unwrap_or(key);
+                    self.alarm(&format!(
+                        "⚠️ 规则吃单：{name} {}：最近的结果不够这个价格要的胜率。看看要不要先停（价格设 0）或改成只记录（RULE_PAPER_RULES），/review 看明细",
+                        crate::rules::form_text(&f)
+                    ));
+                }
+            }
+            None => {
+                self.form_alarmed.remove(key);
+            }
+        }
+    }
+
+    /// The mode ``rule``'s windows trade in: the service's — a rule of RULE_PAPER_RULES records only while it is on.
+    pub fn mode_of(&self, rule: &Rule) -> &str {
+        if self.settings.mode == "on" && self.settings.paper_rule(rule.key) { "paper" } else { &self.settings.mode }
+    }
+
+    /// mode_of() the rule of window key ``slug`` (rules::rule_for_key, kept); the service's for a key of none.
+    pub fn mode_for(&self, slug: &str) -> &str {
+        if self.settings.paper_rules.is_empty() || self.settings.mode != "on" {
+            return &self.settings.mode;
+        }
+        let known = self.key_rules.borrow().get(slug).copied();
+        let rule = match known {
+            Some(rule) => rule,
+            None => {
+                let rule = crate::rules::rule_for_key(slug).map(|r| r.key);
+                let mut kept = self.key_rules.borrow_mut();
+                if kept.len() > 2_000 {
+                    kept.clear();
+                }
+                kept.insert(slug.to_string(), rule);
+                rule
+            }
+        };
+        match rule.and_then(rule_of) {
+            Some(rule) => self.mode_of(rule),
+            None => &self.settings.mode,
+        }
     }
 
     pub fn record(&self, slug: &str, mode: Option<&str>) -> Option<&Obj> {
@@ -1027,6 +1082,32 @@ impl Taker {
         false
     }
 
+    /// The real windows' money still at stake (not settled): their fills at cost, their orders not final at their limit
+    /// (``excluding`` an order's hash — the one being judged — and orders over that bought nothing). Lost whole at worst.
+    pub fn open_risk(&self, excluding: Option<&str>) -> f64 {
+        let mut total = 0.0;
+        for rec in self.recent_refs() {
+            if rec.sv("mode") != "on" || !rec.none("pnl") {
+                continue;
+            }
+            for o in rec_orders(rec) {
+                let state = o.state();
+                if o.t("paper") || never_placed(state) || excluding.is_some_and(|h| !h.is_empty() && o.sv("hash") == h) {
+                    continue;
+                }
+                total += if is_final(state) { o.f("filled") * crate::rules::order_avg(o) } else { o.f("shares") * o.f("limit") };
+            }
+        }
+        total
+    }
+
+    /// RULE_MAX_DAILY_LOSS_USD by the worst case: what may still go on new orders today — the day's settled P&L, less all the
+    /// money at stake not yet settled (open_risk, lost whole), above the day's floor. None with no cap.
+    pub fn risk_left(&self, excluding: Option<&str>) -> Option<f64> {
+        let floor = self.loss_floor()?;
+        Some(self.today_pnl() - self.open_risk(excluding) - floor)
+    }
+
     /// Why the day's loss stop holds now ("" when it does not): the P&L at the floor, or there earlier today.
     pub fn loss_stop_why(&self) -> String {
         let Some(floor) = self.loss_floor() else { return String::new() };
@@ -1068,6 +1149,19 @@ impl Taker {
         let stop = self.loss_stop_why();
         if !stop.is_empty() {
             return stop;
+        }
+        // (the worst case: everything not settled lost, this order with it — the stop's floor never passed by orders that were
+        // all bought before the first of them settled)
+        if let Some(left) = self.risk_left(excluding) {
+            if left < usd - 1e-9 {
+                return format!(
+                    "算上没结算的仓位 ${}，再下这张 ${}，今天最坏亏到 {}，过了 RULE_MAX_DAILY_LOSS_USD 的停机线 {}：不开新单",
+                    crate::util::comma(self.open_risk(excluding), 2),
+                    crate::util::comma(usd, 2),
+                    money(self.today_pnl() - self.open_risk(excluding) - usd),
+                    money(self.loss_floor().unwrap_or(0.0))
+                );
+            }
         }
         let why = self.calendar_why(self.now());
         if !why.is_empty() {

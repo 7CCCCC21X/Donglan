@@ -358,6 +358,9 @@ pub struct RuleSettings {
     pub shut_each: [Option<i64>; 4],
     /// RULE_GOLD_HEDGE_SHARES: 黄金休市跌后买跌's shares a window (0: RULE_GOLD_SHARES)
     pub hedge_shares: i64,
+    /// RULE_PAPER_RULES: rules (their keys) that record only — what they would buy at the book's prices, no order — while the
+    /// others trade (RULE_TAKER on): a new rule tried on Predict's real books before money goes on it
+    pub paper_rules: Vec<String>,
 }
 
 impl Default for RuleSettings {
@@ -376,6 +379,7 @@ impl Default for RuleSettings {
             gold_live: GoldLive::default(),
             shut_each: [None; 4],
             hedge_shares: 0,
+            paper_rules: vec![],
         }
     }
 }
@@ -416,6 +420,10 @@ impl RuleSettings {
     }
     pub fn shares_of(&self, market: &str) -> i64 {
         self.shares.iter().find(|(k, _)| k == market).map(|(_, c)| *c).unwrap_or(0)
+    }
+    /// Whether rule ``key`` records only (RULE_PAPER_RULES).
+    pub fn paper_rule(&self, key: &str) -> bool {
+        self.paper_rules.iter().any(|k| k == key)
     }
     /// A window's shares by ``rule``: its market's (RULE_GOLD_SHARES, RULE_OIL_SHARES) — 黄金休市跌后买跌's its own when set.
     pub fn shares_for(&self, rule: &crate::rules::Rule) -> i64 {
@@ -492,6 +500,7 @@ impl RuleSettings {
             shut_each[slot] = Some(c);
         }
         let hedge_shares = bounded(e, "RULE_GOLD_HEDGE_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
+        let paper_rules = paper_rules_of(get(e, "RULE_PAPER_RULES", ""))?;
         // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
         let presend = Presend::parse(e)?;
         let follow = Follow::parse(e)?;
@@ -510,8 +519,28 @@ impl RuleSettings {
             gold_live,
             shut_each,
             hedge_shares,
+            paper_rules,
         })
     }
+}
+
+/// RULE_PAPER_RULES: rule keys, by commas or spaces ("", off or none: no rule); each one of RULES'.
+pub fn paper_rules_of(raw: &str) -> Result<Vec<String>, String> {
+    let raw = raw.trim().to_lowercase();
+    if raw.is_empty() || raw == "off" || raw == "none" {
+        return Ok(vec![]);
+    }
+    let mut out: Vec<String> = vec![];
+    for key in raw.split(|c: char| c == ',' || c == '，' || c.is_whitespace()).filter(|k| !k.is_empty()) {
+        if crate::rules::rule_of(key).is_none() {
+            let known: Vec<&str> = crate::rules::RULES.iter().map(|r| r.key).collect();
+            return Err(format!("RULE_PAPER_RULES 写规则名（逗号分开，off = 没有），可选：{}；“{key}”不是", known.join("、")));
+        }
+        if !out.iter().any(|k| k == key) {
+            out.push(key.to_string());
+        }
+    }
+    Ok(out)
 }
 
 pub fn bounded(e: &Env, name: &str, default: f64, low: f64, high: f64, integer: bool) -> Result<f64, String> {

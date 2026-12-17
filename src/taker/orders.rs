@@ -690,9 +690,12 @@ pub fn settle_every(since_end_ms: i64) -> i64 {
     }
 }
 
-/// A follow rule's window that bought nothing, reviewed (its record has "lean") and not yet told which way it settled.
+/// A window that bought nothing and not yet told which way it settled, to be reviewed: a follow rule's (its record has "lean"),
+/// or one whose offer at the rule's price showed and went to others (its watch's offer_ms) — set beside the ones bought: did
+/// the offers this taker missed settle better or worse than those it got?
 pub fn review_due(rec: &Obj) -> bool {
-    rec.t("follow") && rec.obj("lean").is_some() && rec.s("result").is_empty() && filled(rec) <= DUST && rec.t("market_id")
+    let reviewed = (rec.t("follow") && rec.obj("lean").is_some()) || rec.obj("seen").is_some_and(|s| s.t("offer_ms"));
+    reviewed && rec.s("result").is_empty() && filled(rec) <= DUST && rec.t("market_id")
 }
 
 /// What a share the record holds paid at the settlement: by the outcome it bought (its indexSet) — the winning outcome's
@@ -814,6 +817,9 @@ pub async fn settle(me: &Me) {
         let (mode, rule_key, side, bought, rec_name) = (rec.s("mode"), rec.s("rule"), rec.s("side"), filled(rec), rec.s("name"));
         t.pnl_epoch += 1;
         t.save_key(&key);
+        if mode == "on" {
+            t.check_form(&rule_key);
+        }
         let word = if pnl > DUST {
             "赢"
         } else if pnl < -DUST {

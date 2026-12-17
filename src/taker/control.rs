@@ -442,7 +442,13 @@ pub async fn self_check(me: &Me) -> String {
         if allowed { "允许" } else { "不是 on（不会真实下单）" },
         if paused.is_empty() { "没暂停".to_string() } else { format!("已暂停：{paused}") },
         money(today),
-        floor.map(|f| format!("（停机线 {}）", money(f))).unwrap_or_else(|| "（不设日亏损停机）".into())
+        floor
+            .map(|f| {
+                let open = me.borrow().open_risk(None);
+                let worst = if open > 0.0 { format!("；没结算的 ${}，全亏的话 {}", comma(open, 2), money(today - open)) } else { String::new() };
+                format!("（停机线 {}{worst}）", money(f))
+            })
+            .unwrap_or_else(|| "（不设日亏损停机）".into())
     ));
     let live = s.mode == "on";
     if live && !allowed {

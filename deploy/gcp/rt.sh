@@ -59,6 +59,19 @@ case "${RT_IMPL:-}" in
   ""|rust|python) ;;
   *) die "RT_IMPL 只能是 rust 或 python（现在是 ${RT_IMPL}）" ;;
 esac
+if [ "${RT_IMPL:-}" = python ] && [ "${RT_PYTHON_OK:-}" != yes ]; then
+  # (the Python version is frozen at an older rule set: switched to by mistake, the trading changes without a word)
+  echo "注意：Python 版停在旧版本，没有这些（换过去它们全部不起作用，有的会按旧规则买）："
+  echo "  · 原油休市 4 档按币安价差选边（Python 版还是固定买跌）和盘中门槛"
+  echo "  · 黄金休市 4 档每场单独设价、黄金休市跌后买跌、黄金盘中按价差判断"
+  echo "  · RULE_PAPER_RULES（单条规则只记录）、日亏损停机线算上没结算的仓位、新的预发单设置"
+  if [ -t 0 ]; then
+    read -r -p "确定换回 Python 版？输入 yes 继续：" ok
+  else
+    ok=""
+  fi
+  [ "$ok" = yes ] || die "没换（在终端里运行并输入 yes，或先设 RT_PYTHON_OK=yes）"
+fi
 [ -n "$PROJECT" ] || die "没有选 Google Cloud 项目：先运行 gcloud config set project 你的项目ID"
 G=(--project "$PROJECT")
 Z=(--zone "$ZONE")

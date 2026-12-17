@@ -417,6 +417,11 @@ impl Taker {
             w.borrow_mut().word = super::off_word(&self.settings, rule).into();
             return None;
         }
+        if self.mode_of(rule) != "on" {
+            drop(b);
+            w.borrow_mut().word = "这条规则只记录（RULE_PAPER_RULES）：不发预发单，卖单出现时按盘口记一次".into();
+            return None;
+        }
         // (RULE_PRESEND_SHARES: the window full by its fills — the pre-sent orders on their way may hold more than its shares)
         let own = self.settings.presend.shares > 0;
         let done = self.finished_with(slug, rule, false, !own);
