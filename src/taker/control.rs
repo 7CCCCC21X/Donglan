@@ -525,7 +525,7 @@ pub async fn self_check(me: &Me) -> String {
                         let need = RULES
                             .iter()
                             .filter(|rule| live_rule(&s, rule))
-                            .map(|rule| s.shares_of(rule.market) as f64 * s.price(rule.key) as f64 / 100.0)
+                            .map(|rule| s.shares_of(rule.market) as f64 * s.top_price(rule.key) as f64 / 100.0)
                             .fold(0.0, f64::max);
                         let usd = t.usd(None).unwrap_or(0.0);
                         let mut text = format!("余额：USDT {}（可用 {}）", comma(from_wei(usdt), 2), comma(usd, 2));

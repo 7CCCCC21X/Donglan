@@ -38,6 +38,18 @@ pub const RULE_DEFAULT_CENTS: [(&str, i64); 8] = [
     ("oil_open", 50),
     ("oil_0045", 0),
 ];
+/// 黄金休市 4 档's windows' own prices before their start (¢): New York 17:00, 17:15, 17:30, 17:45 — Beijing 06:00 … 06:45 in
+/// winter, 05:00 … 05:45 in summer. Unset: RULE_GOLD_SHUT_CENTS's; 0: that window is not bought before its start (its course as
+/// RULE_GOLD_SHUT_LIVE_CENTS says, its first minute held to this price: none then).
+pub const SHUT_EACH_KEYS: [&str; 4] =
+    ["RULE_GOLD_SHUT_1700_CENTS", "RULE_GOLD_SHUT_1715_CENTS", "RULE_GOLD_SHUT_1730_CENTS", "RULE_GOLD_SHUT_1745_CENTS"];
+
+/// Which of CME's break's quarter hours (New York 17:00 … 17:45) a window starting at ``start_ms`` is: 0 … 3; None for another.
+pub fn shut_slot(start_ms: i64) -> Option<usize> {
+    let (_, hour, minute) = clock::et_parts(start_ms);
+    (hour == 17 && minute % 15 == 0).then_some((minute / 15) as usize)
+}
+
 pub const RULE_MARKET_KEYS: [(&str, &str, &str); 2] =
     [("gold", "RULE_GOLD", "RULE_GOLD_SHARES"), ("oil", "RULE_OIL", "RULE_OIL_SHARES")];
 pub const RULE_LIVE_KEYS: [(&str, &str); 3] = [
@@ -214,17 +226,21 @@ impl Default for Presend {
 /// one the index is headed: chosen from the perpetual's mark price over the index (the premium, in basis points: 1 = 0.01%)
 /// less ``mid_bps`` (where the index stands still), from ``from_s`` seconds before the window's start and in its course
 /// (rules::follow_edges). Up once the index is expected to end ``bps`` or more above the start, Down as far below, nothing
-/// between. Rule settings as the others are: the settings file's, or saved over it by the bot's /set — in force at once.
+/// between — in the window's course ``live_bps`` (RULE_OIL_SHUT_LIVE_BPS): by then the index's own course since the start is
+/// counted, which says more than the premium alone (CLUSDT 2026-05-11 … 12-16, a minute in: 2 basis points or more ahead 84%
+/// right, 96% from 11-02 on, where 2 before the start is 74% / 75%). Rule settings as the others are: the settings file's,
+/// or saved over it by the bot's /set — in force at once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Follow {
     pub bps: f64,
+    pub live_bps: f64,
     pub mid_bps: f64,
     pub from_s: f64,
 }
 
 impl Default for Follow {
     fn default() -> Follow {
-        Follow { bps: 5.0, mid_bps: -1.0, from_s: 300.0 }
+        Follow { bps: 5.0, live_bps: 2.0, mid_bps: -1.0, from_s: 300.0 }
     }
 }
 
@@ -272,9 +288,14 @@ pub const FOLLOW_FROM_MAX_S: f64 = 3600.0;
 impl Follow {
     pub fn parse(e: &Env) -> Result<Follow, String> {
         let bps = bounded(e, "RULE_OIL_SHUT_BPS", 5.0, 0.5, 100.0, false)?;
+        let live_bps = bounded(e, "RULE_OIL_SHUT_LIVE_BPS", 2.0, 0.5, 100.0, false)?;
         let mid_bps = bounded(e, "RULE_OIL_SHUT_MID_BPS", -1.0, -50.0, 50.0, false)?;
         let from_s = bounded(e, "RULE_OIL_SHUT_FROM_S", 300.0, 20.0, FOLLOW_FROM_MAX_S, false)?;
-        Ok(Follow { bps, mid_bps, from_s })
+        Ok(Follow { bps, live_bps, mid_bps, from_s })
+    }
+    /// The threshold in force: in the window's course (``course``) RULE_OIL_SHUT_LIVE_BPS, before it RULE_OIL_SHUT_BPS.
+    pub fn bps_at(&self, course: bool) -> f64 {
+        if course { self.live_bps } else { self.bps }
     }
 }
 
@@ -330,6 +351,8 @@ pub struct RuleSettings {
     pub presend: Presend,
     pub follow: Follow,
     pub gold_live: GoldLive,
+    /// 黄金休市 4 档's windows' own prices (SHUT_EACH_KEYS), None: the rule's
+    pub shut_each: [Option<i64>; 4],
 }
 
 impl Default for RuleSettings {
@@ -346,6 +369,7 @@ impl Default for RuleSettings {
             presend: Presend::default(),
             follow: Follow::default(),
             gold_live: GoldLive::default(),
+            shut_each: [None; 4],
         }
     }
 }
@@ -362,6 +386,21 @@ impl RuleSettings {
     }
     pub fn price(&self, key: &str) -> i64 {
         self.cents.iter().find(|(k, _)| k == key).map(|(_, c)| *c).unwrap_or(0)
+    }
+    /// The rule's price before its window starting at ``start_ms`` (¢): a 黄金休市 4 档 window's own (SHUT_EACH_KEYS) when set,
+    /// else the rule's.
+    pub fn price_at(&self, key: &str, start_ms: i64) -> i64 {
+        match shut_slot(start_ms).filter(|_| key == "gold_shut") {
+            Some(slot) => self.shut_each[slot].unwrap_or_else(|| self.price(key)),
+            None => self.price(key),
+        }
+    }
+    /// The rule's highest price over its windows (¢): above 0 while it buys before one of them at least.
+    pub fn top_price(&self, key: &str) -> i64 {
+        if key != "gold_shut" {
+            return self.price(key);
+        }
+        self.shut_each.iter().map(|own| own.unwrap_or_else(|| self.price(key))).max().unwrap_or(0)
     }
     pub fn on(&self, market: &str) -> bool {
         self.markets.contains(market)
@@ -428,6 +467,20 @@ impl RuleSettings {
                         RULE_MAX_DAY_USD 0～1000000（每天最多花多少，0 = 不限）"
                 .into());
         }
+        let mut shut_each = [None; 4];
+        for (slot, name) in SHUT_EACH_KEYS.iter().enumerate() {
+            let raw = get(e, name, "").trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let c = int_of(name, raw)?;
+            if !(c == 0 || (1..=95).contains(&c)) {
+                return Err(format!(
+                    "{name} 是空（和 RULE_GOLD_SHUT_CENTS 一样）、0（这一场开场前不买）或 1～95（¢，这一场开场前的最高买价），现在是 {c}"
+                ));
+            }
+            shut_each[slot] = Some(c);
+        }
         // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
         let presend = Presend::parse(e)?;
         let follow = Follow::parse(e)?;
@@ -444,6 +497,7 @@ impl RuleSettings {
             presend,
             follow,
             gold_live,
+            shut_each,
         })
     }
 }

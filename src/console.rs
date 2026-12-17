@@ -69,7 +69,43 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["0", "55", "58", "60", "65"]),
                     "¢",
                     "不做",
-                    "纽约 17:00–17:45、周一至周四 CME 每天休市的 4 个 15 分钟（北京冬令时 06:00–06:45，夏令时 05:00–05:45）：2025-12 至 2026-11 涨占 90%（6 月起指数在休市时也在动，涨占 84%）",
+                    "纽约 17:00–17:45、周一至周四 CME 每天休市的 4 个 15 分钟（北京冬令时 06:00–06:45，夏令时 05:00–05:45）：2025-12 至 2026-11 涨占 90%（6 月起指数在休市时也在动，涨占 84%）。下面 4 项可以给每一场单独设价",
+                ),
+                f(
+                    "RULE_GOLD_SHUT_1700_CENTS",
+                    "休市 4 档·第 1 场（纽约 17:00）",
+                    "number",
+                    json!(["0", "55", "58", "60"]),
+                    "¢",
+                    "开场前不买",
+                    "北京冬令时 06:00（夏令时 05:00）这一场开场前的最高价；空 = 和上面“休市 4 档”一样（/reset 设置名 回到空）。0 = 这一场开场前不买（盘中照“休市 4 档·盘中”）。5–11 月这一场涨 94%，12 月 8/11",
+                ),
+                f(
+                    "RULE_GOLD_SHUT_1715_CENTS",
+                    "休市 4 档·第 2 场（纽约 17:15）",
+                    "number",
+                    json!(["0", "55", "58", "60"]),
+                    "¢",
+                    "开场前不买",
+                    "北京冬令时 06:15（夏令时 05:15）这一场开场前的最高价；空 = 和上面一样，0 = 这一场开场前不买。5–11 月涨 88%，12 月 7/11",
+                ),
+                f(
+                    "RULE_GOLD_SHUT_1730_CENTS",
+                    "休市 4 档·第 3 场（纽约 17:30）",
+                    "number",
+                    json!(["0", "55", "58", "60"]),
+                    "¢",
+                    "开场前不买",
+                    "北京冬令时 06:30（夏令时 05:30）这一场开场前的最高价；空 = 和上面一样，0 = 这一场开场前不买。5–11 月涨 81%，12 月 7/11",
+                ),
+                f(
+                    "RULE_GOLD_SHUT_1745_CENTS",
+                    "休市 4 档·第 4 场（纽约 17:45）",
+                    "number",
+                    json!(["0", "52", "55", "58"]),
+                    "¢",
+                    "开场前不买",
+                    "北京冬令时 06:45（夏令时 05:45）这一场开场前的最高价；空 = 和上面一样，0 = 这一场开场前不买。5–11 月涨 74%（按 59¢ 买不亏要 60%），12 月只有 4/11",
                 ),
                 f(
                     "RULE_GOLD_SHUT_LIVE_CENTS",
@@ -200,16 +236,25 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["0", "70", "80", "90"]),
                     "¢",
                     "盘中不买",
-                    "开场后接着买（开场 3 秒后到结束前 15 秒）：按指数已经比起点走了多少、加上价差还会把它拉多远来算，预期领先到门槛才买。第 1 分钟最高按开场前的价格",
+                    "开场后接着买（开场 3 秒后到结束前 15 秒）：按指数已经比起点走了多少、加上价差还会把它拉多远来算，预期领先到“盘中门槛”才买。第 1 分钟最高按开场前的价格",
                 ),
                 f(
                     "RULE_OIL_SHUT_BPS",
-                    "休市 4 档·按价差：门槛",
+                    "休市 4 档·按价差：开场前门槛",
                     "number",
                     json!(["3", "5", "8", "10"]),
                     "基点",
                     "",
-                    "0.5～100（1 基点 = 0.01%）：溢价减去中性点后 ≥ 这个数买涨、≤ 负这个数买跌，中间不买（开场后按预期领先算）。越大越准、场次越少",
+                    "0.5～100（1 基点 = 0.01%）：开场前，溢价减去中性点后 ≥ 这个数买涨、≤ 负这个数买跌，中间不买。越大越准、场次越少",
+                ),
+                f(
+                    "RULE_OIL_SHUT_LIVE_BPS",
+                    "休市 4 档·按价差：盘中门槛",
+                    "number",
+                    json!(["1.5", "2", "3", "5"]),
+                    "基点",
+                    "",
+                    "0.5～100：开场后按指数已经走的加上价差还会拉的，预期领先 ≥ 这个数才买（要设了“盘中不高于”）。开场后指数自己走的一段比价差准：2026-05～12 的数据，开场后 1 分钟预期领先 ≥2 基点赢 84%（11 月以来 96%），开场前同样 2 基点只有 74%",
                 ),
                 f(
                     "RULE_OIL_SHUT_MID_BPS",
@@ -456,6 +501,9 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     for (key, name) in RULE_LIVE_KEYS {
         out.insert(name.to_string(), settings.live_price(key).to_string());
     }
+    for (own, name) in settings.shut_each.iter().zip(crate::config::SHUT_EACH_KEYS) {
+        out.insert(name.to_string(), own.map(|c| c.to_string()).unwrap_or_default());
+    }
     out.insert("RULE_GOLD".into(), if settings.on("gold") { "on" } else { "off" }.into());
     out.insert("RULE_OIL".into(), if settings.on("oil") { "on" } else { "off" }.into());
     out.insert("RULE_GOLD_SHARES".into(), settings.shares_of("gold").to_string());
@@ -470,6 +518,7 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_GOLD_LIVE_MID_BPS".into(), num(gl.mid_bps));
     let f = &settings.follow;
     out.insert("RULE_OIL_SHUT_BPS".into(), num(f.bps));
+    out.insert("RULE_OIL_SHUT_LIVE_BPS".into(), num(f.live_bps));
     out.insert("RULE_OIL_SHUT_MID_BPS".into(), num(f.mid_bps));
     out.insert("RULE_OIL_SHUT_FROM_S".into(), num(f.from_s));
     let p = &settings.presend;

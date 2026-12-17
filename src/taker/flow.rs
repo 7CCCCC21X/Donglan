@@ -117,13 +117,13 @@ impl Taker {
                 && at - QUIET_BEFORE_MS <= now
                 && now < at + QUIET_AFTER_MS
                 && now < w.start - STOP_MS
-                && self.settings.price(rule.key) > 0
+                && self.settings.price_at(rule.key, w.start) > 0
             {
                 (at + QUIET_AFTER_MS, false)
             } else if begins - QUIET_BEFORE_MS <= now
                 && now < begins + COURSE_QUIET_MS
                 && self.live_cents(rule) > 0
-                && self.settings.price(rule.key) > 0
+                && self.settings.price_at(rule.key, w.start) > 0
             {
                 (begins + COURSE_QUIET_MS, true)
             } else if Self::rushing(&w) {
@@ -185,7 +185,7 @@ impl Taker {
                 course |= self.phase(&w, now) == "live" || self.follow_ahead(&w, now);
                 near |= (now >= w.start - WARM_MS && self.live_cents(rule) > 0)
                     || (rule.follow && live_rule(&self.settings, rule) && now >= self.follow_from(&w) - WARM_MS);
-                soon |= w.market.is_some() && 0 <= w.start - now && w.start - now <= NEAR_MS && self.settings.price(rule.key) > 0;
+                soon |= w.market.is_some() && 0 <= w.start - now && w.start - now <= NEAR_MS && self.settings.price_at(rule.key, w.start) > 0;
                 listed |= w.market.is_some();
             }
         }
@@ -282,7 +282,8 @@ impl Taker {
     /// A follow rule's side for window ``w`` (``slug``) now, from Binance's perpetual: its mark price over the index (Lean.premium)
     /// less RULE_OIL_SHUT_MID_BPS — before the start the way the index is headed; in the course where it stands
     /// against the start plus the part of the premium it still creeps through (rules::follow_edges). A side once the expected
-    /// lead reaches RULE_OIL_SHUT_BPS and the window has not bought the other one; none while the index or the mark is stale
+    /// lead reaches RULE_OIL_SHUT_BPS (in the course RULE_OIL_SHUT_LIVE_BPS) and the window has not bought the other one; none
+    /// while the index or the mark is stale
     /// (FOLLOW_STALE_MS), the two are not of one moment, or the index stands still (FOLLOW_STILL_MS: CME's break before
     /// 2026-05-11 — the premium then says nothing of where the window settles).
     pub fn lean(&self, slug: &str, w: &Win, now: i64) -> Lean {
@@ -295,11 +296,18 @@ impl Taker {
         // (where it stands, from the start line of the side that leads: the two lines are the same, or a hair apart)
         let stood = view.stands.map(|(up, down)| format!("、指数比起点 {:+.1} 基点", if edges.1 > edges.0 { -down } else { up }));
         let stood = stood.unwrap_or_default();
-        let mut side = crate::rules::follow_side(edges, f.bps);
+        // (before the start RULE_OIL_SHUT_BPS; in the course — the index's own way since the start counted — RULE_OIL_SHUT_LIVE_BPS)
+        let course = view.stands.is_some();
+        let bps = f.bps_at(course);
+        let mut side = crate::rules::follow_side(edges, bps);
         let edge = if side == "down" { edges.1 } else { edges.0.max(edges.1) };
         let mut why = String::new();
         if side.is_empty() {
-            why = format!("溢价 {raw:+.1} 基点{stood}，预期领先 {edge:.1} 基点，不到门槛 {} 基点，不买", crate::util::g(f.bps));
+            why = format!(
+                "溢价 {raw:+.1} 基点{stood}，预期领先 {edge:.1} 基点，不到{}门槛 {} 基点，不买",
+                if course { "盘中" } else { "" },
+                crate::util::g(bps)
+            );
         } else if let Some(held) = self.follow_held(slug).filter(|h| *h != side) {
             why = format!(
                 "这一场已经买了{}，现在按价差该买{}（溢价 {raw:+.1} 基点{stood}）：不换边",
@@ -383,13 +391,15 @@ impl Taker {
                 mark.insert("at".into(), json!(now - b.start));
                 match self.premium_view(&b, now, f.mid_bps) {
                     Ok(view) => {
-                        let side = crate::rules::follow_side(view.edges, f.bps);
+                        // (a mark taken late, past the start, is judged as the course is)
+                        let bps = f.bps_at(view.stands.is_some());
+                        let side = crate::rules::follow_side(view.edges, bps);
                         let toward = if view.edges.1 > view.edges.0 { "down" } else { "up" };
                         mark.insert("premium".into(), jf(round_to(view.raw, 3)));
                         mark.insert("edge".into(), jf(round_to(view.edges.0.max(view.edges.1), 3)));
                         mark.insert("side".into(), json!(side));
                         mark.insert("toward".into(), json!(toward));
-                        mark.insert("bps".into(), jf(f.bps));
+                        mark.insert("bps".into(), jf(bps));
                     }
                     Err((why, premium)) => {
                         mark.insert("why".into(), json!(why));
@@ -629,7 +639,8 @@ impl Taker {
                 if live_rule(&self.settings, rule) || course {
                     let back = if course { rule.spec().window_ms() - 1 } else { -STOP_MS };
                     for start in windows(rule, now - back, now + HORIZON_MS) {
-                        if !self.over_at(rule, start, now) {
+                        // (a 黄金休市 4 档 window set to 0 of its own, nothing in its course: not followed)
+                        if !self.over_at(rule, start, now) && (course || crate::rules::live_rule_at(&self.settings, rule, start)) {
                             want.insert(rule.spec().slug_of(start), (rule.key, start));
                         }
                     }
@@ -1342,7 +1353,7 @@ pub fn snipe_tick(me: &Me) -> bool {
                 continue;
             }
             let rule = b.rule();
-            if !crate::rules::live_rule(&t.settings, rule) || !t.finished(slug, rule, false).is_empty() {
+            if !crate::rules::live_rule_at(&t.settings, rule, b.start) || !t.finished(slug, rule, false).is_empty() {
                 continue;
             }
             due.push((b.rest_at.unwrap_or(0.0), slug.clone(), w.clone()));
@@ -1426,7 +1437,7 @@ pub fn verify_tick(me: &Me) {
                 continue; // (one in its sniping seconds is read at that pace: snipe_tick)
             }
             let rule = b.rule();
-            let on = if phase == "live" { t.live_cents(rule) > 0 } else { crate::rules::live_rule(&t.settings, rule) };
+            let on = if phase == "live" { t.live_cents(rule) > 0 } else { crate::rules::live_rule_at(&t.settings, rule, b.start) };
             if !on || !t.finished(slug, rule, phase == "live").is_empty() {
                 continue;
             }
@@ -1526,7 +1537,7 @@ fn prewarm(me: &Me, now: i64) {
             b.market.is_some()
                 && b.open_ms != 0
                 && !phase.is_empty()
-                && (phase == "live" || t.settings.price(rule.key) > 0)
+                && (phase == "live" || t.settings.price_at(rule.key, b.start) > 0)
                 && t.finished(slug, rule, phase == "live").is_empty()
         });
         if !buyable {

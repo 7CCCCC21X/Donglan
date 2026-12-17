@@ -111,7 +111,7 @@ impl Taker {
             let b = w.borrow();
             let rule = b.rule();
             let (at, end) = (self.moment(&b), b.end());
-            if at != 0 && now < at + QUIET_AFTER_MS && s.price(rule.key) > 0 {
+            if at != 0 && now < at + QUIET_AFTER_MS && s.price_at(rule.key, b.start) > 0 {
                 moments.insert(at);
             }
             if self.live_cents(rule) > 0 && now < end - LIVE_STOP_MS {
@@ -429,7 +429,8 @@ impl Taker {
                 continue;
             }
             for rule in RULES.iter().filter(|r| r.market == market) {
-                let (cents, during) = (s.price(rule.key), self.live_cents(rule));
+                // (the dearest window's: 黄金休市 4 档's may have their own, one of them at least bought before its start)
+                let (cents, during) = (s.top_price(rule.key), self.live_cents(rule));
                 if cents <= 0 && during <= 0 {
                     lines.push(format!("· {}：不做（价格设为 0）", rule.name));
                     continue;
@@ -454,11 +455,16 @@ impl Taker {
                         }
                     )
                 } else {
+                    let each = if rule.key == "gold_shut" { crate::rules::shut_each_text(s, now) } else { None };
                     format!(
                         "· {} 买{} {}",
                         rule.name,
                         rule.word(),
-                        if cents > 0 { format!("≤{cents}¢") } else { "盘前不买".into() }
+                        match each {
+                            Some(each) => format!("每场单独设价（{each}）"),
+                            None if cents > 0 => format!("≤{cents}¢"),
+                            None => "盘前不买".into(),
+                        }
                     )
                 };
                 if during > 0 {
@@ -468,6 +474,8 @@ impl Taker {
                             g(s.gold_live.bps),
                             g(s.gold_live.mid_bps)
                         )
+                    } else if rule.follow {
+                        format!("按已走的和价差算，预期领先 ≥{} 基点才买", g(s.follow.live_bps))
                     } else {
                         lead_note(rule)
                     };

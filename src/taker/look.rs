@@ -91,7 +91,7 @@ impl Taker {
         r.insert("end_ms".into(), json!(card.end_of(w.start)));
         r.insert("market_id".into(), json!(w.mid().unwrap_or_default()));
         r.insert("index_set".into(), json!(index_set));
-        r.insert("cents".into(), json!(self.settings.price(rule.key)));
+        r.insert("cents".into(), json!(self.settings.price_at(rule.key, w.start)));
         r.insert("orders".into(), json!([]));
         r.insert("created_ms".into(), json!(self.now()));
         r.insert("result".into(), json!(""));
@@ -136,7 +136,7 @@ impl Taker {
         }
         let Some(mid) = w.mid() else { return false };
         let (got, stamp) = (self.stream.held(&mid), self.stream.stamp(&mid));
-        let limit = Decimal::from(self.settings.price(rule.key)) / Decimal::from(100);
+        let limit = Decimal::from(self.settings.price_at(rule.key, w.start)) / Decimal::from(100);
         let (Some(got), Some(stamp)) = (got, stamp) else { return false };
         if limit <= Decimal::ZERO {
             return false;
@@ -189,13 +189,13 @@ impl Taker {
 
     pub fn save_watch(&mut self, slug: &str, w: &Win, rule: &Rule) {
         let Some(seen) = &w.seen else { return };
-        if w.market.is_none() || self.settings.mode == "off" || self.settings.price(rule.key) <= 0 || rule.follow {
+        if w.market.is_none() || self.settings.mode == "off" || self.settings.price_at(rule.key, w.start) <= 0 || rule.follow {
             return;
         }
         let mut rec = self.record(slug, None).cloned().unwrap_or_else(|| self.new_record(slug, w, rule, 0, None));
         let mut seen = seen.clone();
         seen.insert("start_ms".into(), json!(w.start));
-        seen.insert("cents".into(), json!(self.settings.price(rule.key)));
+        seen.insert("cents".into(), json!(self.settings.price_at(rule.key, w.start)));
         seen.insert("open".into(), json!(true));
         rec.insert("seen".into(), Value::Object(seen));
         self.save(rec);
@@ -208,7 +208,7 @@ impl Taker {
         if !seen.t("listed_ms")
             || w.market.is_none()
             || self.settings.mode == "off"
-            || self.settings.price(rule.key) <= 0
+            || self.settings.price_at(rule.key, w.start) <= 0
             || rule.follow
         {
             return;
@@ -216,7 +216,7 @@ impl Taker {
         let mut rec = self.record(slug, None).cloned().unwrap_or_else(|| self.new_record(slug, &w, rule, 0, None));
         let mut seen = seen.clone();
         seen.insert("start_ms".into(), json!(w.start));
-        seen.insert("cents".into(), json!(self.settings.price(rule.key)));
+        seen.insert("cents".into(), json!(self.settings.price_at(rule.key, w.start)));
         seen.insert("bought".into(), jf(round_to(filled(&rec), 4)));
         rec.insert("seen".into(), Value::Object(seen));
         self.save(rec);
@@ -343,8 +343,8 @@ pub fn presign(t: &mut Taker, now: i64) {
             continue;
         }
         let rule = b.rule();
-        let limit = Decimal::from(t.settings.price(rule.key)) / Decimal::from(100);
-        if rule.follow || !crate::rules::live_rule(&t.settings, rule) || !t.finished(&slug, rule, false).is_empty() {
+        let limit = Decimal::from(t.settings.price_at(rule.key, b.start)) / Decimal::from(100);
+        if rule.follow || !crate::rules::live_rule_at(&t.settings, rule, b.start) || !t.finished(&slug, rule, false).is_empty() {
             continue;
         }
         let rec = t.record(&slug, Some("on"));
@@ -425,7 +425,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.look_wall = now_ms();
         b.fresh = false;
         let indexed = std::mem::take(&mut b.indexed);
-        b.index_wall = if course && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
+        // (an index push's look: in the course, and a follow rule's before its start — its side moves with the index there too)
+        b.index_wall = if (course || rule.follow) && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
         if let Some(mid) = b.mid() {
             b.fresh = t.stream.changed.borrow().contains(&mid) && indexed == 0;
             t.stream.changed.borrow_mut().remove(&mid);
@@ -433,14 +434,14 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 watch_due.set(true);
             }
         }
-        if !course && !crate::rules::live_rule(&t.settings, rule) {
+        if !course && !crate::rules::live_rule_at(&t.settings, rule, b.start) {
             b.word = super::RULE_OFF_WORD.into();
             return Ok(());
         }
-        let mut cents = if course { t.live_cents(rule) } else { t.settings.price(rule.key) };
+        let mut cents = if course { t.live_cents(rule) } else { t.settings.price_at(rule.key, b.start) };
         let early = course && now - b.start < LIVE_FULL_MS;
         if early {
-            cents = cents.min(t.settings.price(rule.key));
+            cents = cents.min(t.settings.price_at(rule.key, b.start));
         }
         let done = t.finished(slug, rule, course);
         if !done.is_empty() {
@@ -449,7 +450,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 // the rule's price is on the record from its first sight and ends the pre-sending — the shares that come free
                 // are this look's to buy)
                 if let Some((bids, asks)) = b.mid().and_then(|mid| t.stream.book(&mid)) {
-                    let limit = Decimal::from(t.settings.price(rule.key)) / Decimal::from(100);
+                    let limit = Decimal::from(t.settings.price_at(rule.key, b.start)) / Decimal::from(100);
                     let levels = offered(&bids, &asks, rule.side, limit);
                     let best: Vec<Level> = offered(&bids, &asks, rule.side, Decimal::new(99, 2)).into_iter().take(1).collect();
                     b.book_at = b.mid().and_then(|mid| t.stream.stamp(&mid)).unwrap_or((0, 0));
@@ -901,9 +902,10 @@ pub async fn place(
         o.insert("seen".into(), jf(dec_f64(total(levels))));
         if course {
             o.insert("live".into(), json!(true));
-            if b.index_wall != 0 {
-                o.insert("index_wall".into(), json!(b.index_wall));
-            }
+        }
+        // (set off by Binance's push: in the course, or a follow rule's before its start)
+        if b.index_wall != 0 {
+            o.insert("index_wall".into(), json!(b.index_wall));
         }
         lean_onto(&mut o, &b);
         b.open_told = true;

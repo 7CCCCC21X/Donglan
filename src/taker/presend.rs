@@ -411,8 +411,8 @@ impl Taker {
     fn presend_one(&mut self, slug: &str, w: &W, now: i64, tail: bool) -> Option<(String, String, String, Rc<Vec<u8>>)> {
         let b = w.borrow();
         let rule = b.rule();
-        let cents = self.settings.price(rule.key);
-        if !crate::rules::live_rule(&self.settings, rule) {
+        let cents = self.settings.price_at(rule.key, b.start);
+        if !crate::rules::live_rule_at(&self.settings, rule, b.start) {
             drop(b);
             w.borrow_mut().word = super::RULE_OFF_WORD.into();
             return None;

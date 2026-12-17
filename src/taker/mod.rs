@@ -893,7 +893,7 @@ impl Taker {
         }
         head.insert("start".into(), json!(w.start));
         head.insert("moment".into(), json!(self.moment(w)));
-        head.insert("limit".into(), json!(self.settings.price(rule.key)));
+        head.insert("limit".into(), json!(self.settings.price_at(rule.key, w.start)));
         head.insert("live".into(), json!(self.live_cents(rule)));
         head.insert("shares".into(), json!(self.settings.shares_of(rule.market)));
         recorder.window(&mid, slug, head);
@@ -1088,7 +1088,11 @@ impl Taker {
         let Some(order) = rec_orders(rec).find(|o| o.sv("hash") == digest) else { return "订单记录不见了".into() };
         if let Some(rule) = rule_of(&rec.s("rule")) {
             // (decided under the settings in force, and they have the rule off — its market's switch, its price)
-            let on = if order.t("live") { self.live_cents(rule) > 0 } else { crate::rules::live_rule(&self.settings, rule) };
+            let on = if order.t("live") {
+                self.live_cents(rule) > 0
+            } else {
+                crate::rules::live_rule_at(&self.settings, rule, rec.i("start_ms"))
+            };
             if !on {
                 return RULE_OFF.into();
             }

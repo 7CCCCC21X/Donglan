@@ -735,7 +735,12 @@ fn plan(config: &Config, days: i64) -> i32 {
     println!("接下来 {days} 天的规则场次（北京时间｜纽约时间）；RULE_TAKER={}，RULE_LEAD_MINUTES={}", s.mode, s.lead_minutes);
     for rule in rules::RULES.iter() {
         let (price, live) = (s.price(rule.key), rules::live_price_of(s, rule));
-        let mut state = if rules::live_rule(s, rule) { format!("≤{price}¢") } else { "盘前不买".into() };
+        let each = if rule.key == "gold_shut" { rules::shut_each_text(s, now) } else { None };
+        let mut state = match each {
+            Some(each) => format!("每场单独设价：{each}"),
+            None if rules::live_rule(s, rule) => format!("≤{price}¢"),
+            None => "盘前不买".into(),
+        };
         if live != 0 {
             state += &format!("，盘中 ≤{live}¢");
         }

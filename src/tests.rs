@@ -2043,6 +2043,8 @@ fn the_oil_break_rule_buys_the_side_binance_s_premium_points_to() {
         let text = crate::rules::race_text(&rows[0]);
         assert!(text.contains("原油休市 4 档·按价差买涨：按币安 CLUSDT 标记价相对指数的溢价选边"), "{text}");
         assert!(text.contains("开场前 119.90 秒发出（溢价 +10.0 基点、预期领先 11.0 基点）"), "{text}");
+        // set off by Binance's push: timed from it — Predict's book's delays say nothing of such an order
+        assert!(text.contains("、币安指数到达→发出 ") && !text.contains("到达→开始处理") && !text.contains("推送 "), "{text}");
         // /status: the rule as it buys now, the side of what it bought
         let status = r.me.borrow().status();
         assert!(status.contains("· 原油休市 4 档 按币安 CLUSDT 价差买涨或跌 ≤60¢（开场前 300 秒起）"), "{status}");
@@ -2063,7 +2065,8 @@ fn the_oil_break_rule_buys_the_side_binance_s_premium_points_to() {
 fn the_oil_break_rule_buys_nothing_between_the_two_thresholds() {
     run(async {
         let (r, feed) = follow_rig(start() - 120_000, &[]).await;
-        // +3 over the index: 4 from where it stands still — under RULE_OIL_SHUT_BPS 5
+        // +3 over the index: 4 from where it stands still — under RULE_OIL_SHUT_BPS 5 (the course's RULE_OIL_SHUT_LIVE_BPS, 2,
+        // is not the one before the start)
         binance(&r, &feed, "60.000", "60.018");
         r.push(OIL_MID, next_book(&[("0.55", "100")], &[("0.45", "100")]));
         assert!(r.created().is_empty());
@@ -2129,19 +2132,35 @@ fn an_oil_break_window_keeps_the_side_it_bought_to_the_last_moment() {
 #[test]
 fn in_the_course_the_oil_break_rule_counts_what_the_index_already_did() {
     run(async {
-        let (r, feed) =
-            follow_rig(start() + 120_000, &[("RULE_OIL_SHUT_LIVE_CENTS", "80"), ("RULE_OIL_SHUT_CENTS", "0")]).await;
+        let (r, feed) = follow_rig(
+            start() + 120_000,
+            &[("RULE_OIL_SHUT_LIVE_CENTS", "80"), ("RULE_OIL_SHUT_CENTS", "0"), ("RULE_OIL_SHUT_LIVE_BPS", "5")],
+        )
+        .await;
         feed.candles.borrow_mut().insert(("CLUSDT".into(), start() - 60_000), dec("60.00"));
         // Predict's own start a hair over the candle's: Down is judged from the lower line, Up from the higher
         r.me.borrow().track.get(&oil_slug()).unwrap().borrow_mut().strike = Some(dec("60.02"));
         // 8.3 under the start, the mark price 10 over the index (11 from where it stands still), 13 minutes left: it creeps back
-        // 11 × (1 − e^(−13/31)) = 3.8 — Down by 4.6, under RULE_OIL_SHUT_BPS 5
+        // 11 × (1 − e^(−13/31)) = 3.8 — Down by 4.6, under RULE_OIL_SHUT_LIVE_BPS 5
         binance(&r, &feed, "59.95", "60.00995");
         r.push(OIL_MID, next_book(&[("0.40", "100")], &[("0.30", "100")]));
         assert!(r.created().is_empty());
-        assert!(oil_word(&r).contains("盘中：溢价 +10.0 基点、指数比起点 -8.3 基点，预期领先 4.6 基点"), "{}", oil_word(&r));
-        // RULE_OIL_SHUT_BPS 4: Down, at the course's price
+        assert!(
+            oil_word(&r).contains("盘中：溢价 +10.0 基点、指数比起点 -8.3 基点，预期领先 4.6 基点，不到盘中门槛 5 基点"),
+            "{}",
+            oil_word(&r)
+        );
+        // (the status says the course's threshold)
+        let status = r.me.borrow().status();
+        assert!(status.contains("｜盘中 ≤80¢（按已走的和价差算，预期领先 ≥5 基点才买）"), "{status}");
+        // the threshold before the start is not the course's: RULE_OIL_SHUT_BPS 4 buys nothing here
         r.me.borrow_mut().settings.follow.bps = 4.0;
+        r.advance(100);
+        binance(&r, &feed, "59.9502", "60.00995");
+        r.push(OIL_MID, next_book(&[("0.40", "100")], &[("0.30", "100")]));
+        assert!(r.created().is_empty(), "{}", oil_word(&r));
+        // RULE_OIL_SHUT_LIVE_BPS 4: Down, at the course's price
+        r.me.borrow_mut().settings.follow.live_bps = 4.0;
         r.advance(100);
         binance(&r, &feed, "59.9501", "60.00995");
         r.push(OIL_MID, next_book(&[("0.40", "100")], &[("0.30", "100")]));
@@ -2151,7 +2170,7 @@ fn in_the_course_the_oil_break_rule_counts_what_the_index_already_did() {
         assert_eq!(created[0]["data"]["pricePerShare"], (80 * 10u128.pow(16)).to_string());
         r.sends().await;
         let o = crate::rules::orders(&oil_rec(&r, "on")).next().unwrap().clone();
-        assert!(o.t("live") && (o.f("edge") - 4.556).abs() < 0.001, "{o:?}");
+        assert!(o.t("live") && (o.f("edge") - 4.557).abs() < 0.001, "{o:?}");
     });
 }
 
@@ -2381,7 +2400,7 @@ fn the_oil_break_rule_s_guards_pass_only_on_a_side_the_premium_points_to_now() {
         // no side chosen, the premium in its dead zone: neither passes (no side is no match for none)
         binance(&r, &feed, "60.00", "60.00");
         let (live, follow) = guards("");
-        assert!(live.contains("不到门槛") && follow.contains("不到门槛"), "{live} / {follow}");
+        assert!(live.contains("不到盘中门槛 2 基点") && follow.contains("不到盘中门槛 2 基点"), "{live} / {follow}");
         // the premium pointing Up now, before any look chose it (looks held off): the course may buy — by the premium now, not
         // by a side the window chose earlier; an order must name its side
         r.me.borrow().track.get(&oil_slug()).unwrap().borrow_mut().look_ms = r.clock.get() + 60_000;
@@ -2485,10 +2504,11 @@ fn the_review_shows_the_oil_break_rule_s_sides_apart() {
 fn the_oil_break_rule_s_settings_are_checked_and_set_from_the_bot() {
     use crate::config::{Env, Follow, RuleSettings};
     let s = RuleSettings::parse(&Env::new(), None).unwrap();
-    assert_eq!(s.follow, Follow { bps: 5.0, mid_bps: -1.0, from_s: 300.0 });
+    assert_eq!(s.follow, Follow { bps: 5.0, live_bps: 2.0, mid_bps: -1.0, from_s: 300.0 });
     assert_eq!(s.live_price("oil_shut"), 0);
     for (k, v, want) in [
         ("RULE_OIL_SHUT_BPS", "0.2", "RULE_OIL_SHUT_BPS 应在 0.5～100 之间，现在是 0.2"),
+        ("RULE_OIL_SHUT_LIVE_BPS", "0.4", "RULE_OIL_SHUT_LIVE_BPS 应在 0.5～100 之间，现在是 0.4"),
         ("RULE_OIL_SHUT_MID_BPS", "abc", "RULE_OIL_SHUT_MID_BPS 应为数字，现在是“abc”"),
         ("RULE_OIL_SHUT_FROM_S", "10", "RULE_OIL_SHUT_FROM_S 应在 20～3600 之间，现在是 10"),
         ("RULE_OIL_SHUT_LIVE_CENTS", "98", "RULE_*_LIVE_CENTS 是 0（盘中不做）或 1～97（¢，开场后的最高买价）"),
@@ -2504,11 +2524,19 @@ fn the_oil_break_rule_s_settings_are_checked_and_set_from_the_bot() {
         .iter()
         .map(|f| f.key)
         .collect();
-    for k in ["RULE_OIL_SHUT_CENTS", "RULE_OIL_SHUT_LIVE_CENTS", "RULE_OIL_SHUT_BPS", "RULE_OIL_SHUT_MID_BPS", "RULE_OIL_SHUT_FROM_S"] {
+    for k in [
+        "RULE_OIL_SHUT_CENTS",
+        "RULE_OIL_SHUT_LIVE_CENTS",
+        "RULE_OIL_SHUT_BPS",
+        "RULE_OIL_SHUT_LIVE_BPS",
+        "RULE_OIL_SHUT_MID_BPS",
+        "RULE_OIL_SHUT_FROM_S",
+    ] {
         assert!(fields.contains(&k), "{k}");
     }
     let saved: crate::console::Saved = [
         ("RULE_OIL_SHUT_BPS", "8"),
+        ("RULE_OIL_SHUT_LIVE_BPS", "1.5"),
         ("RULE_OIL_SHUT_MID_BPS", "3.5"),
         ("RULE_OIL_SHUT_FROM_S", "120"),
         ("RULE_OIL_SHUT_LIVE_CENTS", "75"),
@@ -2517,7 +2545,10 @@ fn the_oil_break_rule_s_settings_are_checked_and_set_from_the_bot() {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     let (s, _) = crate::console::build(&Env::new(), &saved, "paper").unwrap();
-    assert_eq!((s.follow.clone(), s.live_price("oil_shut")), (Follow { bps: 8.0, mid_bps: 3.5, from_s: 120.0 }, 75));
+    assert_eq!(
+        (s.follow.clone(), s.live_price("oil_shut")),
+        (Follow { bps: 8.0, live_bps: 1.5, mid_bps: 3.5, from_s: 120.0 }, 75)
+    );
     let now = crate::console::current(&s, 0.0);
     for (k, v) in &saved {
         assert_eq!(now.get(k), Some(v), "{k}");
@@ -10048,5 +10079,191 @@ fn bench_the_console_s_state() {
             std::hint::black_box(crate::rules::open_cost(&t.recs));
         }
         eprintln!("  of it open_cost: {:.0} µs", began.elapsed().as_secs_f64() / n as f64 * 1e6);
+    });
+}
+
+#[test]
+fn a_gold_break_window_buys_at_its_own_price() {
+    run(async {
+        // New York 17:00 (start()) at 55¢ of its own, the rule's 58¢
+        let r = rig(start() - 3_600_000, &[("RULE_GOLD_SHUT_1700_CENTS", "55")]);
+        r.found().await;
+        r.push(MID, book(&[("0.56", "100")], &[]));
+        assert!(r.created().is_empty(), "{}", r.word());
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert_eq!(r.created()[0]["data"]["pricePerShare"], (55 * 10u128.pow(16)).to_string());
+        r.sends().await;
+        assert_eq!(r.order(0).f("limit"), 0.55);
+        assert_eq!(r.me.borrow().record(&slug_of(start()), Some("on")).unwrap().i("cents"), 55);
+        // the other three keep the rule's price; the other rules theirs
+        let t = r.me.borrow();
+        let quarter = 15 * 60_000;
+        let prices: Vec<i64> = (0..4).map(|i| t.settings.price_at("gold_shut", start() + i * quarter)).collect();
+        assert_eq!(prices, [55, 58, 58, 58]);
+        assert_eq!(t.settings.price_at("gold_open", start() + 4 * quarter), 50);
+        // the status says each window's price, Beijing's times
+        let text = t.status();
+        assert!(text.contains("黄金休市 4 档 买涨 每场单独设价（06:00 ≤55¢、06:15 ≤58¢、06:30 ≤58¢、06:45 ≤58¢）"), "{text}");
+    });
+}
+
+#[test]
+fn a_gold_break_window_at_0_of_its_own_is_neither_followed_nor_bought_before_its_start() {
+    use crate::rules::{live_rule, live_rule_at, rule_of};
+    let quarter = 15 * 60_000;
+    let planned = |pairs: &[(&str, &str)]| {
+        let r = rig(start() - 3_600_000, pairs);
+        let mut t = r.me.borrow_mut();
+        let now = t.now();
+        t.plan(now);
+        (0..4).map(|i| t.track.contains_key(&slug_of(start() + i * quarter))).collect::<Vec<_>>()
+    };
+    assert_eq!(planned(&[]), [true, true, true, true]);
+    assert_eq!(planned(&[("RULE_GOLD_SHUT_1745_CENTS", "0")]), [true, true, true, false]);
+    // in its course it buys all the same (RULE_GOLD_SHUT_LIVE_CENTS): followed
+    assert_eq!(planned(&[("RULE_GOLD_SHUT_1745_CENTS", "0"), ("RULE_GOLD_SHUT_LIVE_CENTS", "80")]), [true, true, true, true]);
+    // the rule's own price 0, one window's set: that window alone
+    let pairs = [("RULE_GOLD_SHUT_CENTS", "0"), ("RULE_GOLD_SHUT_1715_CENTS", "60")];
+    assert_eq!(planned(&pairs), [false, true, false, false]);
+    let text = rig(start() - 3_600_000, &pairs).me.borrow().status();
+    assert!(
+        text.contains("· 黄金休市 4 档 买涨 每场单独设价（06:00 开场前不买、06:15 ≤60¢、06:30 开场前不买、06:45 开场前不买）"),
+        "{text}"
+    );
+    let s = crate::config::RuleSettings::parse(&env_of(&pairs), None).unwrap();
+    let rule = rule_of("gold_shut").unwrap();
+    assert!(live_rule(&s, rule) && live_rule_at(&s, rule, start() + quarter) && !live_rule_at(&s, rule, start()));
+    assert_eq!((s.top_price("gold_shut"), s.price("gold_shut")), (60, 0));
+    // gold off: none of them
+    let off = crate::config::RuleSettings::parse(&env_of(&[("RULE_GOLD", "off"), ("RULE_GOLD_SHUT_1715_CENTS", "60")]), None).unwrap();
+    assert!(!live_rule_at(&off, rule, start() + quarter));
+    // a window at 0 of its own in its course: its first minute held to its price before the start — nothing then, where the
+    // rule's own 58¢ buys
+    for (own, bought) in [(None, 1), (Some(0), 0)] {
+        run(async {
+            let (r, feed) = live_rig(start() - 60_000);
+            r.found().await;
+            r.me.borrow_mut().settings.shut_each[0] = own; // (set once its market was found)
+            r.clock.set(start() + 30_000); // half a minute in
+            r.me.borrow().track.get(&slug_of(start())).unwrap().borrow_mut().look_ms = 0;
+            feed.candles.borrow_mut().insert(("XAUUSDT".into(), start() - 60_000), dec("4000"));
+            let now = r.clock.get();
+            feed.push_index("XAUUSDT", dec("4000.4"), now - 100, now);
+            r.push(MID, book(&[("0.50", "100")], &[]));
+            assert_eq!(r.created().len(), bought, "{own:?}: {}", r.word());
+        });
+    }
+}
+
+#[test]
+fn a_pre_sent_order_goes_out_at_its_window_s_own_price() {
+    run(async {
+        let r = presend_rig(1_000, &[("RULE_GOLD_SHUT_1700_CENTS", "52")]).await;
+        r.advance(500);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert_eq!(r.created()[0]["data"].sv("pricePerShare"), (52 * 10u128.pow(16)).to_string());
+        assert!(r.word().contains("≤52¢"), "{}", r.word());
+    });
+}
+
+#[test]
+fn the_gold_break_windows_own_prices_are_checked_and_set_from_the_bot() {
+    use crate::config::{Env, RuleSettings, SHUT_EACH_KEYS};
+    let s = RuleSettings::parse(&Env::new(), None).unwrap();
+    assert_eq!(s.shut_each, [None; 4]);
+    assert_eq!(crate::rules::shut_each_text(&s, start()), None);
+    for (v, want) in [
+        ("96", "RULE_GOLD_SHUT_1730_CENTS 是空（和 RULE_GOLD_SHUT_CENTS 一样）、0（这一场开场前不买）或 1～95（¢，这一场开场前的最高买价），现在是 96"),
+        ("abc", "RULE_GOLD_SHUT_1730_CENTS 应为整数，现在是“abc”"),
+    ] {
+        assert_eq!(RuleSettings::parse(&env_of(&[("RULE_GOLD_SHUT_1730_CENTS", v)]), None).unwrap_err(), want);
+    }
+    // blank: the rule's
+    let s = RuleSettings::parse(&env_of(&[("RULE_GOLD_SHUT_1730_CENTS", " "), ("RULE_GOLD_SHUT_1745_CENTS", "0")]), None).unwrap();
+    assert_eq!(s.shut_each, [None, None, None, Some(0)]);
+    // in summer New York's 17:00 is Beijing's 05:00; a window not of the break is the rule's
+    let summer = crate::util::Date::ymd(2026, 7, 15).0 * crate::util::DAY_MS + 21 * 3_600_000;
+    assert_eq!(crate::rules::shut_each_text(&s, summer).unwrap(), "05:00 ≤58¢、05:15 ≤58¢、05:30 ≤58¢、05:45 开场前不买");
+    assert_eq!((s.price_at("gold_shut", summer + 45 * 60_000), s.price_at("gold_shut", summer + 60 * 60_000)), (0, 58));
+    // the bot's /set: fields of the gold group, saved over the settings file and written back as they would be
+    let fields: Vec<&str> =
+        crate::console::groups().into_iter().find(|(name, _)| *name == "黄金").unwrap().1.iter().map(|f| f.key).collect();
+    for k in SHUT_EACH_KEYS {
+        assert!(fields.contains(&k), "{k}");
+    }
+    let saved: crate::console::Saved =
+        [("RULE_GOLD_SHUT_1700_CENTS", "60"), ("RULE_GOLD_SHUT_1745_CENTS", "0")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let (s, _) = crate::console::build(&Env::new(), &saved, "paper").unwrap();
+    assert_eq!(s.shut_each, [Some(60), None, None, Some(0)]);
+    let now = crate::console::current(&s, 0.0);
+    assert_eq!(
+        SHUT_EACH_KEYS.iter().map(|k| now.get(*k).cloned().unwrap_or_default()).collect::<Vec<_>>(),
+        ["60", "", "", "0"]
+    );
+}
+
+#[test]
+fn an_oil_premium_order_s_race_line_says_what_set_it_off_never_the_book_s_delays() {
+    use crate::rules::race_text;
+    let row = |order: Value| -> Obj {
+        json!({"start_ms": start(), "name": "原油休市 4 档·按价差买涨", "follow": true, "offer_at": 0, "open": false, "cents": 60,
+            "asked": 100.0, "bought": 100.0, "presend_sent": 0, "presend_gone": 0, "orders": [order]})
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+    let order = |index: Value, fresh: bool| -> Value {
+        json!({"shares": 100.0, "filled": 100.0, "paper": false, "presend": false, "seen": 634.1, "fresh": fresh, "state": "final",
+            "error": "", "after": null, "quarter": null, "first": false, "lag": 84, "own": 4_877_838, "wake": 4_877_838, "prep": 0,
+            "out": 0, "trip": 49, "from_start": -479_750, "premium": 4.2, "edge": 5.2, "index": index})
+    };
+    // on a look of its own (its seconds come, the window's checks): no push set it off — the book's delays not said
+    let told = race_text(&row(order(Value::Null, false)));
+    assert!(
+        told.contains("｜第 1 张 要 100 成交 100（当时盘口上 634.1 份）：开场前 479.75 秒发出（溢价 +4.2 基点、预期领先 5.2 基点）、定时检查时下的（不是盘口或币安推送一到就下）、往返 49 ms"),
+        "{told}"
+    );
+    assert!(!told.contains("4877838") && !told.contains("推送 84 ms"), "{told}");
+    // on Binance's push
+    let told = race_text(&row(order(json!(1), false)));
+    assert!(told.contains("预期领先 5.2 基点）、币安指数到达→发出 1 ms、往返 49 ms"), "{told}");
+    // on Predict's: timed as any order on a book
+    let told = race_text(&row(order(Value::Null, true)));
+    assert!(told.contains("预期领先 5.2 基点）、推送 84 ms、到达→发出 4877838 ms"), "{told}");
+}
+
+#[test]
+fn a_review_mark_taken_late_in_the_course_is_judged_on_the_course_s_threshold() {
+    run(async {
+        // 5 seconds into the window (bought in its course: followed there): the 15-second mark, 20 seconds late — within
+        // FOLLOW_MARK_LATE_MS
+        let (r, feed) = follow_rig(start() + 5_000, &[("RULE_OIL_SHUT_LIVE_CENTS", "80")]).await;
+        feed.candles.borrow_mut().insert(("CLUSDT".into(), start() - 60_000), dec("60.00"));
+        // +3 over the start, the mark price on the index (1 from where it stands still): 3 + 1 × (1 − e^(−14.9/31)) = 3.4 — over the
+        // course's 2, under the 5 before the start
+        binance(&r, &feed, "60.018", "60.018");
+        r.me.borrow_mut().follow_marks(r.clock.get());
+        let rec = oil_rec(&r, "on");
+        let marks = rec.obj("lean").map(|l| l.arr("marks").to_vec()).unwrap_or_default();
+        assert_eq!(marks.len(), 1, "{rec:?}");
+        let m = &marks[0];
+        assert_eq!((m["before"].as_i64(), m["side"].as_str(), m["bps"].as_f64()), (Some(15_000), Some("up"), Some(2.0)), "{m}");
+    });
+}
+
+#[test]
+fn a_gold_break_window_s_recording_says_its_own_price() {
+    run(async {
+        let (dir, path) = store_at("shut-each-record");
+        let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_GOLD_SHUT_1700_CENTS", "55")]);
+        r.found().await;
+        r.push(MID, book(&[("0.70", "100")], &[]));
+        let rec = r.me.borrow().recorder.clone().expect("a state on disk: its books recorded beside it");
+        assert!(rec.flush(5.0));
+        let lines = crate::replay::read(&dir.join("books").join(format!("{}.jsonl", slug_of(start()))));
+        let limits: Vec<i64> = lines.iter().filter(|l| l["e"] == "window").map(|l| l["limit"].as_i64().unwrap_or(-1)).collect();
+        assert_eq!(limits, [55]);
     });
 }

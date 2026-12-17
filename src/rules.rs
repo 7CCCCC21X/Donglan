@@ -272,9 +272,35 @@ pub fn windows(rule: &Rule, from_ms: i64, to_ms: i64) -> Vec<i64> {
     out
 }
 
-/// Whether a rule buys before its windows by the settings: its market switched on and a price set.
+/// Whether a rule buys before its windows by the settings: its market switched on and a price set — for one of its windows at
+/// least (黄金休市 4 档's may have their own: RuleSettings::price_at).
 pub fn live_rule(settings: &RuleSettings, rule: &Rule) -> bool {
-    settings.on(rule.market) && settings.price(rule.key) > 0
+    settings.on(rule.market) && settings.top_price(rule.key) > 0
+}
+
+/// Whether a rule buys before its window starting at ``start_ms``: its market switched on and that window's price set.
+pub fn live_rule_at(settings: &RuleSettings, rule: &Rule, start_ms: i64) -> bool {
+    settings.on(rule.market) && settings.price_at(rule.key, start_ms) > 0
+}
+
+/// 黄金休市 4 档's windows' prices before their start when one has its own (RuleSettings::shut_each), Beijing's times in the
+/// season of ``now_ms``: "06:00 ≤60¢、06:15 ≤60¢、06:30 ≤58¢、06:45 开场前不买"; None while none has.
+pub fn shut_each_text(settings: &RuleSettings, now_ms: i64) -> Option<String> {
+    if settings.shut_each.iter().all(Option::is_none) {
+        return None;
+    }
+    let to_beijing = 8 - crate::clock::us_eastern_offset(now_ms);
+    let parts: Vec<String> = (0..4)
+        .map(|slot| {
+            let minutes = (17 * 60 + 15 * slot as i64 + to_beijing * 60).rem_euclid(24 * 60);
+            let label = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+            match settings.shut_each[slot].unwrap_or_else(|| settings.price("gold_shut")) {
+                c if c > 0 => format!("{label} ≤{c}¢"),
+                _ => format!("{label} 开场前不买"),
+            }
+        })
+        .collect();
+    Some(parts.join("、"))
 }
 
 /// The rule's price in its window's course (RULE_*_LIVE_CENTS), 0 = none.
@@ -733,6 +759,8 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
                 }
                 // (``at``: when it was decided, on the taker's clock — the window's start's)
                 x.insert("from_start".into(), opt_i(if o.t("at") { Some(o.i("at") - start_ms) } else { None }));
+                // (sent on Binance's push: from its arrival; else on its seconds coming or a book — no push of Predict's to time it by)
+                x.insert("index".into(), opt_i(if both("index_wall", "sent_wall") { Some(o.i("sent_wall") - o.i("index_wall")) } else { None }));
             }
             x.insert("open_wait".into(), o.get("open_wait").cloned().unwrap_or(Value::Null));
             x.insert("open_reads".into(), o.get("open_reads").cloned().unwrap_or(Value::Null));
@@ -889,10 +917,21 @@ pub fn race_text(row: &Obj) -> String {
                 format!("首次出现 {}后才发出（跟的是后来的盘口）", ago(a))
             });
         }
-        if let Some(l) = num("lag") {
+        // (a follow rule's order goes out on Binance's premium: set off by Binance's push — timed from it —, by Predict's (its book
+        // timed as any order's), or on a look of its own seconds — then the book's delays say nothing of it)
+        let follow = o.contains_key("from_start");
+        let by_book = !follow || (num("index").is_none() && o.t("fresh"));
+        if follow {
+            if let Some(ms) = num("index") {
+                parts.push(format!("币安指数到达→发出 {ms} ms"));
+            } else if !by_book {
+                parts.push("定时检查时下的（不是盘口或币安推送一到就下）".into());
+            }
+        }
+        if let (Some(l), true) = (num("lag"), by_book) {
             parts.push(if o.t("rest") { format!("REST 读到 {l} ms") } else { format!("推送 {l} ms") });
         }
-        if let Some(own) = num("own") {
+        if let (Some(own), true) = (num("own"), by_book) {
             let mut split: Vec<String> = [("到达→开始处理", "wake"), ("处理→签好", "prep"), ("签好→发出", "out")]
                 .iter()
                 .filter_map(|(name, key)| num(key).map(|v| format!("{name} {v} ms")))
