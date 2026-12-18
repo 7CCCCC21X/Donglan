@@ -579,6 +579,7 @@ pub fn env_of(pairs: &[(&str, &str)]) -> Env {
         ("STATUS_PORT", "0"),
         ("RULE_FAST_HOURS", "off"),
         ("RULE_LEAD_MINUTES", "0"),
+        ("RULE_INDEX_HOLD_S", "0"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -2278,7 +2279,7 @@ fn the_oil_break_rule_reviews_each_window_bought_or_not() {
         // its review: what the premium said, what it chose, why nothing was bought, how it settled
         let line = crate::rules::follow_review(&rec);
         assert!(line.contains("：前 5 分钟 溢价 +3.0→不买、前 2 分钟 溢价 +10.0→买涨、前 15 秒 没记到｜"), "{line}");
-        assert!(line.ends_with("｜开场前 120 秒选涨，涨当时最低 62¢，高于 60¢｜没买到｜结果涨（买了会赢）"), "{line}");
+        assert!(line.ends_with("｜开场前 120 秒第一次选涨，涨当时最低 62¢，高于 60¢｜没买到｜结果涨（买了会赢）"), "{line}");
         let status = r.me.borrow().status();
         assert!(status.contains("原油按价差逐场（最近 1 场，北京时间；溢价 = 标记价比指数高多少，基点）：\n  "), "{status}");
     });
@@ -2295,12 +2296,26 @@ fn the_oil_review_line_says_what_each_window_did() {
     let rec = obj(json!({"start_ms": start(), "follow": true, "side": "down", "result": "down", "pnl": 41.5,
         "lean": {"marks": [mark(300_000, -6.0, "down", "down"), mark(120_000, -8.2, "down", "down"), mark(15_000, -7.1, "down", "down")],
                  "chose": {"at": -290_100, "side": "down", "premium": -6.0, "edge": 5.0, "best": 0.55, "limit": 0.6}},
-        "orders": [{"state": "final", "shares": 100.0, "filled": 100.0, "limit": 0.6, "avg": 0.551}]}));
+        "orders": [{"state": "final", "shares": 100.0, "filled": 100.0, "limit": 0.6, "avg": 0.551, "at": start() - 290_000, "edge": 5.0}]}));
     assert_eq!(
         crate::rules::follow_review(&rec),
         format!(
-            "{day}：前 5 分钟 溢价 -6.0→买跌、前 2 分钟 溢价 -8.2→买跌、前 15 秒 溢价 -7.1→买跌｜开场前 291 秒选跌，跌当时最低 55¢｜\
-             买到 100 份 均价 55.1¢｜结果跌，+$41.50"
+            "{day}：前 5 分钟 溢价 -6.0→买跌、前 2 分钟 溢价 -8.2→买跌、前 15 秒 溢价 -7.1→买跌｜开场前 291 秒第一次选跌，跌当时最低 55¢｜\
+             实际买跌：开场前 290 秒 100 份 @55.1¢（预期领先 5.0 基点）｜结果跌，+$41.50"
+        )
+    );
+    // 12-18 06:30's: Down chosen first in the course but too dear, then Up bought on another look — two orders, the side kept
+    // said apart from the one chosen first; an order with no time of its own says the fill alone
+    let rec = obj(json!({"start_ms": start(), "follow": true, "side": "up", "result": "down", "pnl": -95.68,
+        "lean": {"marks": [], "chose": {"at": 83_000, "side": "down", "best": 0.95, "limit": 0.53, "live": true}},
+        "orders": [{"state": "final", "shares": 81.4, "filled": 81.4, "limit": 0.53, "avg": 0.523, "at": start() + 100_200, "edge": 2.9, "live": true},
+                   {"state": "final", "shares": 118.0, "filled": 118.0, "limit": 0.53, "avg": 0.45},
+                   {"state": "final", "shares": 50.0, "filled": 0.0, "limit": 0.53, "avg": 0.0, "at": start() + 200_000}]}));
+    assert_eq!(
+        crate::rules::follow_review(&rec),
+        format!(
+            "{day}：前 5 分钟 没记到、前 2 分钟 没记到、前 15 秒 没记到｜开场后 83 秒第一次选跌，跌当时最低 95¢，高于 53¢｜\
+             实际买涨（和第一次选的相反）：开场后 100 秒（盘中）81.4 份 @52.3¢（预期领先 2.9 基点）、118 份 @45.0¢，共 199.4 份 均价 48.0¢｜结果跌，−$95.68"
         )
     );
     // never chose: the last mark's lean against the result; a mark that could not be judged says why
@@ -2320,7 +2335,7 @@ fn the_oil_review_line_says_what_each_window_did() {
         "lean": {"marks": [], "chose": {"at": 130_500, "side": "up", "best": null, "limit": 0.75, "live": true}}, "orders": []}));
     assert_eq!(
         crate::rules::follow_review(&rec),
-        format!("{day}：前 5 分钟 没记到、前 2 分钟 没记到、前 15 秒 没记到｜开场后 130 秒选涨，当时没人卖涨｜没买到｜结果待定")
+        format!("{day}：前 5 分钟 没记到、前 2 分钟 没记到、前 15 秒 没记到｜开场后 130 秒第一次选涨，当时没人卖涨｜没买到｜结果待定")
     );
 }
 
@@ -11231,5 +11246,107 @@ fn the_nine_settings_leave_the_break_s_other_windows_as_they_were() {
         // the night's races: 06:00, 06:15 and 06:30's posting moments, 06:45's not
         let next = status.lines().find(|l| l.starts_with("接下来一天")).unwrap_or("");
         assert!(next.contains("01:00、01:15、01:30") && !next.contains("01:45"), "{next}");
+    });
+}
+
+#[test]
+fn an_order_on_binance_s_index_waits_for_the_same_go_to_hold() {
+    run(async {
+        // the default: 3 seconds (the tests' own settings 0: their orders go at the first look, as before)
+        assert_eq!(crate::config::RuleSettings::parse(&Env::new(), None).unwrap().index_hold_s, 3.0);
+        // RULE_INDEX_HOLD_S 3, the oil break rule two minutes before its start: the premium points Up (11 from where it stands
+        // still) — the first look says so and waits
+        let (r, feed) = follow_rig(start() - 120_000, &[("RULE_INDEX_HOLD_S", "3")]).await;
+        let mut n = 0;
+        let mut look = |index: f64, premium_bps: f64| {
+            n += 1;
+            let mark = index * (1.0 + premium_bps / 1e4);
+            binance(&r, &feed, &format!("{index:.3}"), &format!("{mark:.4}"));
+            let size = n.to_string();
+            r.push(OIL_MID, next_book(&[("0.55", "100"), ("0.58", size.as_str())], &[]));
+        };
+        look(60.001, 10.0);
+        assert!(r.created().is_empty());
+        assert!(
+            oil_word(&r).contains("按价差该买涨（溢价 +10.0 基点、预期领先 11.0 基点），要连续 3 秒都是这样才买（还差 3.0 秒）"),
+            "{}",
+            oil_word(&r)
+        );
+        r.advance(900);
+        look(60.002, 10.0);
+        assert!(r.created().is_empty() && oil_word(&r).contains("（还差 2.0 秒）"), "{}", oil_word(&r));
+        // a second's jump back between the thresholds (12-18 06:30's, the other way): the run is over — Up counts from there
+        r.advance(900);
+        look(60.003, 0.0);
+        assert!(r.created().is_empty() && oil_word(&r).contains("不到门槛"), "{}", oil_word(&r));
+        for (k, left) in [(4.0, "3.0"), (5.0, "2.0"), (6.0, "1.0")] {
+            r.advance(900);
+            look(60.0 + k / 1000.0, 10.0);
+            assert!(r.created().is_empty() && oil_word(&r).contains(&format!("（还差 {left} 秒）")), "{}", oil_word(&r));
+        }
+        r.advance(900);
+        look(60.007, 10.0);
+        let created = r.created();
+        assert_eq!(created.len(), 1, "{}", oil_word(&r));
+        assert_eq!(created[0]["data"]["order"]["tokenId"], TOKEN_UP);
+        // the status says it
+        let status = r.me.borrow().status();
+        assert!(status.contains("；按币安行情下单的（原油按价差、黄金盘中、跌后买跌）同一个判断要连续 3 秒才下单（RULE_INDEX_HOLD_S）"), "{status}");
+        // looks more than 2.5 seconds apart: the run begins again
+        let (r, feed) = follow_rig(start() - 120_000, &[("RULE_INDEX_HOLD_S", "3")]).await;
+        binance(&r, &feed, "60.001", "60.061");
+        r.push(OIL_MID, next_book(&[("0.55", "100")], &[]));
+        r.advance(2_900);
+        binance(&r, &feed, "60.002", "60.062");
+        r.push(OIL_MID, next_book(&[("0.55", "100"), ("0.58", "1")], &[]));
+        assert!(r.created().is_empty() && oil_word(&r).contains("（还差 3.0 秒）"), "{}", oil_word(&r));
+        // 0: at the first look, as before
+        let (r, feed) = follow_rig(start() - 120_000, &[("RULE_INDEX_HOLD_S", "0")]).await;
+        binance(&r, &feed, "60.001", "60.061");
+        r.push(OIL_MID, next_book(&[("0.55", "100")], &[]));
+        assert_eq!(r.created().len(), 1, "{}", oil_word(&r));
+        assert!(!r.me.borrow().status().contains("RULE_INDEX_HOLD_S"));
+
+        // gold in its course on the premium judge: the yes held 3 seconds before the order
+        let (r, feed) = gold_premium_rig(start() - 60_000, &[("RULE_INDEX_HOLD_S", "3")]);
+        r.found().await;
+        r.clock.set(start() + 90_000);
+        r.me.borrow().track.get(&slug_of(start())).unwrap().borrow_mut().look_ms = 0;
+        feed.candles.borrow_mut().insert(("XAUUSDT".into(), start() - 60_000), dec("4000"));
+        gold_binance(&r, &feed, "4000.41", "4004.41");
+        r.push(MID, book(&[("0.70", "100")], &[]));
+        assert!(r.created().is_empty(), "{}", r.word());
+        assert!(r.word().starts_with("盘中：涨已经领先，要连续 3 秒都是这样才买（还差 3.0 秒）"), "{}", r.word());
+        // a judge's no: the run is over
+        r.advance(900);
+        gold_binance(&r, &feed, "4000.42", "3996.42");
+        assert!(r.created().is_empty() && r.word().contains("不到门槛"), "{}", r.word());
+        for (k, left) in [(3, "3.0"), (4, "2.0"), (5, "1.0")] {
+            r.advance(900);
+            gold_binance(&r, &feed, &format!("4000.4{k}"), &format!("4004.4{k}"));
+            assert!(r.created().is_empty() && r.word().contains(&format!("（还差 {left} 秒）")), "{}", r.word());
+        }
+        r.advance(900);
+        gold_binance(&r, &feed, "4000.46", "4004.46");
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+
+        // the hedge's gate before its start: the quarter before down 1 basis point, held 3 seconds
+        let (r, feed) = hedge_rig(hstart() - 30_000, &[("RULE_INDEX_HOLD_S", "3")]).await;
+        for (k, left) in [(0, "3.0"), (1, "2.0"), (2, "1.0")] {
+            if k > 0 {
+                r.advance(900);
+            }
+            hedge_index(&r, &feed, "3000", None, "2999.7");
+            let size = (k + 1).to_string();
+            r.push(HEDGE_MID, next_book(&[("0.70", "100")], &[("0.46", "100"), ("0.40", size.as_str())]));
+            assert!(r.created().is_empty(), "{}", hedge_word(&r));
+            assert!(hedge_word(&r).starts_with(&format!("上一个 15 分钟跌了，要连续 3 秒都是这样才买（还差 {left} 秒）")), "{}", hedge_word(&r));
+        }
+        r.advance(900);
+        hedge_index(&r, &feed, "3000", None, "2999.7");
+        r.push(HEDGE_MID, next_book(&[("0.70", "100")], &[("0.46", "100"), ("0.40", "9")]));
+        let created = r.created();
+        assert_eq!(created.len(), 1, "{}", hedge_word(&r));
+        assert_eq!(created[0]["data"]["order"]["tokenId"], TOKEN_DOWN);
     });
 }

@@ -163,6 +163,7 @@ fn settings_match_python() {
                     "RULE_OIL_SHUT_LIVE_BPS",
                     "RULE_OIL_SHUT_MID_BPS",
                     "RULE_OIL_SHUT_FROM_S",
+                    "RULE_INDEX_HOLD_S",
                     "RULE_GOLD_LIVE_JUDGE",
                     "RULE_GOLD_LIVE_BPS",
                     "RULE_GOLD_LIVE_MID_BPS",

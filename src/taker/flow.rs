@@ -1120,6 +1120,33 @@ pub async fn look_now(me: Me, slug: String, w: W) {
 
 /// The index of a card just moved (or the start line of its window was read): the window in its course is looked at as the
 /// index comes.
+/// RULE_INDEX_HOLD_S: two looks further apart than this begin a window's run of one go again (Binance's index comes each second,
+/// and each one wakes the windows it decides).
+pub const HOLD_GAP_MS: i64 = 2_500;
+
+/// RULE_INDEX_HOLD_S: window ``b``'s run of one go — ``side`` said by every look without a break — carried on to ``now``; a look
+/// of another side, or more than HOLD_GAP_MS after the one before, begins it again. The ms still to wait before it has held
+/// ``hold_ms`` (0: long enough).
+pub fn hold_left(b: &mut Win, side: &'static str, now: i64, hold_ms: i64) -> i64 {
+    if b.streak != side || b.streak_from == 0 || now - b.streak_seen > HOLD_GAP_MS {
+        b.streak = side;
+        b.streak_from = now;
+    }
+    b.streak_seen = now;
+    (b.streak_from + hold_ms - now).max(0)
+}
+
+/// A look that says no go: window ``b``'s run ends (RULE_INDEX_HOLD_S).
+pub fn hold_break(b: &mut Win) {
+    b.streak = "";
+    b.streak_from = 0;
+}
+
+/// A look held back by RULE_INDEX_HOLD_S, in words.
+pub fn hold_word(hold_s: f64, left: i64) -> String {
+    format!("要连续 {} 秒都是这样才买（还差 {:.1} 秒）", g(hold_s), left as f64 / 1000.0)
+}
+
 pub fn on_index(me: &Me, symbol: &str, at_ms: i64) {
     let mids = {
         let Ok(mut t) = me.try_borrow_mut() else { return };

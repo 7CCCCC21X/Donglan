@@ -550,6 +550,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if lean.side.is_empty() {
             b.word = format!("{}{}", if course { "盘中：" } else { "" }, lean.why);
             b.look_ms = now;
+            super::flow::hold_break(&mut b);
             if t.follow_held(slug).is_none() {
                 b.chosen = ""; // (the side it pointed to before is no longer what it says: none bought on it, none kept)
             }
@@ -558,6 +559,20 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if b.chosen != lean.side {
             b.chosen = lean.side;
             t.record_window(slug, &b); // (its recording's window line says the side from here on: the replay looks at that one)
+        }
+        // (RULE_INDEX_HOLD_S: the side said look after look that long — never a second's jump of the index)
+        let left = super::flow::hold_left(&mut b, lean.side, now, t.settings.hold_ms());
+        if left > 0 {
+            b.word = format!(
+                "{}按价差该买{}（溢价 {:+.1} 基点、预期领先 {:.1} 基点），{}",
+                if course { "盘中：" } else { "" },
+                crate::rules::word_of(lean.side),
+                lean.premium.unwrap_or(0.0),
+                lean.edge,
+                super::flow::hold_word(t.settings.index_hold_s, left)
+            );
+            b.look_ms = now;
+            return Ok(());
         }
     }
     // -- a momentum rule's window: bought only once the quarter before it went its way, in its seconds around the start --
@@ -569,6 +584,17 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if !why.is_empty() {
             b.word = format!("{}{}", if course { "盘中：" } else { "" }, why);
             b.look_ms = now; // (looked at: the next due by the window's pace, not at every turn)
+            super::flow::hold_break(&mut b);
+            return Ok(());
+        }
+        let left = super::flow::hold_left(&mut b, rule.side, now, t.settings.hold_ms());
+        if left > 0 {
+            b.word = format!(
+                "{}上一个 15 分钟跌了，{}",
+                if course { "盘中：" } else { "" },
+                super::flow::hold_word(t.settings.index_hold_s, left)
+            );
+            b.look_ms = now;
             return Ok(());
         }
     }
@@ -593,11 +619,25 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if course {
             drop(b);
             let why = t.live_guard(slug, rule, now);
+            // (RULE_INDEX_HOLD_S: gold's judges — lead or premium — saying yes that long; a follow rule's side and the hedge's
+            // gate were held above)
+            let judged = !rule.follow && !rule.momentum;
             if !why.is_empty() {
-                w.borrow_mut().word = format!("盘中：{why}");
+                let mut held = w.borrow_mut();
+                held.word = format!("盘中：{why}");
+                if judged {
+                    super::flow::hold_break(&mut held);
+                }
                 return Ok(());
             }
             b = w.borrow_mut();
+            if judged {
+                let left = super::flow::hold_left(&mut b, rule.side, now, t.settings.hold_ms());
+                if left > 0 {
+                    b.word = format!("盘中：{}已经领先，{}", rule.word(), super::flow::hold_word(t.settings.index_hold_s, left));
+                    return Ok(());
+                }
+            }
         }
         let mid = b.mid().unwrap_or_default();
         let mut pushed = t.stream.book(&mid);

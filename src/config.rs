@@ -361,6 +361,9 @@ pub struct RuleSettings {
     /// RULE_PAPER_RULES: rules (their keys) that record only — what they would buy at the book's prices, no order — while the
     /// others trade (RULE_TAKER on): a new rule tried on Predict's real books before money goes on it
     pub paper_rules: Vec<String>,
+    /// RULE_INDEX_HOLD_S: an order whose go rests on Binance's index — the oil break rule's side, gold's in-play judges, the
+    /// hedge's gate — goes out once the same go has held this long, look after look (s; 0: at the first one, as before)
+    pub index_hold_s: f64,
 }
 
 impl Default for RuleSettings {
@@ -380,6 +383,7 @@ impl Default for RuleSettings {
             shut_each: [None; 4],
             hedge_shares: 0,
             paper_rules: vec![],
+            index_hold_s: 3.0,
         }
     }
 }
@@ -420,6 +424,10 @@ impl RuleSettings {
     }
     pub fn shares_of(&self, market: &str) -> i64 {
         self.shares.iter().find(|(k, _)| k == market).map(|(_, c)| *c).unwrap_or(0)
+    }
+    /// RULE_INDEX_HOLD_S in ms.
+    pub fn hold_ms(&self) -> i64 {
+        (self.index_hold_s * 1000.0).round() as i64
     }
     /// Whether rule ``key`` records only (RULE_PAPER_RULES).
     pub fn paper_rule(&self, key: &str) -> bool {
@@ -501,6 +509,7 @@ impl RuleSettings {
         }
         let hedge_shares = bounded(e, "RULE_GOLD_HEDGE_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
         let paper_rules = paper_rules_of(get(e, "RULE_PAPER_RULES", ""))?;
+        let index_hold_s = bounded(e, "RULE_INDEX_HOLD_S", 3.0, 0.0, 60.0, false)?;
         // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
         let presend = Presend::parse(e)?;
         let follow = Follow::parse(e)?;
@@ -520,6 +529,7 @@ impl RuleSettings {
             shut_each,
             hedge_shares,
             paper_rules,
+            index_hold_s,
         })
     }
 }

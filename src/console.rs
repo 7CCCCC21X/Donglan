@@ -302,6 +302,15 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "20～3600：开场前这么多秒起按价差买（到开场前 15 秒为止）",
                 ),
                 f(
+                    "RULE_INDEX_HOLD_S",
+                    "按币安行情下单：同一个判断要连续几秒",
+                    "number",
+                    json!(["0", "2", "3", "5"]),
+                    "秒",
+                    "一出现就买",
+                    "0～60：原油按价差（开场前和盘中）、黄金盘中、休市跌后买跌，这些按币安每秒行情决定的单，要连续这么多秒都是同一个判断才下；中间断了、换了边，或两次判断隔了 2.5 秒以上，就重新计时。只有一秒的跳动（12-18 06:30 那种）不会触发；代价是比第一次过线晚这么多秒",
+                ),
+                f(
                     "RULE_OIL_0045_CENTS",
                     "纽约 00:45：买跌不高于",
                     "number",
@@ -559,6 +568,7 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_OIL_SHUT_LIVE_BPS".into(), num(f.live_bps));
     out.insert("RULE_OIL_SHUT_MID_BPS".into(), num(f.mid_bps));
     out.insert("RULE_OIL_SHUT_FROM_S".into(), num(f.from_s));
+    out.insert("RULE_INDEX_HOLD_S".into(), num(settings.index_hold_s));
     let p = &settings.presend;
     out.insert("RULE_PRESEND_MS".into(), num(p.ms));
     out.insert("RULE_PRESEND_FROM_S".into(), num(p.from_s));

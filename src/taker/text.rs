@@ -343,6 +343,13 @@ impl Taker {
                 LIVE_STOP_MS / 1000
             );
         }
+        let by_index = RULES.iter().any(|r| (r.follow || r.momentum) && crate::rules::live_rule(s, r));
+        if s.index_hold_s > 0.0 && (in_course || by_index) {
+            head += &format!(
+                "；按币安行情下单的（原油按价差、黄金盘中、跌后买跌）同一个判断要连续 {} 秒才下单（RULE_INDEX_HOLD_S）",
+                g(s.index_hold_s)
+            );
+        }
         if s.mode == "on" && !s.paper_rules.is_empty() {
             let names: Vec<&str> = s.paper_rules.iter().filter_map(|k| crate::rules::rule_of(k)).map(|r| r.name).collect();
             head += &format!("｜只记录不下单的规则（RULE_PAPER_RULES）：{}", names.join("、"));

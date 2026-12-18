@@ -331,6 +331,11 @@ pub struct Win {
     pub chosen: &'static str,
     /// that look's premium (the mark price over the index) and the lead it expects on the side chosen, basis points: on the order
     pub lean: Option<(f64, f64)>,
+    /// RULE_INDEX_HOLD_S: the go its looks have said without a break ("": none — a follow rule's side, or the rule's own side
+    /// for a judge's or the hedge's yes), since when, and the last look that said it (flow::hold_left)
+    pub streak: &'static str,
+    pub streak_from: i64,
+    pub streak_seen: i64,
 }
 
 impl Win {

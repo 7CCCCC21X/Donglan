@@ -1187,24 +1187,46 @@ pub fn follow_review(rec: &Obj) -> String {
         });
     }
     let mut text = format!("{}：{}", bj(rec.i("start_ms"), true), parts.join("、"));
+    let when_of = |at: i64| if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) };
     let chose = lean.obj("chose");
     match chose {
         Some(c) => {
-            let at = c.i("at");
-            let when = if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) };
+            let when = when_of(c.i("at"));
             let w = word_of(&c.s("side"));
             let offer = match c.of("best") {
                 Some(p) if p <= c.f("limit") + 1e-9 => format!("，{w}当时最低 {}¢", g(round_to(p * 100.0, 1))),
                 Some(p) => format!("，{w}当时最低 {}¢，高于 {}¢", g(round_to(p * 100.0, 1)), g(round_to(c.f("limit") * 100.0, 1))),
                 None => format!("，当时没人卖{w}"),
             };
-            text += &format!("｜{when}选{w}{offer}");
+            text += &format!("｜{when}第一次选{w}{offer}");
         }
         None => text += "｜一直没到门槛，没选边",
     }
     let bought = filled(rec);
     if bought > DUST {
-        text += &format!("｜买到 {} 份 均价 {:.1}¢", g(round_to(bought, 3)), avg_price(rec) * 100.0);
+        // (what was bought, order by order: the side the window kept — not always the one it chose first — when each went out,
+        // in the course or not, and the lead it expected then)
+        let side = rec.s("side");
+        let start = rec.i("start_ms");
+        let each: Vec<String> = orders(rec)
+            .filter(|o| o.f("filled") > DUST)
+            .map(|o| {
+                let when = if o.t("at") { when_of(o.i("at") - start) } else { String::new() };
+                let lead = o.of("edge").map(|e| format!("（预期领先 {e:.1} 基点）")).unwrap_or_default();
+                format!(
+                    "{when}{}{}{} 份 @{:.1}¢{lead}",
+                    if o.t("live") { "（盘中）" } else { "" },
+                    if !when.is_empty() && !o.t("live") { " " } else { "" },
+                    g(round_to(o.f("filled"), 3)),
+                    order_avg(o) * 100.0
+                )
+            })
+            .collect();
+        let turned = chose.is_some_and(|c| c.s("side") != side);
+        text += &format!("｜实际买{}{}：{}", word_of(&side), if turned { "（和第一次选的相反）" } else { "" }, each.join("、"));
+        if each.len() > 1 {
+            text += &format!("，共 {} 份 均价 {:.1}¢", g(round_to(bought, 3)), avg_price(rec) * 100.0);
+        }
     } else if chose.is_some() {
         text += "｜没买到";
     }
