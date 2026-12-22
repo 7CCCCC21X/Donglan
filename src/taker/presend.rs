@@ -368,7 +368,9 @@ impl Taker {
             .filter_map(|(s, w)| {
                 let b = w.borrow();
                 let tail = self.presend_phase(&b, now)?;
-                (self.phase(&b, now) == "before" && !b.presend_over && !b.offer).then(|| (s.clone(), w.clone(), tail))
+                // (an offer worth an order on the book now — one shown before its seconds, the window's own order on it —: no pre-sent
+                // one beside it; a crumb no order takes holds nothing back)
+                (self.phase(&b, now) == "before" && !b.presend_over && !b.offer_orderable).then(|| (s.clone(), w.clone(), tail))
             })
             .collect();
         if windows.is_empty() || self.settings.mode != "on" {

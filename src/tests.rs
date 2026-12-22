@@ -11407,3 +11407,48 @@ fn an_order_on_binance_s_index_waits_for_the_same_go_to_hold() {
         assert_eq!(created[0]["data"]["order"]["tokenId"], TOKEN_DOWN);
     });
 }
+
+#[test]
+fn a_crumb_at_the_rule_s_price_neither_holds_back_nor_ends_the_pre_sending() {
+    run(async {
+        // a 0.4-share crumb at 57.5¢ (23¢ of it: under Predict's least order — the leftover of a 10.4-share offer the window's
+        // own order took 10 of) lying on the book hours before the makers' moment: no order of the window's own takes it
+        let r = rig(
+            moment() - 7 * 3_600_000,
+            &[("RULE_LEAD_MINUTES", "300"), ("RULE_GOLD_SHARES", "300"), ("RULE_PRESEND_SHARES", "300"), ("RULE_PRESEND_PART", "10")],
+        );
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            let w = t.track.get(&slug_of(start())).unwrap();
+            w.borrow_mut().open_ms = t.now();
+        }
+        let r = with_feed(presend_quiet(r).await);
+        r.push(MID, next_book(&[("0.575", "0.4")], &[]));
+        assert!(r.created().is_empty(), "{}", r.word());
+        assert!(r.word().contains("不够一张最小订单"), "{}", r.word());
+        assert!(!presend_over(&r));
+        // the pre-send seconds open with the crumb still there: pre-sending goes on all the same
+        r.clock.set(moment() + 1_500);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", r.word());
+        assert_eq!(r.created()[0]["data"].sv("strategy"), "MARKET");
+        // a crumb showing in them (two of them: 0.9 share, 51¢ at 57¢) ends nothing either
+        r.advance(50);
+        r.push(MID, next_book(&[("0.57", "0.5"), ("0.575", "0.4")], &[]));
+        assert!(!presend_over(&r));
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2, "{}", r.word());
+        // an offer worth an order (two shares at 55¢: $1.10) shows: pre-sending ends, as before
+        r.advance(50);
+        r.push(MID, next_book(&[("0.55", "2")], &[]));
+        assert!(presend_over(&r));
+        // the line between: a whole share and a dollar
+        let limit = |c: &str| dec(c);
+        assert!(!look::orderable(&[(dec("0.575"), dec("1.7"))], limit("0.575")), "1 share at 57.5¢: 57.5¢");
+        assert!(look::orderable(&[(dec("0.50"), dec("2"))], limit("0.50")), "2 shares at 50¢: a dollar");
+        assert!(!look::orderable(&[(dec("0.95"), dec("0.99"))], limit("0.95")), "under a share");
+        assert!(look::orderable(&[(dec("0.55"), dec("1.2")), (dec("0.56"), dec("0.9"))], limit("0.56")), "two levels: 2 shares at 56¢");
+    });
+}

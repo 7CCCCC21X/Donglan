@@ -292,6 +292,9 @@ pub struct Win {
     pub look_ms: i64,
     pub status_ms: i64,
     pub offer: bool,
+    /// that offer worth an order of the window's own (Predict's least, 1 USDT: look::orderable) — what holds the pre-sending back
+    /// and, in its seconds, ends it; a crumb no order takes does neither
+    pub offer_orderable: bool,
     pub word: String,
     /// the watch: the offers' coming and going (WATCH)
     pub seen: Option<Obj>,

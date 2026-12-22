@@ -38,6 +38,14 @@ pub fn follow_side_of(rec: &mut Obj, side: &str, index_set: i64) {
     }
 }
 
+/// Whether offers ``levels`` at the rule's price ``limit`` are worth an order of the window's own: a whole share at the least, and
+/// Predict's least order (1 USDT) — a crumb left over from a fill (0.4 share at 57.5¢) is not: no order takes it, so it can lie
+/// on the book for hours.
+pub fn orderable(levels: &[Level], limit: Decimal) -> bool {
+    let take = total(levels).floor();
+    take >= Decimal::ONE && dec_f64(take * limit) >= 1.0
+}
+
 /// A follow rule's order: the premium it went out on (the mark price over the index) and the lead it expected, basis points.
 pub fn lean_onto(order: &mut Obj, w: &Win) {
     if let (true, Some((premium, edge))) = (w.rule().follow, w.lean) {
@@ -469,7 +477,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                     let best: Vec<Level> = offered(&bids, &asks, rule.side, Decimal::new(99, 2)).into_iter().take(1).collect();
                     b.book_at = b.mid().and_then(|mid| t.stream.stamp(&mid)).unwrap_or((0, 0));
                     b.offer = !levels.is_empty();
-                    if b.offer && t.in_presend(&b, now) {
+                    b.offer_orderable = orderable(&levels, limit);
+                    if b.offer_orderable && t.in_presend(&b, now) {
                         b.presend_over = true;
                     }
                     if Taker::note_offers(&mut b, &levels, &best, now) {
@@ -699,10 +708,13 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
         }
         b.offer = !levels.is_empty();
+        b.offer_orderable = orderable(&levels, limit);
         if levels.is_empty() {
             b.rushed = false;
-        } else if !course && t.in_presend(&b, now) {
-            b.presend_over = true; // (an offer at the rule's price shows in the pre-send window: the window's own order takes it from here — presend.rs)
+        } else if !course && b.offer_orderable && t.in_presend(&b, now) {
+            // (an offer at the rule's price worth an order shows in the pre-send window: the window's own order takes it from here
+            // — presend.rs; a crumb under Predict's least order is no offer here: none of ours takes it)
+            b.presend_over = true;
         }
         let best: Vec<Level> = offered(&bids, &asks, side, Decimal::new(99, 2)).into_iter().take(1).collect();
         if !course && !rule.follow && Taker::note_offers(&mut b, &levels, &best, now) {
@@ -785,9 +797,15 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 b.word = format!("这一场已有 {} 张单在途，等它们的结果", out.len());
                 return Ok(());
             }
-            let fresh = there - f64_dec(rec.map(claims).unwrap_or(0.0));
+            let claimed = f64_dec(rec.map(claims).unwrap_or(0.0));
+            let fresh = there - claimed;
             if fresh < Decimal::ONE {
-                b.word = format!("盘口 ≤{cents_shown}¢ 的{} {} 份，在途的单正在吃", word_of(b.side()), dg(there));
+                // (under a share left: what the orders on their way take — or, none out, a crumb no order takes)
+                b.word = if claimed > Decimal::ZERO {
+                    format!("盘口 ≤{cents_shown}¢ 的{} {} 份，在途的单正在吃", word_of(b.side()), dg(there))
+                } else {
+                    format!("盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够一张最小订单", word_of(b.side()), dg(there))
+                };
                 return Ok(());
             }
             let sweep =
