@@ -958,21 +958,54 @@ pub async fn self_check(me: &Me) -> String {
     } else if crate::record::folder_of(&t.store.path).is_some() {
         r.warn("盘口录制：文件夹打不开，这次运行没在录（看日志；多半是磁盘或权限）");
     }
-    let listed = t.track.values().filter(|w| w.borrow().market.is_some()).count();
-    let soonest = t.track.values().min_by_key(|w| w.borrow().start);
+    // (gold's and oil's windows: the US stock rule's, minutes ahead, have their line below)
+    let followed: Vec<&W> = t.track.values().filter(|w| !w.borrow().rule().stock()).collect();
+    let listed = followed.iter().filter(|w| w.borrow().market.is_some()).count();
+    let soonest = followed.iter().min_by_key(|w| w.borrow().start);
     if s.mode == "off" {
         r.warn("规则场次：模式是关，不跟踪场次");
     } else if let Some(w) = soonest {
         let b = w.borrow();
         r.ok(format!(
             "规则场次：接下来一天 {} 场，已找到市场 {listed} 场；下一场 {} {}{}",
-            t.track.len(),
+            followed.len(),
             bj(b.start, true),
             b.rule().name,
             if b.word.is_empty() { String::new() } else { format!("（{}）", b.word) }
         ));
+    } else if s.stock.mode != "off" {
+        r.ok("规则场次：黄金、原油接下来一天没有开着的场次（价格都是 0、市场关了，或者是周末 / 节假日）；美股见下一行");
     } else {
         r.warn("规则场次：接下来一天没有开着的规则场次（价格都是 0、市场关了，或者是周末 / 节假日）");
+    }
+    if s.mode != "off" && s.stock.mode != "off" {
+        let st = &s.stock;
+        let tracked = t.stock_windows();
+        let found = tracked.iter().filter(|(_, w)| w.borrow().market.is_some()).count();
+        let mut text = format!(
+            "美股：{}，{} 只；现在跟着 {} 场，已找到市场 {found} 场",
+            if st.mode == "paper" || s.mode == "paper" { "只记录" } else { "真买" },
+            st.symbols.len(),
+            tracked.len()
+        );
+        let mut fine = true;
+        match t.stock_log.back() {
+            Some(last) => {
+                let rows: Vec<&Obj> = last.arr("rows").iter().filter_map(Value::as_object).collect();
+                let failed: Vec<&&Obj> = rows.iter().filter(|r| !r.t("d")).collect();
+                text += &format!("；上一批 {}：{} 只算出了 D", bj(last.i("start"), true), rows.len() - failed.len());
+                if let Some(first) = failed.first() {
+                    fine = false;
+                    text += &format!("，{} 只没有（{}）", failed.len(), first.s("why"));
+                }
+            }
+            None => text += "；这次运行还没算过一批（每场开场前 57 秒算）",
+        }
+        if fine {
+            r.ok(text);
+        } else {
+            r.warn(text);
+        }
     }
     if !t.settings_dropped.is_empty() {
         r.warn(format!("启动时删掉了和设置文件冲突的网页设置：{}", t.settings_dropped.join("、")));
@@ -1651,8 +1684,10 @@ impl Taker {
         let mut writes: Vec<f64> = trips.iter().filter(|(m, _)| m != "GET").map(|(_, ms)| *ms).collect();
         let best = |xs: &Vec<f64>| xs.iter().copied().reduce(f64::min).map(|m| jf(round_to(m, 1))).unwrap_or(Value::Null);
         let (read_best, write_best) = (best(&reads), best(&writes));
+        // (the US stock rules apart: twelve of them, a section of their own in the status — stock.rs)
         let rules: Vec<Value> = RULES
             .iter()
+            .filter(|rule| !rule.stock())
             .map(|rule| {
                 let nxt = self.track.values().filter(|w| w.borrow().rule == rule.key).min_by_key(|w| w.borrow().start);
                 let nb = nxt.map(|w| w.borrow());

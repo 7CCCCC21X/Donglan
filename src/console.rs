@@ -448,6 +448,83 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                 ),
             ],
         ),
+        (
+            "美股",
+            vec![
+                f(
+                    "RULE_STOCK",
+                    "美股 15 分钟：开关",
+                    "choice",
+                    json!([["off", "不做"], ["paper", "只记录（按当时盘口记下会买多少，不下单）"], ["on", "真买"]]),
+                    "",
+                    "",
+                    "12 只美股和 ETF 的 15 分钟涨跌，每一场都算：开场前 60 秒取币安永续和指数 120 根 1 分钟 K 线，D = 最新一根的偏离减去 120 根的均值；开场前 8 秒再加上永续最后一笔成交相对那根收盘的变化得到 S。D ≥ 门槛且 S ≥ 门槛买涨，负的买跌，其他跳过；开场前 6.64 秒按盘口整笔买，买不满就不买。研究报告建议先只记录：12-09～12-18 的回放买涨对 60%、买跌对 51%，还没扣真实成交和手续费",
+                ),
+                f(
+                    "RULE_STOCK_SYMBOLS",
+                    "美股：做哪几只",
+                    "text",
+                    json!(["all", "AVGO,TSM", "AVGO,TSM,NVDA,MU"]),
+                    "",
+                    "",
+                    "股票代码，逗号分开（all = 全部 12 只）：AMZN、AVGO、GOOGL、META、MSFT、MU、NVDA、QQQ、SNDK、SPCX、SPY、TSM。研究样本里 AVGO、TSM 买涨贡献了大部分利润",
+                ),
+                f(
+                    "RULE_STOCK_CENTS",
+                    "美股：最高买价",
+                    "number",
+                    json!(["50", "53", "55"]),
+                    "¢",
+                    "",
+                    "1～95：盘口上这个价以内的卖单够整笔才买（超过这个价的档不吃）。研究里对方签 53¢ 或 55¢，成交均价约 52.9¢",
+                ),
+                f(
+                    "RULE_STOCK_SHARES",
+                    "美股：每场买多少份",
+                    "number",
+                    json!(["25", "50", "112"]),
+                    "份",
+                    "",
+                    "1～100000：整笔买这么多，盘口不够就这一场不买。研究建议先 25 份，对照 112 份",
+                ),
+                f(
+                    "RULE_STOCK_SIDES",
+                    "美股：买哪边",
+                    "choice",
+                    json!([["both", "涨跌都买"], ["up", "只买涨"], ["down", "只买跌"]]),
+                    "",
+                    "",
+                    "另一边的信号照样记下来（看它对不对），只是不买。研究里买涨对 60%～63%，买跌只有 51%，报告建议先验证买涨",
+                ),
+                f(
+                    "RULE_STOCK_D_BPS",
+                    "美股：D 门槛",
+                    "number",
+                    json!(["7.5", "8", "10"]),
+                    "基点",
+                    "",
+                    "0.5～100：开场前 60 秒的偏离 D 要到这么多（买跌是负这么多）",
+                ),
+                f(
+                    "RULE_STOCK_S_BPS",
+                    "美股：S 门槛",
+                    "number",
+                    json!(["9", "10", "12"]),
+                    "基点",
+                    "",
+                    "0～100：开场前 8 秒的 S（D 加上之后永续的变化）要到这么多（买跌是负这么多）",
+                ),
+                f(
+                    "RULE_STOCK_AT_MS",
+                    "美股：开场前多少毫秒买",
+                    "number",
+                    json!(["6640", "7000", "7500"]),
+                    "ms",
+                    "",
+                    "6100～7700：这一刻看盘口、下单，只看一次、不追（S 在开场前 7.8 秒读，开场前 6 秒起不再发单）。研究里对方的单在开场前 6.6～6.7 秒上链",
+                ),
+            ],
+        ),
     ]
 }
 
@@ -569,6 +646,18 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_OIL_SHUT_MID_BPS".into(), num(f.mid_bps));
     out.insert("RULE_OIL_SHUT_FROM_S".into(), num(f.from_s));
     out.insert("RULE_INDEX_HOLD_S".into(), num(settings.index_hold_s));
+    let st = &settings.stock;
+    out.insert("RULE_STOCK".into(), st.mode.clone());
+    out.insert(
+        "RULE_STOCK_SYMBOLS".into(),
+        if st.symbols.len() == crate::rules::STOCK_SYMBOLS.len() { "all".into() } else { st.symbols.join(",") },
+    );
+    out.insert("RULE_STOCK_CENTS".into(), st.cents.to_string());
+    out.insert("RULE_STOCK_SHARES".into(), st.shares.to_string());
+    out.insert("RULE_STOCK_SIDES".into(), st.sides.clone());
+    out.insert("RULE_STOCK_D_BPS".into(), num(st.d_bps));
+    out.insert("RULE_STOCK_S_BPS".into(), num(st.s_bps));
+    out.insert("RULE_STOCK_AT_MS".into(), st.at_ms.to_string());
     let p = &settings.presend;
     out.insert("RULE_PRESEND_MS".into(), num(p.ms));
     out.insert("RULE_PRESEND_FROM_S".into(), num(p.from_s));
@@ -624,7 +713,7 @@ mod tests {
         let cur = current(&s, 0.0);
         assert_eq!(cur["RULE_FAST_HOURS"], "01:00-07:00");
         assert_eq!(cur["RULE_MAX_DAY_USD"], "0");
-        assert_eq!(view(&s, 0.0, &keep).as_array().unwrap().len(), 4);
+        assert_eq!(view(&s, 0.0, &keep).as_array().unwrap().len(), 5);
         // the pre-sent orders' settings: written as the settings file would, each read back the same
         let p = env(&[
             ("RULE_PRESEND_MS", "33.5"),

@@ -27,7 +27,8 @@ impl Taker {
         // (a follow rule buys on Binance's premium near the start: no makers' moment of its own — nor its pre-sent orders)
         let lead = self.settings.lead_minutes * 60_000;
         let rule = w.rule();
-        if lead > 0 && !rule.follow && !rule.momentum { w.start - lead } else { 0 }
+        // (nor a US stock rule: its one order at its own moment, on Binance's numbers — stock.rs)
+        if lead > 0 && !rule.follow && !rule.momentum && !rule.stock() { w.start - lead } else { 0 }
     }
 
     /// Where a follow rule's window begins to buy before its start (RULE_OIL_SHUT_FROM_S before it), ms.
@@ -112,9 +113,10 @@ impl Taker {
         at != 0 && -HOT_BEFORE_MS <= now - at && now - at < HOT_AFTER_MS
     }
 
-    /// "before" — ahead of the start by more than STOP_MS; "live" — in its course, for a rule that buys there; "" — neither.
+    /// "before" — ahead of the start by more than its rule's stop (stop_of); "live" — in its course, for a rule that buys there;
+    /// "" — neither.
     pub fn phase(&self, w: &Win, now: i64) -> &'static str {
-        if w.start - now > STOP_MS {
+        if w.start - now > stop_of(w.rule()) {
             return "before";
         }
         if self.live_cents(w.rule()) > 0 && now - w.start >= LIVE_START_MS && w.end() - now > LIVE_STOP_MS {
@@ -124,7 +126,7 @@ impl Taker {
     }
 
     pub fn over_at(&self, rule: &Rule, start: i64, now: i64) -> bool {
-        if start - now > STOP_MS {
+        if start - now > stop_of(rule) {
             return false;
         }
         !(self.live_cents(rule) > 0 && rule.spec().end_of(start) - now > LIVE_STOP_MS)
@@ -713,8 +715,11 @@ impl Taker {
             for rule in RULES.iter() {
                 let course = self.live_cents(rule) > 0;
                 if live_rule(&self.settings, rule) || course {
-                    let back = if course { rule.spec().window_ms() - 1 } else { -STOP_MS };
-                    for start in windows(rule, now - back, now + HORIZON_MS) {
+                    let back = if course { rule.spec().window_ms() - 1 } else { -stop_of(rule) };
+                    // (a US stock rule's windows: minutes ahead, not a day — a thousand of them a day, each found and its book
+                    // subscribed only for its last minutes)
+                    let ahead = if rule.stock() { super::stock::STOCK_PLAN_MS } else { HORIZON_MS };
+                    for start in windows(rule, now - back, now + ahead) {
                         // (a 黄金休市 4 档 window set to 0 of its own, nothing in its course: not followed)
                         if !self.over_at(rule, start, now) && (course || live_rule_at(&self.settings, rule, start)) {
                             want.insert(crate::rules::track_key(rule, start), (rule.key, start));
@@ -928,6 +933,7 @@ pub async fn run(me: Me) {
     if let Some(index) = index.clone() {
         side.push(spawn(index.run()));
     }
+    side.push(spawn(super::stock::stock_loop(Rc::downgrade(&me))));
     {
         let mut t = me.borrow_mut();
         t.running = true;
@@ -1116,6 +1122,11 @@ pub async fn look_now(me: Me, slug: String, w: W) {
             break;
         }
     }
+}
+
+/// The last moment before its start a window of ``rule`` takes an order (ms): STOP_MS — a US stock rule's own, STOCK_STOP_MS.
+pub fn stop_of(rule: &Rule) -> i64 {
+    if rule.stock() { super::stock::STOCK_STOP_MS } else { STOP_MS }
 }
 
 /// The index of a card just moved (or the start line of its window was read): the window in its course is looked at as the
@@ -1553,6 +1564,9 @@ pub fn verify_tick(me: &Me) {
                 continue; // (one in its sniping seconds is read at that pace: snipe_tick)
             }
             let rule = b.rule();
+            if rule.stock() {
+                continue; // (a US stock window's one look reads its book itself, a push missing: no reads beside them)
+            }
             let on = if phase == "live" { t.live_cents(rule) > 0 } else { crate::rules::live_rule_at(&t.settings, rule, b.start) };
             if !on || !t.finished(slug, rule, phase == "live").is_empty() {
                 continue;

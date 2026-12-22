@@ -20,7 +20,8 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
     let since = since_of(now_ms, days);
     let mine: Recs = recs.iter().filter(|(_, r)| r.i("start_ms") >= since).map(|(k, r)| (k.clone(), r.clone())).collect();
     let mut rows = vec![];
-    for rule in RULES.iter() {
+    // (the US stock rules apart: their numbers are the status's stock section's)
+    for rule in RULES.iter().filter(|r| !r.stock()) {
         // (a follow rule buys either side: a row for each — the page shows a row's side —, the records of the one side in it)
         let sides: &[&str] = if rule.follow { &["up", "down"] } else { &[rule.side] };
         for mode in ["on", "paper"] {

@@ -364,6 +364,88 @@ pub struct RuleSettings {
     /// RULE_INDEX_HOLD_S: an order whose go rests on Binance's index — the oil break rule's side, gold's in-play judges, the
     /// hedge's gate — goes out once the same go has held this long, look after look (s; 0: at the first one, as before)
     pub index_hold_s: f64,
+    /// RULE_STOCK_*: the US stock rule
+    pub stock: Stock,
+}
+
+/// The US stock rule (RULE_STOCK_*): each 15-minute window of these stocks, a side from Binance's perpetual against its index
+/// at 8 s before the start (rules::stock_d, stock_side), the whole of ``shares`` at ``cents`` or under bought at ``at_ms`` before
+/// it or nothing — see the README's 美股 section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stock {
+    /// off | paper (what it would buy, at the book's prices, recorded — no order) | on (real orders while RULE_TAKER is on)
+    pub mode: String,
+    /// (rules::STOCK_SYMBOLS' own: the settings are cloned at every look — no string of their own to copy)
+    pub symbols: Vec<&'static str>,
+    pub cents: i64,
+    pub shares: i64,
+    pub d_bps: f64,
+    pub s_bps: f64,
+    /// both | up | down: the sides it buys (the other's signals recorded only)
+    pub sides: String,
+    /// ms before the start its book is read and its one order goes
+    pub at_ms: i64,
+}
+
+impl Default for Stock {
+    fn default() -> Stock {
+        Stock {
+            mode: "off".into(),
+            symbols: crate::rules::STOCK_SYMBOLS.to_vec(),
+            cents: 53,
+            shares: 25,
+            d_bps: 7.5,
+            s_bps: 9.0,
+            sides: "both".into(),
+            at_ms: 6_640,
+        }
+    }
+}
+
+impl Stock {
+    pub fn parse(e: &Env) -> Result<Stock, String> {
+        let mode = get(e, "RULE_STOCK", "off").trim().to_lowercase();
+        if !["off", "paper", "on"].contains(&mode.as_str()) {
+            return Err("RULE_STOCK 只能是 off（不做）、paper（只记录）或 on（真买）".into());
+        }
+        let known = crate::rules::STOCK_SYMBOLS;
+        let raw = get(e, "RULE_STOCK_SYMBOLS", "all").trim().to_uppercase();
+        let mut symbols: Vec<&'static str> = vec![];
+        if raw.is_empty() || raw == "ALL" {
+            symbols = known.to_vec();
+        } else {
+            for sym in raw.split(|c: char| c == ',' || c == '，' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+                let Some(&known_sym) = known.iter().find(|k| **k == sym) else {
+                    return Err(format!("RULE_STOCK_SYMBOLS 写股票代码（逗号分开，all = 全部），可选：{}；“{sym}”不是", known.join("、")));
+                };
+                if !symbols.contains(&known_sym) {
+                    symbols.push(known_sym);
+                }
+            }
+        }
+        let cents = int_of("RULE_STOCK_CENTS", get(e, "RULE_STOCK_CENTS", "53"))?;
+        let shares = int_of("RULE_STOCK_SHARES", get(e, "RULE_STOCK_SHARES", "25"))?;
+        if !(1..=95).contains(&cents) || !(1..=100_000).contains(&shares) {
+            return Err("RULE_STOCK_CENTS 是 1～95（¢，最高买价）；RULE_STOCK_SHARES 每场 1～100000 份".into());
+        }
+        let d_bps = bounded(e, "RULE_STOCK_D_BPS", 7.5, 0.5, 100.0, false)?;
+        let s_bps = bounded(e, "RULE_STOCK_S_BPS", 9.0, 0.0, 100.0, false)?;
+        let sides = get(e, "RULE_STOCK_SIDES", "both").trim().to_lowercase();
+        if !["both", "up", "down"].contains(&sides.as_str()) {
+            return Err("RULE_STOCK_SIDES 只能是 both（涨跌都买）、up（只买涨）或 down（只买跌）".into());
+        }
+        // (after S, read 7.8 s before the start; before the last moment an order goes out, 6 s before it)
+        let at_ms = bounded(e, "RULE_STOCK_AT_MS", 6_640.0, 6_100.0, 7_700.0, true)? as i64;
+        Ok(Stock { mode, symbols, cents, shares, d_bps, s_bps, sides, at_ms })
+    }
+    /// Whether ``sym`` (any case) is one of its symbols.
+    pub fn has(&self, sym: &str) -> bool {
+        self.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym))
+    }
+    /// Whether it buys ``side`` (RULE_STOCK_SIDES).
+    pub fn takes(&self, side: &str) -> bool {
+        self.sides == "both" || self.sides == side
+    }
 }
 
 impl Default for RuleSettings {
@@ -384,6 +466,7 @@ impl Default for RuleSettings {
             hedge_shares: 0,
             paper_rules: vec![],
             index_hold_s: 3.0,
+            stock: Stock::default(),
         }
     }
 }
@@ -399,6 +482,10 @@ impl RuleSettings {
         spans_in(&self.fast, now_ms)
     }
     pub fn price(&self, key: &str) -> i64 {
+        if let Some(sym) = key.strip_prefix("stock_") {
+            // (the US stock rules: one price, a symbol of RULE_STOCK_SYMBOLS's)
+            return if self.stock.has(sym) { self.stock.cents } else { 0 };
+        }
         self.cents.iter().find(|(k, _)| k == key).map(|(_, c)| *c).unwrap_or(0)
     }
     /// The rule's price before its window starting at ``start_ms`` (¢): a 黄金休市 4 档 window's own (SHUT_EACH_KEYS) when set,
@@ -417,12 +504,18 @@ impl RuleSettings {
         self.shut_each.iter().map(|own| own.unwrap_or_else(|| self.price(key))).max().unwrap_or(0)
     }
     pub fn on(&self, market: &str) -> bool {
+        if market == "stock" {
+            return self.stock.mode != "off";
+        }
         self.markets.contains(market)
     }
     pub fn live_price(&self, key: &str) -> i64 {
         self.live.iter().find(|(k, _)| k == key).map(|(_, c)| *c).unwrap_or(0)
     }
     pub fn shares_of(&self, market: &str) -> i64 {
+        if market == "stock" {
+            return self.stock.shares;
+        }
         self.shares.iter().find(|(k, _)| k == market).map(|(_, c)| *c).unwrap_or(0)
     }
     /// RULE_INDEX_HOLD_S in ms.
@@ -431,7 +524,7 @@ impl RuleSettings {
     }
     /// Whether rule ``key`` records only (RULE_PAPER_RULES).
     pub fn paper_rule(&self, key: &str) -> bool {
-        self.paper_rules.iter().any(|k| k == key)
+        self.paper_rules.iter().any(|k| k == key) || (key.starts_with("stock_") && self.stock.mode == "paper")
     }
     /// A window's shares by ``rule``: its market's (RULE_GOLD_SHARES, RULE_OIL_SHARES) — 黄金休市跌后买跌's its own when set.
     pub fn shares_for(&self, rule: &crate::rules::Rule) -> i64 {
@@ -510,6 +603,7 @@ impl RuleSettings {
         let hedge_shares = bounded(e, "RULE_GOLD_HEDGE_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
         let paper_rules = paper_rules_of(get(e, "RULE_PAPER_RULES", ""))?;
         let index_hold_s = bounded(e, "RULE_INDEX_HOLD_S", 3.0, 0.0, 60.0, false)?;
+        let stock = Stock::parse(e)?;
         // (last: the rules' own settings are told wrong before these, as they were when these were read with the keys)
         let presend = Presend::parse(e)?;
         let follow = Follow::parse(e)?;
@@ -530,6 +624,7 @@ impl RuleSettings {
             hedge_shares,
             paper_rules,
             index_hold_s,
+            stock,
         })
     }
 }

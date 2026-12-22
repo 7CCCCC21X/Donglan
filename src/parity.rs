@@ -16,7 +16,7 @@ fn windows_match_python() {
     let v = vectors("windows.json");
     let (from, to) = (v["from"].as_i64().unwrap(), v["to"].as_i64().unwrap());
     // (a momentum rule is this version's alone: the frozen Python version has none — its windows are checked on their own)
-    for rule in RULES.iter().filter(|r| !r.momentum) {
+    for rule in RULES.iter().filter(|r| !r.momentum && !r.stock()) {
         let want: Vec<i64> = v["windows"][rule.key].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
         assert_eq!(windows(rule, from, to), want, "{}", rule.key);
     }
@@ -157,6 +157,7 @@ fn settings_match_python() {
                 && !k.starts_with("RULE_GOLD_SHUT_17")
                 && !k.starts_with("RULE_GOLD_HEDGE_")
                 && k != "RULE_PAPER_RULES"
+                && !k.starts_with("RULE_STOCK")
                 && ![
                     "RULE_OIL_SHUT_LIVE_CENTS",
                     "RULE_OIL_SHUT_BPS",

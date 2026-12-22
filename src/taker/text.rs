@@ -629,6 +629,9 @@ impl Taker {
                 lines.push(line);
             }
         }
+        if s.mode != "off" && s.stock.mode != "off" {
+            lines.extend(self.stock_status(now));
+        }
         if s.mode != "off" {
             let mut all = races(recs, &s.mode, now - 30 * DAY_MS);
             if s.mode == "on" && !s.paper_rules.is_empty() {
@@ -697,7 +700,8 @@ impl Taker {
                 }
             ));
         }
-        let mut last: Vec<&Obj> = recs.values().filter(|r| filled(r) > DUST).collect();
+        // (gold's and oil's: a US stock window every quarter would push them out — the stock section counts its own)
+        let mut last: Vec<&Obj> = recs.values().filter(|r| filled(r) > DUST && !r.s("rule").starts_with("stock_")).collect();
         last.sort_by_key(|r| -r.i("start_ms"));
         for r in last.into_iter().take(5) {
             let rule = rule_of(&r.s("rule")).unwrap_or(&RULES[0]);

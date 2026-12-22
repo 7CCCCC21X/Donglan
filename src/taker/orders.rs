@@ -694,7 +694,9 @@ pub fn settle_every(since_end_ms: i64) -> i64 {
 /// or one whose offer at the rule's price showed and went to others (its watch's offer_ms) — set beside the ones bought: did
 /// the offers this taker missed settle better or worse than those it got?
 pub fn review_due(rec: &Obj) -> bool {
-    let reviewed = (rec.t("follow") && rec.obj("lean").is_some()) || rec.obj("seen").is_some_and(|s| s.t("offer_ms"));
+    let reviewed = (rec.t("follow") && rec.obj("lean").is_some())
+        || rec.obj("seen").is_some_and(|s| s.t("offer_ms"))
+        || rec.obj("stock").is_some();
     reviewed && rec.s("result").is_empty() && filled(rec) <= DUST && rec.t("market_id")
 }
 

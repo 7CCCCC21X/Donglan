@@ -234,6 +234,77 @@ impl IndexFeed {
         }
     }
 
+    /// The US stock rule's minutes: the perpetual's and its index's 1-minute closes of the minutes opening in [from_ms, to_ms) —
+    /// (open ms, perpetual close, index close), oldest first, a minute either of them lacks left out (rules::stock_d tells it).
+    pub async fn basis_bars(&self, symbol: &str, from_ms: i64, to_ms: i64) -> Res<Vec<(i64, f64, f64)>> {
+        let span = |key: &str| {
+            vec![
+                (key.to_string(), symbol.to_string()),
+                ("interval".to_string(), "1m".to_string()),
+                ("startTime".to_string(), from_ms.to_string()),
+                ("endTime".to_string(), (to_ms - 1).to_string()),
+                // (120 of them: a limit under 500 weighs 2, not 5)
+                ("limit".to_string(), "200".to_string()),
+            ]
+        };
+        let perp = self.get("klines", span("symbol")).await?;
+        let index = self.get("indexPriceKlines", span("pair")).await?;
+        let closes = |rows: &Value| -> BTreeMap<i64, f64> {
+            let mut out = BTreeMap::new();
+            for row in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let Some(a) = row.as_array().filter(|a| a.len() > 6) else { continue };
+                let open = as_i64(&a[0]);
+                let close = dec_of(&a[4]).and_then(|c| c.to_string().parse::<f64>().ok()).unwrap_or(0.0);
+                if (from_ms..to_ms).contains(&open) && as_i64(&a[6]) == open + 59_999 && close > 0.0 {
+                    out.insert(open, close);
+                }
+            }
+            out
+        };
+        let (perp, index) = (closes(&perp), closes(&index));
+        Ok(perp.iter().filter_map(|(open, p)| index.get(open).map(|i| (*open, *p, *i))).collect())
+    }
+
+    /// The US stock rule's last trade: the perpetual's last aggregate trade at or before ``at_ms`` — looked for in the spans
+    /// before it, the narrowest first — (its time, its price); None: none in the widest. Binance gives a span's first 1000
+    /// (oldest first): a full page is followed by the next, from its last trade's time on, till one is not full.
+    pub async fn last_trade(&self, symbol: &str, at_ms: i64, spans: &[i64]) -> Res<Option<(i64, f64)>> {
+        const PAGE: usize = 1000;
+        for span in spans {
+            let mut from = at_ms - span;
+            let mut last: Option<(i64, i64, f64)> = None; // (time, aggregate id, price)
+            for _ in 0..20 {
+                let params = vec![
+                    ("symbol".to_string(), symbol.to_string()),
+                    ("startTime".to_string(), from.to_string()),
+                    ("endTime".to_string(), at_ms.to_string()),
+                    ("limit".to_string(), PAGE.to_string()),
+                ];
+                let rows = self.get("aggTrades", params).await?;
+                let rows = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                for r in rows {
+                    let (Some(at), Some(id)) = (r.get("T").map(as_i64), r.get("a").map(as_i64)) else { continue };
+                    let Some(price) = r.get("p").and_then(dec_of).and_then(|p| p.to_string().parse::<f64>().ok()) else {
+                        continue;
+                    };
+                    // (the latest: the last time, and of trades at one millisecond the last made)
+                    if at <= at_ms && price > 0.0 && last.is_none_or(|(t, a, _)| (at, id) > (t, a)) {
+                        last = Some((at, id, price));
+                    }
+                }
+                let next = last.map(|(t, _, _)| t).unwrap_or(from);
+                if rows.len() < PAGE || next <= from {
+                    break;
+                }
+                from = next;
+            }
+            if let Some((at, _, price)) = last {
+                return Ok(Some((at, price)));
+            }
+        }
+        Ok(None)
+    }
+
     /// The premium (the mark price over the index, basis points) of each 1-minute candle in [from_ms, to_ms): Binance's index
     /// and mark-price klines, closes paired by minute; an error while either cannot be read or a minute of them is missing.
     pub async fn premium_closes(&self, symbol: &str, from_ms: i64, to_ms: i64) -> Res<Vec<f64>> {

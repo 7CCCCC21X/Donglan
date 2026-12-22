@@ -79,6 +79,10 @@ pub enum Matcher {
     BreakAfterFirst,
     DailyReopen,
     Slot(u32, u32),
+    /// the US stocks' 15-minute windows Predict lists: New York Sunday 21:00 to Friday 19:45, every quarter hour but the 20:00
+    /// hour (Beijing in winter: Monday 10:00 to Saturday 08:45, none 09:00–09:59) — a US holiday's are not listed: their markets
+    /// are never found, the windows skipped
+    StockHours,
 }
 
 impl Matcher {
@@ -88,6 +92,16 @@ impl Matcher {
             Matcher::BreakAfterFirst => daily_break(start_ms) && et_parts(start_ms).2 != 0,
             Matcher::DailyReopen => daily_reopen(start_ms),
             Matcher::Slot(h, m) => ny_slot(h, m, start_ms),
+            Matcher::StockHours => {
+                let (weekday, hour, _) = et_parts(start_ms);
+                hour != 20
+                    && match weekday {
+                        0..=3 => true,
+                        4 => hour < 20,
+                        6 => hour >= 21,
+                        _ => false,
+                    }
+            }
         }
     }
 }
@@ -190,9 +204,61 @@ impl Rule {
     pub fn in_play(&self) -> bool {
         self.follow || self.momentum || self.lead() > Decimal::ZERO
     }
+    /// One of the US stock rules (RULE_STOCK_*): its side set window by window by Binance's perpetual against its index at 8 s
+    /// before the start (``side`` unused), its one order at RULE_STOCK_AT_MS before it.
+    pub fn stock(&self) -> bool {
+        self.market == "stock"
+    }
 }
 
-pub static RULES: [Rule; 9] = [
+/// The US stock rule's symbols: Predict's 15-minute markets of these, Binance's USDT perpetual of each.
+pub const STOCK_SYMBOLS: [&str; 12] = ["AMZN", "AVGO", "GOOGL", "META", "MSFT", "MU", "NVDA", "QQQ", "SNDK", "SPCX", "SPY", "TSM"];
+/// The stock rule's one-minute closes: the 120 minutes ending 60 s before the start.
+pub const STOCK_BARS: usize = 120;
+
+/// The stock rule's D for the window starting at ``start``: the latest of 120 one-minute basis points of the perpetual's close
+/// over its index's close, less the mean of all 120 — the latest the minute ending 60 s before the start; and that minute's
+/// perpetual close (M is measured from it). ``bars``: (minute open ms, perpetual close, index close), oldest first. An error —
+/// the window skipped, the reason kept — unless they are exactly the minutes opening at start − 121 min … start − 2 min.
+pub fn stock_d(bars: &[(i64, f64, f64)], start: i64) -> Result<(f64, f64), String> {
+    if bars.len() != STOCK_BARS {
+        return Err(format!("币安给了 {} 根 1 分钟 K 线（要 {STOCK_BARS} 根）", bars.len()));
+    }
+    let mut basis = Vec::with_capacity(STOCK_BARS);
+    for (i, (open, perp, index)) in bars.iter().enumerate() {
+        if *open != start - (STOCK_BARS - i + 1) as i64 * 60_000 {
+            return Err("币安的 1 分钟 K 线和开场时间对不上（缺了某几分钟）".into());
+        }
+        if !(perp.is_finite() && index.is_finite() && *perp > 0.0 && *index > 0.0) {
+            return Err("币安的 K 线价格无效".into());
+        }
+        basis.push(1e4 * (perp / index - 1.0));
+    }
+    let mean = basis.iter().sum::<f64>() / STOCK_BARS as f64;
+    Ok((basis[STOCK_BARS - 1] - mean, bars[STOCK_BARS - 1].1))
+}
+
+/// The stock rule's M (basis points): the perpetual's last trade at or before 8 s before the start against the close D ended on.
+pub fn stock_m(p8: f64, close: f64) -> f64 {
+    1e4 * (p8 / close - 1.0)
+}
+
+/// The stock rule's side: D ≥ +``d_bps`` and S = D + M ≥ +``s_bps`` Up, D ≤ −``d_bps`` and S ≤ −``s_bps`` Down, "" else.
+pub fn stock_side(d: f64, s: f64, d_bps: f64, s_bps: f64) -> &'static str {
+    if d >= d_bps && s >= s_bps {
+        "up"
+    } else if d <= -d_bps && s <= -s_bps {
+        "down"
+    } else {
+        ""
+    }
+}
+
+/// The US stock rules' windows, in words.
+pub const STOCK_WHEN: &str =
+    "每 15 分钟一场：纽约周日 21:00 到周五 19:45，纽约每天 20:00–20:59 没有（北京冬令时周一 10:00 到周六 08:45，每天 09:00–09:59 没有）";
+
+pub static RULES: [Rule; 21] = [
     Rule {
         key: "gold_shut",
         market: "gold",
@@ -302,6 +368,162 @@ pub static RULES: [Rule; 9] = [
         lead: "0",
         follow: false,
         momentum: true,
+    },
+    Rule {
+        key: "stock_amzn",
+        market: "stock",
+        card: "AMZN-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 AMZN",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_avgo",
+        market: "stock",
+        card: "AVGO-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 AVGO",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_googl",
+        market: "stock",
+        card: "GOOGL-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 GOOGL",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_meta",
+        market: "stock",
+        card: "META-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 META",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_msft",
+        market: "stock",
+        card: "MSFT-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 MSFT",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_mu",
+        market: "stock",
+        card: "MU-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 MU",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_nvda",
+        market: "stock",
+        card: "NVDA-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 NVDA",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_qqq",
+        market: "stock",
+        card: "QQQ-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 QQQ",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_sndk",
+        market: "stock",
+        card: "SNDK-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 SNDK",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_spcx",
+        market: "stock",
+        card: "SPCX-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 SPCX",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_spy",
+        market: "stock",
+        card: "SPY-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 SPY",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    },
+    Rule {
+        key: "stock_tsm",
+        market: "stock",
+        card: "TSM-15M",
+        // (its side is set window by window — stock —: this one stands for nothing)
+        side: "up",
+        name: "美股 TSM",
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
     },
 ];
 
@@ -762,7 +984,8 @@ pub const FIRST_BOOK_MS: i64 = 1_000;
 pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
     let mut rows: Vec<Obj> = vec![];
     for r in recs.values() {
-        if r.s("mode") != mode || r.i("start_ms") < since_ms {
+        // (a US stock window is no race: its one order at its own moment — the status's stock section has them)
+        if r.s("mode") != mode || r.i("start_ms") < since_ms || r.s("rule").starts_with("stock_") {
             continue;
         }
         let empty = Obj::new();

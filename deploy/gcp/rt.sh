@@ -66,6 +66,7 @@ if [ "${RT_IMPL:-}" = python ] && [ "${RT_PYTHON_OK:-}" != yes ]; then
   echo "  · 黄金休市 4 档每场单独设价、黄金休市跌后买跌、黄金盘中按价差判断"
   echo "  · RULE_PAPER_RULES（单条规则只记录）、日亏损停机线算上没结算的仓位、新的预发单设置"
   echo "  · RULE_INDEX_HOLD_S（按币安行情下单前同一个判断要连续几秒）"
+  echo "  · 美股 15 分钟（RULE_STOCK）"
   if [ -t 0 ]; then
     read -r -p "确定换回 Python 版？输入 yes 继续：" ok
   else

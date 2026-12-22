@@ -89,7 +89,7 @@ impl Taker {
         r.insert("slug".into(), json!(slug));
         r.insert("rule".into(), json!(rule.key));
         r.insert("card".into(), json!(rule.card));
-        r.insert("side".into(), json!(if rule.follow { w.side() } else { rule.side }));
+        r.insert("side".into(), json!(if rule.follow || rule.stock() { w.side() } else { rule.side }));
         r.insert("mode".into(), json!(mode.unwrap_or(self.mode_of(rule))));
         if rule.follow {
             r.insert("follow".into(), json!(true));
@@ -227,6 +227,7 @@ impl Taker {
             || self.settings.price_at(rule.key, w.start) <= 0
             || rule.follow
             || rule.momentum
+            || rule.stock()
         {
             return;
         }
@@ -300,7 +301,7 @@ impl Taker {
     ) -> Option<(Order, Amounts, MarketInfo, Outcome, i64)> {
         let wallet = self.wallet.as_ref()?;
         let info = parse_market(w.market.as_ref()?, self.config.fee_bps);
-        let side = if rule.follow { w.side() } else { rule.side };
+        let side = if rule.follow || rule.stock() { w.side() } else { rule.side };
         if side.is_empty() {
             return None;
         }
@@ -309,7 +310,11 @@ impl Taker {
         if !assumed.is_empty() {
             return None;
         }
-        let expires = if course { expiry_for(w.end(), LIVE_STOP_MS, self.now()) } else { expiry_for(w.start, STOP_MS, self.now()) };
+        let expires = if course {
+            expiry_for(w.end(), LIVE_STOP_MS, self.now())
+        } else {
+            expiry_for(w.start, super::flow::stop_of(rule), self.now())
+        };
         let amounts = limit_amounts(true, to_wei(dec_f64(limit)), to_wei(dec_f64(take))).ok()?;
         let identity = format!(
             "rule-v1|{}|{}|{}|{}|{}|{count}",
@@ -363,6 +368,7 @@ pub fn presign(t: &mut Taker, now: i64) {
         let limit = Decimal::from(t.settings.price_at(rule.key, b.start)) / Decimal::from(100);
         if rule.follow
             || rule.momentum
+            || rule.stock()
             || t.mode_of(rule) != "on"
             || !crate::rules::live_rule_at(&t.settings, rule, b.start)
             || !t.finished(&slug, rule, false).is_empty()
@@ -467,7 +473,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         let done = t.finished(slug, rule, course);
         if !done.is_empty() {
-            if !course && !rule.follow {
+            if !course && !rule.follow && !rule.stock() {
                 // (its shares all held — pre-sent orders on their way —: the pushed book looked at all the same, so an offer at
                 // the rule's price is on the record from its first sight and ends the pre-sending — the shares that come free
                 // are this look's to buy)
@@ -607,6 +613,34 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             return Ok(());
         }
     }
+    // -- a US stock window: one look, RULE_STOCK_AT_MS before its start, on the side its signal set 8 s before it (stock.rs) --
+    if rule.stock() {
+        let t = me.borrow();
+        let now = t.now();
+        let mut b = w.borrow_mut();
+        b.look_ms = now;
+        let stock = &t.settings.stock;
+        let st = b.stock.clone().unwrap_or_default();
+        if b.chosen.is_empty() {
+            b.word = super::stock::stock_word(&st, b.start, now, stock);
+            return Ok(());
+        }
+        if now < b.start - stock.at_ms {
+            b.word = format!(
+                "信号买{}（D {:+.1}、S {:+.1} 基点），开场前 {} 秒看盘口买",
+                word_of(b.chosen),
+                st.f("d"),
+                st.f("s"),
+                g(stock.at_ms as f64 / 1000.0)
+            );
+            return Ok(());
+        }
+        if st.t("looked") {
+            b.word = "这一场已经看过一次盘口了（只看一次，不追）".into();
+            return Ok(());
+        }
+        b.stock.get_or_insert_with(Obj::new).insert("looked".into(), json!(true));
+    }
     // -- the book --
     let (mid, pushed, asked) = {
         let mut t = me.borrow_mut();
@@ -717,7 +751,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.presend_over = true;
         }
         let best: Vec<Level> = offered(&bids, &asks, side, Decimal::new(99, 2)).into_iter().take(1).collect();
-        if !course && !rule.follow && Taker::note_offers(&mut b, &levels, &best, now) {
+        if !course && !rule.follow && !rule.stock() && Taker::note_offers(&mut b, &levels, &best, now) {
             watch_due.set(true);
         }
         if rule.follow {
@@ -808,8 +842,10 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 };
                 return Ok(());
             }
-            let sweep =
-                fresh >= Decimal::from(SWEEP_SHARES) && (fresh >= room / Decimal::from(SWEEP_PART) || t.sprinting(&b, now));
+            // (never a US stock window's: it buys its shares whole when the book holds them, not an order for more than is there)
+            let sweep = !rule.stock()
+                && fresh >= Decimal::from(SWEEP_SHARES)
+                && (fresh >= room / Decimal::from(SWEEP_PART) || t.sprinting(&b, now));
             take = if sweep { room } else { fresh.min(room) };
             if let Some(usd_left) = t.usd(None) {
                 let afford = (f64_dec(usd_left.max(0.0)) / limit).floor();
@@ -846,6 +882,33 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
         }
         take = take.floor();
+        if rule.stock() && take < room.floor() {
+            // (a US stock window buys its shares whole or not at all: the book short of them at its price — or the money, the
+            // day's cap, the loss line —, its one look ends here)
+            let why = format!(
+                "盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够 {} 份整笔（或余额、额度不够），这一场不买",
+                word_of(b.side()),
+                dg(there),
+                room.floor()
+            );
+            if let Some(st) = b.stock.as_mut() {
+                st.insert("why".into(), json!(why));
+                st.insert("depth".into(), jf(dec_f64(there)));
+            }
+            b.word = why;
+            let snapshot = (slug.to_string(), b.stock.clone());
+            drop(b);
+            drop(t);
+            if let Some(st) = snapshot.1 {
+                let mut t = me.borrow_mut();
+                let key = t.key_of(&snapshot.0, None);
+                if let Some(rec) = t.recs.get_mut(&key) {
+                    rec.insert("stock".into(), Value::Object(st));
+                }
+                t.save_key(&key);
+            }
+            return Ok(());
+        }
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
             b.word = format!(
                 "盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够一张最小订单（或额度、余额剩得不够）",

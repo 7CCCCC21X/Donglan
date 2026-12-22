@@ -733,7 +733,15 @@ fn plan(config: &Config, days: i64) -> i32 {
     let now = now_ms();
     let s = &config.rules;
     println!("接下来 {days} 天的规则场次（北京时间｜纽约时间）；RULE_TAKER={}，RULE_LEAD_MINUTES={}", s.mode, s.lead_minutes);
-    for rule in rules::RULES.iter() {
+    if s.stock.mode != "off" {
+        println!(
+            "· 美股 15 分钟（{}，{}）：{}，每场按币安永续相对指数的偏离选涨跌",
+            if s.stock.mode == "paper" { "只记录" } else { "真买" },
+            s.stock.symbols.join("、"),
+            rules::STOCK_WHEN
+        );
+    }
+    for rule in rules::RULES.iter().filter(|r| !r.stock()) {
         let (price, live) = (s.price(rule.key), rules::live_price_of(s, rule));
         let each = if rule.key == "gold_shut" { rules::shut_each_text(s, now) } else { None };
         let mut state = match each {

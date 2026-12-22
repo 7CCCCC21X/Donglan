@@ -19,6 +19,7 @@ pub mod flow;
 pub mod look;
 pub mod orders;
 pub mod presend;
+pub mod stock;
 pub mod text;
 pub mod trial;
 
@@ -339,6 +340,9 @@ pub struct Win {
     pub streak: &'static str,
     pub streak_from: i64,
     pub streak_seen: i64,
+    /// a US stock window's numbers and steps (stock.rs): D and the close it ended on (or why not), S and M, the side its signal
+    /// set and why not, the steps asked for
+    pub stock: Option<Obj>,
 }
 
 impl Win {
@@ -348,7 +352,7 @@ impl Win {
     /// The side the window buys: a follow rule's as its last look chose it ("" before any), a fixed rule's own.
     pub fn side(&self) -> &'static str {
         let rule = self.rule();
-        if rule.follow { self.chosen } else { rule.side }
+        if rule.follow || rule.stock() { self.chosen } else { rule.side }
     }
     pub fn mid(&self) -> Option<String> {
         self.market.as_ref().map(|m| m.get("id").map(crate::util::py_str).unwrap_or_default())
@@ -500,6 +504,9 @@ pub struct Taker {
     pub preopen: std::collections::BTreeMap<String, Obj>,
     pub preopen_task: Option<JoinHandle<()>>,
     pub preopen_tried: i64,
+    /// the US stock rule's last batches (stock.rs: control:stock) and its reads on their way
+    pub stock_log: VecDeque<Obj>,
+    pub stock_tasks: Vec<JoinHandle<()>>,
     pub next_win: u64,
     /// how long an order with no journal line waits for its record to reach the disk (s)
     pub flush_wait_s: f64,
@@ -622,6 +629,11 @@ impl Taker {
         let paused = store.get_str("control:paused");
         let loss_floor_at = store.get("control:loss_floor").and_then(|v| v.as_object().cloned()).unwrap_or_default();
         let loss_stop = store.get("control:loss_stop").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let stock_log: VecDeque<Obj> = store
+            .get("control:stock")
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| a.into_iter().filter_map(|v| v.as_object().cloned()).collect())
+            .unwrap_or_default();
         let preopen: std::collections::BTreeMap<String, Obj> = store
             .get("control:preopen")
             .and_then(|v| v.as_object().cloned())
@@ -733,6 +745,8 @@ impl Taker {
             preopen,
             preopen_task: None,
             preopen_tried: 0,
+            stock_log,
+            stock_tasks: vec![],
             next_win: 0,
             flush_wait_s: 10.0,
             lookup_s: control::TEST_LOOKUP_S,
@@ -846,7 +860,7 @@ impl Taker {
 
     /// mode_of() the rule of window key ``slug`` (rules::rule_for_key, kept); the service's for a key of none.
     pub fn mode_for(&self, slug: &str) -> &str {
-        if self.settings.paper_rules.is_empty() || self.settings.mode != "on" {
+        if (self.settings.paper_rules.is_empty() && self.settings.stock.mode != "paper") || self.settings.mode != "on" {
             return &self.settings.mode;
         }
         let known = self.key_rules.borrow().get(slug).copied();
@@ -1049,8 +1063,10 @@ impl Taker {
     pub fn record_window(&self, slug: &str, w: &Win) {
         let (Some(recorder), Some(mid)) = (&self.recorder, w.mid()) else { return };
         let rule = w.rule();
-        if rule.momentum {
-            return; // (its market's books are the other rule's window's recording: one market, one recording)
+        if rule.momentum || rule.stock() {
+            // (a momentum rule's market's books are the other rule's window's recording: one market, one recording; a US stock
+            // window's are not recorded: a thousand of them a day)
+            return;
         }
         let mut head = serde_json::Map::new();
         head.insert("name".into(), json!(rule.spec().name_of(w.start)));
@@ -1311,8 +1327,11 @@ impl Taker {
             if now > rec.i("end_ms") - LIVE_STOP_MS {
                 return "离这一场结束不足 15 秒，盘中的单不再发送".into();
             }
-        } else if now > rec.i("start_ms") - STOP_MS {
-            return "离开场不足 15 秒，这张单不再发送（它在路上等了太久）".into();
+        } else if now > rec.i("start_ms") - rule_of(&rec.s("rule")).map(flow::stop_of).unwrap_or(STOP_MS) {
+            return format!(
+                "离开场不足 {} 秒，这张单不再发送（它在路上等了太久）",
+                rule_of(&rec.s("rule")).map(flow::stop_of).unwrap_or(STOP_MS) / 1000
+            );
         }
         if order.i("expires") * 1000 - now < SEND_MIN_LEFT_MS {
             return "距订单签的到期时间不足 2 分钟（Predict 不收这样的单）：这张不发了，下一轮重新签".into();

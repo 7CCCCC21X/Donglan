@@ -196,12 +196,34 @@ pub static XAU: WindowCard =
     WindowCard { key: "XAU-15M", stem: "xau", symbol: "XAUUSDT", coin: "黄金", minutes: 15, hours: "cme" };
 pub static CL: WindowCard = WindowCard { key: "CL-15M", stem: "cl", symbol: "CLUSDT", coin: "原油", minutes: 15, hours: "cme" };
 
+/// The US stocks' and ETFs' 15-minute up/down markets ("<sym>-updown-15m-<window start, Unix seconds>"): Predict settles them
+/// on Chainlink's price; the stock rule (RULE_STOCK_*) reads Binance's USDⓈ-M perpetual of the same name and its index.
+pub static STOCKS: [WindowCard; 12] = [
+    WindowCard { key: "AMZN-15M", stem: "amzn", symbol: "AMZNUSDT", coin: "AMZN", minutes: 15, hours: "stock" },
+    WindowCard { key: "AVGO-15M", stem: "avgo", symbol: "AVGOUSDT", coin: "AVGO", minutes: 15, hours: "stock" },
+    WindowCard { key: "GOOGL-15M", stem: "googl", symbol: "GOOGLUSDT", coin: "GOOGL", minutes: 15, hours: "stock" },
+    WindowCard { key: "META-15M", stem: "meta", symbol: "METAUSDT", coin: "META", minutes: 15, hours: "stock" },
+    WindowCard { key: "MSFT-15M", stem: "msft", symbol: "MSFTUSDT", coin: "MSFT", minutes: 15, hours: "stock" },
+    WindowCard { key: "MU-15M", stem: "mu", symbol: "MUUSDT", coin: "MU", minutes: 15, hours: "stock" },
+    WindowCard { key: "NVDA-15M", stem: "nvda", symbol: "NVDAUSDT", coin: "NVDA", minutes: 15, hours: "stock" },
+    WindowCard { key: "QQQ-15M", stem: "qqq", symbol: "QQQUSDT", coin: "QQQ", minutes: 15, hours: "stock" },
+    WindowCard { key: "SNDK-15M", stem: "sndk", symbol: "SNDKUSDT", coin: "SNDK", minutes: 15, hours: "stock" },
+    WindowCard { key: "SPCX-15M", stem: "spcx", symbol: "SPCXUSDT", coin: "SPCX", minutes: 15, hours: "stock" },
+    WindowCard { key: "SPY-15M", stem: "spy", symbol: "SPYUSDT", coin: "SPY", minutes: 15, hours: "stock" },
+    WindowCard { key: "TSM-15M", stem: "tsm", symbol: "TSMUSDT", coin: "TSM", minutes: 15, hours: "stock" },
+];
+
 pub fn card(key: &str) -> &'static WindowCard {
-    if key == "CL-15M" { &CL } else { &XAU }
+    if key == "CL-15M" {
+        return &CL;
+    }
+    STOCKS.iter().find(|c| c.key == key).unwrap_or(&XAU)
 }
 
-pub fn cards() -> [&'static WindowCard; 2] {
-    [&XAU, &CL]
+pub fn cards() -> Vec<&'static WindowCard> {
+    let mut out = vec![&XAU, &CL];
+    out.extend(STOCKS.iter());
+    out
 }
 
 #[cfg(test)]
