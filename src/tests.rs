@@ -11490,6 +11490,8 @@ fn the_stock_signal_matches_the_report_s_worked_examples_on_binance_s_archive() 
     assert_eq!(crate::rules::stock_side(7.49, 20.0, 7.5, 9.0), "");
     assert_eq!(crate::rules::stock_side(12.0, 8.99, 7.5, 9.0), "");
     assert_eq!(crate::rules::stock_side(-7.5, -9.0, 7.5, 9.0), "down");
+    assert_eq!(crate::rules::stock_side(-12.0, -8.99, 7.5, 9.0), "");
+    assert_eq!(crate::rules::stock_side(-7.49, -20.0, 7.5, 9.0), "");
 }
 
 #[test]
