@@ -469,7 +469,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                     let best: Vec<Level> = offered(&bids, &asks, rule.side, Decimal::new(99, 2)).into_iter().take(1).collect();
                     b.book_at = b.mid().and_then(|mid| t.stream.stamp(&mid)).unwrap_or((0, 0));
                     b.offer = !levels.is_empty();
-                    if b.offer {
+                    if b.offer && t.in_presend(&b, now) {
                         b.presend_over = true;
                     }
                     if Taker::note_offers(&mut b, &levels, &best, now) {
@@ -701,8 +701,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.offer = !levels.is_empty();
         if levels.is_empty() {
             b.rushed = false;
-        } else if !course {
-            b.presend_over = true; // (an offer at the rule's price shows: the window's own order takes it from here — presend.rs)
+        } else if !course && t.in_presend(&b, now) {
+            b.presend_over = true; // (an offer at the rule's price shows in the pre-send window: the window's own order takes it from here — presend.rs)
         }
         let best: Vec<Level> = offered(&bids, &asks, side, Decimal::new(99, 2)).into_iter().take(1).collect();
         if !course && !rule.follow && Taker::note_offers(&mut b, &levels, &best, now) {

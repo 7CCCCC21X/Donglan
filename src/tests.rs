@@ -5966,6 +5966,63 @@ fn an_offer_ends_pre_sending_and_the_window_s_own_order_counts_the_pre_sent_ones
 }
 
 #[test]
+fn an_early_small_offer_hours_before_the_moment_never_locks_out_pre_sending() {
+    run(async {
+        // Reproduces the 2026-12-22 gold incident: a 10-share ask @ 57.5c appears 7 hours before the T-300m moment,
+        // fills 10/300 shares, and clears. Pre-sending MUST NOT be locked out when the T-300m pre-send window opens.
+        let r = rig(
+            moment() - 7 * 3_600_000,
+            &[
+                ("RULE_LEAD_MINUTES", "300"),
+                ("RULE_GOLD_SHARES", "300"),
+                ("RULE_PRESEND_SHARES", "300"),
+                ("RULE_PRESEND_PART", "10"),
+            ],
+        );
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            let w = t.track.get(&slug_of(start())).unwrap();
+            w.borrow_mut().open_ms = t.now();
+        }
+        let r = with_feed(presend_quiet(r).await);
+        r.api.fill_on_create.set(10.0);
+        r.push(MID, next_book(&[("0.575", "10")], &[]));
+        r.sends().await;
+        assert_eq!(r.created().len(), 1, "early 10-share offer taken by normal LIMIT order");
+        assert_eq!(r.created()[0]["data"].sv("strategy"), "LIMIT");
+        assert!(!presend_over(&r), "early offer before the pre-send window must NOT set presend_over");
+        // Finalize the 10-share fill (still 290/300 shares remaining)
+        let hash = r.order(0).s("hash");
+        {
+            let mut t = r.me.borrow_mut();
+            let key = crate::rules::rid(&slug_of(start()), "on");
+            let o = t.order_mut(&key, &hash).unwrap();
+            o.insert("state".into(), json!("final"));
+            o.insert("filled".into(), json!(10.0));
+        }
+        // If an offer is still visibly resting on the book as from_s arrives (b.offer == true), pre-send waits rather than spamming
+        r.clock.set(moment() + 1_500);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 1, "no blind MARKET pre-send while b.offer is still true");
+        // Once the early offer clears from the book, pre-sending starts normally at T-300m!
+        r.push(MID, next_book(&[("0.99", "100")], &[]));
+        assert!(!presend_over(&r));
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), 2, "{}", r.word());
+        assert_eq!(r.created()[1]["data"].sv("strategy"), "MARKET");
+        // An offer appearing INSIDE the pre-send window still ends pre-sending as designed
+        r.advance(50);
+        r.push(MID, next_book(&[("0.55", "100")], &[]));
+        assert!(presend_over(&r));
+        let count_after_offer = r.created().len();
+        r.advance(50);
+        presend_turn(&r).await;
+        assert_eq!(r.created().len(), count_after_offer, "no more pre-sent orders after in-window offer");
+    });
+}
+
+#[test]
 fn a_pause_withdraws_the_resting_order_and_leaves_a_pre_sent_one_to_predict() {
     run(async {
         let r = presend_rig(2_000, &[]).await;

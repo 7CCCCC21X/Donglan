@@ -368,7 +368,7 @@ impl Taker {
             .filter_map(|(s, w)| {
                 let b = w.borrow();
                 let tail = self.presend_phase(&b, now)?;
-                (self.phase(&b, now) == "before" && !b.presend_over).then(|| (s.clone(), w.clone(), tail))
+                (self.phase(&b, now) == "before" && !b.presend_over && !b.offer).then(|| (s.clone(), w.clone(), tail))
             })
             .collect();
         if windows.is_empty() || self.settings.mode != "on" {
