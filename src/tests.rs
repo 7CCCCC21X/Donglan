@@ -11500,6 +11500,7 @@ fn the_stock_windows_are_predict_s_hours() {
     for (day, h, m, want) in [
         (Date::ymd(2026, 11, 15), 21, 0, true),   // Sunday 21:00 New York: the week's first
         (Date::ymd(2026, 11, 15), 20, 45, false), // Sunday's 20:00 hour
+        (Date::ymd(2026, 11, 15), 19, 45, false), // Sunday before it
         (Date::ymd(2026, 11, 16), 20, 30, false), // every day's 20:00 hour
         (Date::ymd(2026, 11, 16), 21, 0, true),
         (Date::ymd(2026, 11, 16), 9, 30, true),
@@ -11537,6 +11538,7 @@ fn the_stock_settings_parse_and_are_checked() {
         (("RULE_STOCK", "maybe"), "RULE_STOCK 只能是"),
         (("RULE_STOCK_SYMBOLS", "AVGO,AAPL"), "“AAPL”不是"),
         (("RULE_STOCK_AT_MS", "6000"), "RULE_STOCK_AT_MS"),
+        (("RULE_STOCK_AT_MS", "7800"), "RULE_STOCK_AT_MS"), // (S is read 7.8 s before the start: the look after it)
         (("RULE_STOCK_CENTS", "0"), "RULE_STOCK_CENTS"),
         (("RULE_STOCK_SIDES", "left"), "RULE_STOCK_SIDES"),
     ] {
