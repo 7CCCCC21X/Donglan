@@ -1,0 +1,61 @@
+# Every push is built and tested here before anybody puts it on the live machine: from exactly the files an update sends there
+# (tests/deploy/sent.sh takes them from rt.sh itself), with the oldest Rust the service is built with and, the way the VM does it,
+# with a recent one. No action of a third party's, nor of GitHub's: the code is fetched by git alone, with a token that can
+# only read.
+name: tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  quick:
+    name: tests and deployment scripts (Rust 1.85)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: The code
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f' \
+            fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          bash tests/deploy/sent.sh "$RUNNER_TEMP/vm"
+      - name: Rust 1.85
+        run: rustup toolchain install 1.85 --profile minimal --component clippy && rustup default 1.85
+      - name: Tests
+        run: cd "$RUNNER_TEMP/vm" && cargo test --locked
+      - name: No state held while something is waited for (src/main.rs says why)
+        run: cd "$RUNNER_TEMP/vm" && cargo clippy --locked --quiet -- -A clippy::all -D clippy::await_holding_refcell_ref
+      - name: Deployment scripts
+        run: |
+          shellcheck -S warning -e SC1111,SC2128,SC2178 deploy/gcp/*.sh
+          shellcheck -S warning -e SC2034 tests/deploy/*.sh
+          cd "$RUNNER_TEMP/vm" && cargo build --locked && PROGRAM="$PWD/target/debug/ruletaker" bash "$GITHUB_WORKSPACE/tests/deploy/run.sh"
+  release:
+    name: release build and tests, as on the VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: The code
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f' \
+            fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          bash tests/deploy/sent.sh "$RUNNER_TEMP/vm"
+      - name: Build and tests
+        run: |
+          cd "$RUNNER_TEMP/vm" && cargo --version
+          cargo build --release --locked --quiet
+          cargo test --release --locked -q
