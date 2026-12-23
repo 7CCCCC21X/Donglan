@@ -2,21 +2,11 @@
 //!
 //! The rule settings keep huice's names and limits (RULE_TAKER, RULE_*_CENTS, RULE_GOLD / RULE_OIL, RULE_*_SHARES,
 //! RULE_MAX_DAY_USD, RULE_FAST_HOURS, RULE_LEAD_MINUTES, RULE_*_LIVE_CENTS), so the values set on Railway carry over as they are.
-use crate::clock::{self, DEFAULT_CME_CLOSED, DEFAULT_CME_EARLY, Spans, day_spans, in_spans, parse_dates, spans_in};
-use crate::util::{Date, g};
+use crate::clock::{self, CmeDays, DEFAULT_CME_CLOSED, DEFAULT_CME_EARLY, Spans, day_spans, in_spans, spans_in};
+use crate::util::g;
 use std::collections::{BTreeSet, HashMap};
 
 pub type Env = HashMap<String, String>;
-
-/// The CME holiday lists the settings give (early halts, days shut): one left blank — or naming no day — is the built-in
-/// list, never an empty one (CME shuts on holidays every year: an empty calendar would trade them on a standing index).
-fn cme_days(e: &Env) -> Result<(BTreeSet<Date>, BTreeSet<Date>), String> {
-    let days = |name: &str, built_in: &str| {
-        let set = parse_dates(get(e, name, built_in), name)?;
-        if set.is_empty() { parse_dates(built_in, name) } else { Ok(set) }
-    };
-    Ok((days("CME_EARLY_DAYS", DEFAULT_CME_EARLY)?, days("CME_CLOSED_DAYS", DEFAULT_CME_CLOSED)?))
-}
 
 pub const RULE_SETTING_KEYS: [(&str, &str); 9] = [
     ("gold_shut", "RULE_GOLD_SHUT_CENTS"),
@@ -64,13 +54,11 @@ pub const RULE_FAST_DEFAULT: &str = "01:00-07:00";
 
 /// The settings read from the settings file alone; the control page's (console::groups) are the others: every name the
 /// service knows (console::known) — one it does not is a slip of the pen that would change nothing.
-pub const FILE_SETTINGS: [&str; 40] = [
+pub const FILE_SETTINGS: [&str; 37] = [
     "ADMIN_USER_ID",
     "BINANCE_BASE_URL",
     "BINANCE_WS_URL",
     "BSC_RPC_URL",
-    "CME_CLOSED_DAYS",
-    "CME_EARLY_DAYS",
     "LIVE_TRADING_ALLOWED",
     "LOG_LEVEL",
     "PREDICT_ACCOUNT",
@@ -88,7 +76,6 @@ pub const FILE_SETTINGS: [&str; 40] = [
     "RULE_API_KEY_7",
     "RULE_API_KEY_8",
     "RULE_API_KEY_9",
-    "RULE_NOTIFY",
     "RULE_RECORD",
     "RULE_RECORD_DAYS",
     "RULE_REGION",
@@ -112,10 +99,10 @@ pub fn default_cents(key: &str) -> i64 {
 }
 
 /// KEY=VALUE lines (comments, blank lines and an optional ``export`` allowed; quotes around a value taken off). Values already
-/// in ``into`` win (the process environment over the file).
-pub fn load_env_file(path: &str, into: &mut Env) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    for line in text.lines() {
+/// in ``into`` win (the process environment over the file). A file that cannot be read is an error, never an empty one.
+pub fn load_env_file(path: &str, into: &mut Env) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读不到设置文件 {path}（{e}）"))?;
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || !line.contains('=') {
             continue;
@@ -132,6 +119,7 @@ pub fn load_env_file(path: &str, into: &mut Env) {
         }
         into.entry(name).or_insert(value);
     }
+    Ok(())
 }
 
 /// The name the private key is kept under when it is kept encrypted on the VM (deploy/gcp/vm-key.sh, bash deploy/gcp/rt.sh key):
@@ -420,6 +408,17 @@ pub struct RuleSettings {
     pub stock: Stock,
     /// RULE_PEERS: other accounts whose public fills /peers sets beside this one's: (a name, the account's address in lower case)
     pub peers: Vec<(String, String)>,
+    /// RULE_NOTIFY: fills and settlements told on Telegram (off: the alarms alone)
+    pub notify: bool,
+    /// CME_EARLY_DAYS, CME_CLOSED_DAYS: the holidays in force, the settings' own over the built-in ones
+    pub cme_early: CmeDays,
+    pub cme_closed: CmeDays,
+}
+
+/// Whether a name of the settings file is one of the rules' (RuleSettings): those the control page and the bot lay their own
+/// values over.
+pub fn rule_name(name: &str) -> bool {
+    name.starts_with("RULE_") || name.starts_with("CME_")
 }
 
 /// The US stock rule (RULE_STOCK_*): each 15-minute window of these stocks, a side from Binance's perpetual against its index
@@ -526,6 +525,9 @@ impl Default for RuleSettings {
             index_hold_s: 3.0,
             stock: Stock::default(),
             peers: vec![],
+            notify: true,
+            cme_early: CmeDays::parse("CME_EARLY_DAYS", "", DEFAULT_CME_EARLY).expect("the built-in list"),
+            cme_closed: CmeDays::parse("CME_CLOSED_DAYS", "", DEFAULT_CME_CLOSED).expect("the built-in list"),
         }
     }
 }
@@ -678,6 +680,9 @@ impl RuleSettings {
         let follow = Follow::parse(e)?;
         let gold_live = GoldLive::parse(e)?;
         let peers = peers_of(get(e, "RULE_PEERS", ""))?;
+        let notify = !matches!(get(e, "RULE_NOTIFY", "on").trim().to_lowercase().as_str(), "off" | "0" | "false" | "no");
+        let cme_early = CmeDays::parse("CME_EARLY_DAYS", get(e, "CME_EARLY_DAYS", ""), DEFAULT_CME_EARLY)?;
+        let cme_closed = CmeDays::parse("CME_CLOSED_DAYS", get(e, "CME_CLOSED_DAYS", ""), DEFAULT_CME_CLOSED)?;
         Ok(RuleSettings {
             mode,
             cents,
@@ -696,6 +701,9 @@ impl RuleSettings {
             index_hold_s,
             stock,
             peers,
+            notify,
+            cme_early,
+            cme_closed,
         })
     }
 }
@@ -822,7 +830,6 @@ pub struct Config {
     pub telegram_chats: Vec<(i64, i64)>,
     pub admin_user_id: i64,
     pub telegram_commands: bool,
-    pub notify: bool,
     pub status_host: String,
     pub status_port: u16,
     pub status_key: String,
@@ -862,7 +869,6 @@ impl Default for Config {
             telegram_chats: vec![],
             admin_user_id: 0,
             telegram_commands: false,
-            notify: true,
             status_host: "127.0.0.1".into(),
             status_port: 8080,
             status_key: String::new(),
@@ -914,8 +920,7 @@ impl Config {
             &merged
         };
         let rules = RuleSettings::parse(e, None)?;
-        let (early, closed) = cme_days(e)?;
-        clock::configure(Some(early), Some(closed));
+        clock::configure(Some(rules.cme_early.days.clone()), Some(rules.cme_closed.days.clone()));
         let own = get(e, "RULE_API_KEY", "").trim().to_string();
         let shared = get(e, "PREDICT_API_KEY", "").trim().to_string();
         let key = if own.is_empty() { shared.clone() } else { own.clone() };
@@ -1028,7 +1033,6 @@ impl Config {
                 get(e, "TELEGRAM_COMMANDS", "off").trim().to_lowercase().as_str(),
                 "on" | "1" | "true" | "yes"
             ),
-            notify: !matches!(get(e, "RULE_NOTIFY", "on").trim().to_lowercase().as_str(), "off" | "0" | "false" | "no"),
             status_host,
             status_port: port,
             status_key,
@@ -1107,16 +1111,46 @@ mod tests {
     }
 
     #[test]
-    fn a_cme_calendar_left_blank_is_the_built_in_one() {
-        let built_in = cme_days(&env(&[])).unwrap();
-        assert!(!built_in.0.is_empty() && !built_in.1.is_empty());
-        for blank in ["", "  ", ",", " , "] {
-            assert_eq!(cme_days(&env(&[("CME_EARLY_DAYS", blank), ("CME_CLOSED_DAYS", blank)])).unwrap(), built_in, "{blank:?}");
+    fn the_settings_add_to_cme_s_built_in_holidays_and_never_replace_them() {
+        let days = |pairs: &[(&str, &str)]| RuleSettings::parse(&env(pairs), None).map(|s| (s.cme_early, s.cme_closed));
+        let built_in = days(&[]).unwrap();
+        assert!(!built_in.0.days.is_empty() && !built_in.1.days.is_empty());
+        for blank in ["", "  ", ",", " , ", "off", "none"] {
+            assert_eq!(days(&[("CME_EARLY_DAYS", blank), ("CME_CLOSED_DAYS", blank)]).unwrap(), built_in, "{blank:?}");
         }
-        // a list given is taken as it is, the other kept built in
-        let (early, closed) = cme_days(&env(&[("CME_CLOSED_DAYS", "2028-12-25")])).unwrap();
-        assert_eq!((early, closed.into_iter().collect::<Vec<_>>()), (built_in.0, vec![Date::parse("2028-12-25").unwrap()]));
-        assert!(cme_days(&env(&[("CME_CLOSED_DAYS", "12-25")])).unwrap_err().contains("CME_CLOSED_DAYS 日期格式"));
+        // a day given joins the built-in ones; the other list as it was
+        let day = |d: &str| crate::util::Date::parse(d).unwrap();
+        let (early, closed) = days(&[("CME_CLOSED_DAYS", "2028-12-25，2027-01-09")]).unwrap();
+        assert_eq!(early, built_in.0);
+        assert_eq!(closed.days.len(), built_in.1.days.len() + 2);
+        assert!(built_in.1.days.is_subset(&closed.days) && closed.days.contains(&day("2028-12-25")));
+        assert_eq!(closed.given, "2028-12-25,2027-01-09");
+        // a "-" takes one out, a span's days too
+        let (early, _) = days(&[("CME_EARLY_DAYS", "-2026-12-31, 2027-03-01..2027-03-03 -2027-03-02")]).unwrap();
+        assert!(!early.days.contains(&day("2026-12-31")) && early.days.contains(&day("2026-12-24")));
+        assert!(early.days.contains(&day("2027-03-01")) && !early.days.contains(&day("2027-03-02")));
+        // (written back, it reads the same)
+        assert_eq!(days(&[("CME_EARLY_DAYS", &early.given)]).unwrap().0, early);
+        for wrong in ["12-25", "-12-25", "2027-13-01"] {
+            assert!(days(&[("CME_CLOSED_DAYS", wrong)]).unwrap_err().contains("CME_CLOSED_DAYS 日期格式"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("ruletaker-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+        let mut e = Env::new();
+        assert!(load_env_file(&at("none.env"), &mut e).unwrap_err().contains("读不到设置文件"));
+        assert!(load_env_file(&dir.to_string_lossy(), &mut e).is_err(), "a directory");
+        std::fs::write(at("latin.env"), b"RULE_TAKER=on\nX=\xff\xfe\n").unwrap();
+        assert!(load_env_file(&at("latin.env"), &mut e).is_err() && e.is_empty(), "not a text file: nothing of it taken");
+        // (Notepad's mark at the head of a file is no part of the first name)
+        std::fs::write(at("bom.env"), "\u{feff}RULE_TAKER=paper\nRULE_GOLD_SHARES=20\n").unwrap();
+        load_env_file(&at("bom.env"), &mut e).unwrap();
+        assert_eq!((e["RULE_TAKER"].as_str(), e["RULE_GOLD_SHARES"].as_str()), ("paper", "20"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

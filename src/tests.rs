@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 mod confirm;
 mod ledger;
+mod service;
 mod timing;
 
 pub const KEY: &str = "0x4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c";
@@ -49,6 +50,11 @@ pub type PathHook = Rc<dyn Fn(&str)>;
 pub struct FakePredict {
     pub markets: RefCell<HashMap<String, Obj>>,
     pub categories: RefCell<HashMap<String, String>>,
+    /// the protocol a category names (none: it names none)
+    pub protocols: RefCell<HashMap<String, String>>,
+    /// GET /positions/<address>?isResolved=true: its rows, ``positions_page`` to a page (0: all on one)
+    pub positions: RefCell<HashMap<String, Vec<Value>>>,
+    pub positions_page: Cell<usize>,
     pub books: RefCell<HashMap<String, Value>>,
     pub orders: RefCell<HashMap<String, Obj>>,
     pub created: RefCell<Vec<Vec<u8>>>,
@@ -320,7 +326,24 @@ impl FakePredict {
             }
             let Some(mid) = self.categories.borrow().get(slug).cloned() else { return not_found() };
             let market = self.markets.borrow().get(&mid).cloned().unwrap_or_default();
-            return Self::ok(json!({"slug": slug, "markets": [market]}));
+            let mut category = json!({"slug": slug, "markets": [market]});
+            if let Some(protocol) = self.protocols.borrow().get(slug) {
+                category["protocol"] = json!(protocol);
+            }
+            return Self::ok(category);
+        }
+        if let Some(rest) = path.strip_prefix("/positions/") {
+            if self.fail.borrow().contains("positions") {
+                return Err(RemoteError::new("HTTP 503: positions unavailable"));
+            }
+            let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+            assert!(query.contains("isResolved=true"), "{query}");
+            let rows = self.positions.borrow().get(address).cloned().unwrap_or_default();
+            let from: usize = query.split("after=").nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+            let page = if self.positions_page.get() == 0 { rows.len() } else { self.positions_page.get() };
+            let upto = (from + page).min(rows.len());
+            let cursor = if upto < rows.len() { json!(upto.to_string()) } else { Value::Null };
+            return Ok(json!({"success": true, "cursor": cursor, "data": rows[from..upto]}).to_string().into_bytes());
         }
         if let Some(rest) = path.strip_prefix("/markets/") {
             if let Some(mid) = rest.strip_suffix("/orderbook") {
@@ -1236,7 +1259,7 @@ fn the_push_with_no_market_to_watch_stands_by_and_says_so() {
     let said = |r: &Rig| {
         let t = r.me.borrow();
         let text = t.status();
-        let head = text.lines().next().unwrap_or_default();
+        let head = text.lines().find(|l| l.starts_with("规则吃单 ")).unwrap_or_default();
         (head.split('｜').find(|p| p.starts_with("推送 ")).unwrap_or_default().to_string(), t.state()["stream"]["wanted"].clone())
     };
     // no market watched: no connection, by design — standing by, said as such (an old error is no news then)
@@ -1581,9 +1604,13 @@ fn routes_page_api_and_the_header_check() {
         assert!(paused.body.contains("已暂停"), "{}", paused.body);
         let keyed = crate::server::route(&r.me, "secret-key-123", "GET", "/status", &q, &h, b"").await;
         assert_eq!(keyed.status, 403);
+        // (the key in the request's head alone: an address with a key in it would stay in histories and logs)
         let mut q2 = HashMap::new();
         q2.insert("key".to_string(), "secret-key-123".to_string());
-        assert_eq!(crate::server::route(&r.me, "secret-key-123", "GET", "/status", &q2, &h, b"").await.status, 200);
+        assert_eq!(crate::server::route(&r.me, "secret-key-123", "GET", "/status", &q2, &h, b"").await.status, 403);
+        let mut h2 = h.clone();
+        h2.insert("x-status-key".to_string(), "secret-key-123".to_string());
+        assert_eq!(crate::server::route(&r.me, "secret-key-123", "GET", "/status", &q, &h2, b"").await.status, 200);
         let csv = crate::server::route(&r.me, "", "GET", "/api/records.csv", &q, &h, b"").await;
         assert!(csv.body.starts_with('\u{feff}'));
         let bad = crate::server::route(&r.me, "", "POST", "/api/settings", &q, &h, br#"{"values":{"RULE_GOLD":"maybe"}}"#).await;

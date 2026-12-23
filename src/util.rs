@@ -260,6 +260,10 @@ impl RemoteError {
     pub fn not_sent(msg: impl Into<String>) -> RemoteError {
         RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::NotSent, code: String::new() }
     }
+    /// Held back here before any of it left, for another ``retry_after`` seconds: every key's limit spent.
+    pub fn held(msg: impl Into<String>, retry_after: u64) -> RemoteError {
+        RemoteError { msg: msg.into(), retry_after, kind: Kind::NotSent, code: String::new() }
+    }
     pub fn no_connection(msg: impl Into<String>) -> RemoteError {
         RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::NoConnection, code: String::new() }
     }
@@ -298,13 +302,32 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Telegram tokens (digits:secret) and URLs taken out of a text.
+/// Telegram tokens (digits:secret), login tokens and URLs taken out of a text.
 fn redact(text: &str) -> String {
     redact_with(text, true)
 }
 
-/// ``urls``: every URL taken out (an error's text: a URL may carry a key); else only the tokens and a Telegram URL (a log line:
-/// the console's own address, an API's host stay readable).
+/// Where a login token beginning at ``i`` starts and ends: a JWT — base64url, a JSON object's first ("eyJ…"), cut short or
+/// whole — or what follows "Bearer ". None when none begins there.
+fn login_token(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && (is_word(chars[i - 1]) || chars[i - 1] == '-') {
+        return None;
+    }
+    let is = |word: &str| chars.len() >= i + word.len() && word.chars().zip(&chars[i..]).all(|(a, b)| a == *b);
+    let run = |from: usize, of: fn(char) -> bool| from + chars[from..].iter().take_while(|c| of(**c)).count();
+    if is("eyJ") {
+        let end = run(i, |c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        return (end - i >= 20).then_some((i, end));
+    }
+    if is("Bearer ") || is("bearer ") {
+        let (from, end) = (i + 7, run(i + 7, |c| !c.is_whitespace() && !"\"',;".contains(c)));
+        return (end - from >= 8).then_some((from, end));
+    }
+    None
+}
+
+/// ``urls``: every URL taken out (an error's text: a URL may carry a key); else only the tokens — a bot's, a login's — and a
+/// Telegram URL (a log line: the console's own address, an API's host stay readable).
 fn redact_with(text: &str, urls: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -350,6 +373,12 @@ fn redact_with(text: &str, urls: bool) -> String {
             i = j;
             continue;
         }
+        if let Some((from, end)) = login_token(&chars, i) {
+            out.extend(&chars[i..from]);
+            out.push_str("[TOKEN REDACTED]");
+            i = end;
+            continue;
+        }
         // \b\d{5,}:[A-Za-z0-9_-]{15,}\b — and one right after "bot" (a token in a Telegram path with no scheme before it:
         // /bot<digits>:<secret>/sendMessage)
         let after_bot = i >= 3 && chars[i - 3..i] == ['b', 'o', 't'];
@@ -392,16 +421,16 @@ pub fn version() -> String {
     }
 }
 
-/// An error's text for logs and messages: Telegram tokens and URLs taken out (a URL may carry a key), cut to 280 characters.
+/// An error's text for logs and messages: tokens and URLs taken out (a URL may carry a key), cut to 280 characters.
 pub fn clean_error(text: impl fmt::Display) -> String {
     let text = text.to_string();
     let text = if may_hold_secret(&text) { redact(&text) } else { text };
     if text.len() <= 280 { text } else { text.chars().take(280).collect() }
 }
 
-/// Whether a text may hold what redact() takes out: a URL, or five digits and a colon (a bot token's head).
+/// Whether a text may hold what redact() takes out: a URL, a login token, or five digits and a colon (a bot token's head).
 fn may_hold_secret(text: &str) -> bool {
-    if text.contains("http://") || text.contains("https://") || text.contains("ws://") || text.contains("wss://") {
+    if ["http://", "https://", "ws://", "wss://", "eyJ", "Bearer ", "bearer "].iter().any(|head| text.contains(head)) {
         return true;
     }
     let b = text.as_bytes();
@@ -815,6 +844,18 @@ mod tests {
         assert_eq!(clean_error_keep("wss://ws.predict.fun/ws"), "wss://ws.predict.fun/[…]"); // (as an https one: to its host)
         assert_eq!(clean_error_keep("wss://ws.predict.fun/"), "wss://ws.predict.fun/");
         assert_eq!(clean_error_keep("ws://node.example:8546/v2/SUPER_SECRET_KEY"), "ws://node.example:8546/[…]");
+        // a login token: whole, cut short, named by its header — in an error's text and in a log line
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2lnbmF0dXJl-_9";
+        for clean in [(|t: &str| clean_error(t)) as fn(&str) -> String, |t| clean_error_keep(t)] {
+            assert_eq!(clean(&format!("令牌 {jwt} 过期了")), "令牌 [TOKEN REDACTED] 过期了");
+            assert_eq!(clean(&format!("{{\"token\":\"{jwt}\"}}")), "{\"token\":\"[TOKEN REDACTED]\"}");
+            assert_eq!(clean(&format!("token={} …", &jwt[..30])), "token=[TOKEN REDACTED] …");
+            assert_eq!(clean(&format!("Authorization: Bearer {jwt}")), "Authorization: Bearer [TOKEN REDACTED]");
+            assert_eq!(clean("header 'Bearer 0123456789abcdef' refused"), "header 'Bearer [TOKEN REDACTED]' refused");
+            assert_eq!(clean("Bearer auth is needed"), "Bearer auth is needed");
+            assert_eq!(clean("eyJ 开头的"), "eyJ 开头的");
+            assert_eq!(clean("keyJournalEntriesAreKeptHere"), "keyJournalEntriesAreKeptHere");
+        }
     }
 
     #[test]

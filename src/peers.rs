@@ -1,7 +1,7 @@
 //! /peers: other accounts' public fills (Predict's match events, RULE_PEERS) set beside this account's own, window by window
 //! of the gold and oil rules — who bought which side, when, at what price, and what it came to. Reads alone: no order, and
 //! nothing of the accounts beyond what Predict's public API states of any account's fills.
-use crate::cards::card;
+use crate::cards::{CL, XAU};
 use crate::predict::{named_up, wei_units};
 use crate::rules::{RULES, Recs, avg_price, filled, market_name, orders, rid, windows, word_of};
 use crate::util::{BEIJING_MS, DAY_MS, DUST, Date, Obj, Py, bj, bj_clock, g, money, py_str, round_to, stamp_ms};
@@ -219,7 +219,7 @@ pub fn rows(from_ms: i64, to_ms: i64) -> Vec<Row> {
 
 /// The gold or oil window a slug names: (its market, its start); None for another market's.
 fn window_of(slug: &str) -> Option<(&'static str, i64)> {
-    [("gold", "XAU-15M"), ("oil", "CL-15M")].into_iter().find_map(|(market, key)| card(key).start_of(slug).map(|start| (market, start)))
+    [("gold", &XAU), ("oil", &CL)].into_iter().find_map(|(market, card)| card.start_of(slug).map(|start| (market, start)))
 }
 
 /// A moment against a window's start: "开场前 4 分 49 秒"; far from it in minutes, "开场前 299.9 分钟".

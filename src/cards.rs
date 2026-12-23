@@ -1,4 +1,4 @@
-//! The 15-minute up/down markets the rules buy (XAU-15M and CL-15M).
+//! The 15-minute up/down markets the rules buy: gold's (XAU), oil's (CL) and the US stocks' (STOCKS).
 //!
 //! "黄金 (XAU) 涨或跌 15分" (xau-updown-15m-<window start, Unix seconds>) and "CL 涨或跌 15分" (cl-updown-15m-…): Up when the
 //! price at the end of the window is above the one at its start, Down when below — the index price of Binance's USDⓈ-M futures
@@ -212,19 +212,6 @@ pub static STOCKS: [WindowCard; 12] = [
     WindowCard { key: "SPY-15M", stem: "spy", symbol: "SPYUSDT", coin: "SPY", minutes: 15, hours: "stock" },
     WindowCard { key: "TSM-15M", stem: "tsm", symbol: "TSMUSDT", coin: "TSM", minutes: 15, hours: "stock" },
 ];
-
-pub fn card(key: &str) -> &'static WindowCard {
-    if key == "CL-15M" {
-        return &CL;
-    }
-    STOCKS.iter().find(|c| c.key == key).unwrap_or(&XAU)
-}
-
-pub fn cards() -> Vec<&'static WindowCard> {
-    let mut out = vec![&XAU, &CL];
-    out.extend(STOCKS.iter());
-    out
-}
 
 #[cfg(test)]
 mod tests {

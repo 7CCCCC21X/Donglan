@@ -318,9 +318,109 @@ impl Taker {
                 String::new()
             },
             if open > 0.0 { format!("｜在途和未结算 ${}", comma(open, 2)) } else { String::new() }
-        )
+        ) + &self
+            .claims
+            .as_ref()
+            .filter(|(_, found)| found.usd >= super::watch::CLAIM_LEAST_USD)
+            .map(|(_, found)| format!("｜没领取的赢单{}约 ${}", if found.more { "至少" } else { "" }, comma(found.usd, 2)))
+            .unwrap_or_default()
     }
 
+    /// When a rule next begins to buy, its name, its window's start: at the makers' moment (RULE_LEAD_MINUTES; without one the
+    /// start itself stands for it: the book is watched all along), in its own seconds before the start, or in the course. The
+    /// US stocks' — one every quarter hour — only where nothing else is ahead.
+    pub fn next_buy(&self, now: i64) -> Option<(i64, &'static str, i64)> {
+        let s = &self.settings;
+        let mut next: Option<(bool, i64, i64, &'static str)> = None;
+        for w in self.track.values() {
+            let Ok(b) = w.try_borrow() else { continue };
+            let (rule, start) = (b.rule(), b.start);
+            let before = if rule.stock() {
+                start - s.stock.at_ms
+            } else if rule.follow {
+                self.follow_from(&b)
+            } else if rule.momentum {
+                start - HEDGE_FROM_MS
+            } else {
+                Some(self.moment(&b)).filter(|at| *at != 0).unwrap_or(start)
+            };
+            let ahead = Some(before).filter(|at| *at > now && s.price_at(rule.key, start) > 0);
+            let course = Some(start + LIVE_START_MS).filter(|at| *at > now && self.live_cents(rule) > 0);
+            for at in ahead.into_iter().chain(course) {
+                let one = (rule.stock(), at, start, rule.name);
+                if next.is_none_or(|best| one < best) {
+                    next = Some(one);
+                }
+            }
+        }
+        next.map(|(_, at, start, name)| (at, name, start))
+    }
+
+    /// The status's first lines, for a phone's first screen: whether it buys now, and when it next will; the day's money, and
+    /// how far off the loss line is; whether all the orders hang on is well, and what went wrong last.
+    pub fn verdict(&self, now: i64) -> Vec<String> {
+        let s = &self.settings;
+        let why = if s.mode == "on" { self.least_block() } else { String::new() };
+        let mut buys = match s.mode.as_str() {
+            "on" if why.is_empty() => "✅ 真实吃单，现在没有拦着的".to_string(),
+            "on" => format!("⏸ 现在不下单：{why}"),
+            "paper" => "🧪 只记录，不下真单".to_string(),
+            _ => "⏹ 关着，一张单都不下".to_string(),
+        };
+        if s.mode == "off" {
+            return vec![buys];
+        }
+        match self.next_buy(now) {
+            Some((at, name, start)) if at == start => buys += &format!("｜下一场 {}：{name}", bj(start, true)),
+            Some((at, name, start)) => buys += &format!("｜下一次出手 {}：{name}（{} 开场）", bj(at, true), bj(start, false)),
+            None if self.planned_ms != 0 => buys += "｜接下来一天没有要做的场次",
+            None => {}
+        }
+        let today = day_of(now);
+        let real = s.mode == "on";
+        let settled = if real {
+            self.today_pnl()
+        } else {
+            self.recs.values().filter(|r| r.sv("mode") == "paper" && r.sv("settled_day") == today).map(|r| r.f("pnl")).sum()
+        };
+        let mut money_line =
+            format!("今天{}：已结算 {}，花了 ${}", if real { "" } else { "（只记录）" }, money(settled), comma(self.spent_today(now, &s.mode), 2));
+        if real {
+            let open = self.open_risk(None);
+            if open > 0.0 {
+                money_line += &format!("，没结算的 ${}", comma(open, 2));
+            }
+            money_line += &match (self.loss_floor(), self.risk_left(None)) {
+                (Some(floor), _) if !self.loss_stop_why().is_empty() => format!("｜停机线 {}：今天已停机，/resume 解除", money(floor)),
+                (Some(floor), Some(left)) => {
+                    format!("｜停机线 {}，没结算的全算亏还差 ${}", money(floor), comma(left.max(0.0), 2))
+                }
+                _ => "｜没设日亏损停机线".to_string(),
+            };
+        }
+        // (what stops every order is the first line's already)
+        let told = |name: &str| match name {
+            "数据库" => why.starts_with("记录写不进数据库"),
+            "登录和账户" => why.starts_with("真实交易未就绪"),
+            "API Key" => why.starts_with("Predict 接口限流冷却中"),
+            _ => false,
+        };
+        let wrong: Vec<String> = self.troubles_now(now).into_iter().filter(|(name, _)| !told(name)).map(|(_, text)| text).collect();
+        let mut health = if !wrong.is_empty() {
+            format!("⚠️ {}", wrong.join("；"))
+        } else if real && why.is_empty() {
+            "✅ 登录、推送、行情、余额、时钟都正常".to_string()
+        } else {
+            "推送、行情、时钟都正常".to_string()
+        };
+        if !self.error.is_empty() {
+            let at = self.errors.back().map(|(at, _)| format!("（{}）", bj(*at, true))).unwrap_or_default();
+            health += &format!("｜最近问题{at}：{}", self.error);
+        }
+        vec![buys, money_line, health]
+    }
+
+    /// The status: its verdict() first, then everything in detail.
     pub fn status(&self) -> String {
         let now = self.now();
         let s = &self.settings;
@@ -357,7 +457,7 @@ impl Taker {
         if let (Some(left), Some(last)) = (self.calendar_left(now), self.cal_last) {
             if left <= super::CALENDAR_WARN_DAYS {
                 head += &if left == 0 {
-                    format!("｜⛔ CME 休市日历只排到 {last}，不再下单：补上 CME_CLOSED_DAYS、CME_EARLY_DAYS 再重启")
+                    format!("｜⛔ CME 休市日历只排到 {last}，不再下单：{}", super::CALENDAR_ADD)
                 } else {
                     format!("｜⚠️ CME 休市日历只排到 {last}（还剩 {left} 天）")
                 };
@@ -407,15 +507,12 @@ impl Taker {
                 }
             );
         }
-        let mut lines = vec![head];
+        let mut lines = self.verdict(now);
+        lines.extend([String::new(), head]);
         if let Some(trouble) = self.stream.compression_trouble() {
             lines.push(format!("⚠ {trouble}"));
         }
         if s.mode == "on" {
-            let why = self.least_block();
-            if !why.is_empty() {
-                lines.push(format!("⏸ 现在不下单：{why}"));
-            }
             let open = self.uncapped();
             if !open.is_empty() {
                 lines.push(format!("⚠️ {open}"));
@@ -730,9 +827,6 @@ impl Taker {
                 if r.s("mode") == "paper" { "（只记录）" } else { "" },
                 if r.none("pnl") { "（待结算）".to_string() } else { format!(" → {}", money(r.f("pnl"))) }
             ));
-        }
-        if !self.error.is_empty() {
-            lines.push(format!("最近问题：{}", self.error));
         }
         lines.join("\n")
     }

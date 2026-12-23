@@ -1115,6 +1115,9 @@ async fn run_trial(me: &Me, buy: bool) -> String {
         Ok(None) => return "❌ 找不到正在进行的 BTC 15 分钟市场，稍后再发 /trial".into(),
         Err(e) => return format!("❌ 读不到 BTC 15 分钟市场：{}", clean(&e)),
     };
+    if crate::predict::other_protocol(&market) {
+        return format!("❌ {TRIAL_NAME}没做：BTC 15 分钟{NEW_PROTOCOL}");
+    }
     match api.market(&market.s("id"), false).await {
         Ok(details) => {
             for (k, v) in details {

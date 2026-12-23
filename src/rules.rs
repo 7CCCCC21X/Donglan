@@ -6,7 +6,7 @@
 //! 05:15 New York window lean Down — and are bought on the rule's side whenever, before the window starts, the book offers that
 //! side at or under the rule's price. 盘中: gold's shut quarter hours and the reopen's first window are bought in the window's
 //! course too, while the index stands ahead of the start on the rule's side by Rule.lead.
-use crate::cards::{WindowCard, card};
+use crate::cards::{CL, STOCKS, WindowCard, XAU};
 use crate::clock::{et_parts, market_shuts};
 use crate::config::RuleSettings;
 use crate::util::{DAY_MS, DUST, Obj, Py, bj, bj_clock, g, jf, jopt_f, jopt_i, median, round_to};
@@ -125,7 +125,8 @@ impl Matcher {
 pub struct Rule {
     pub key: &'static str,
     pub market: &'static str,
-    pub card: &'static str,
+    /// the market its windows are: by itself, never by a name that might be no market's
+    pub card: &'static WindowCard,
     pub side: &'static str,
     pub name: &'static str,
     pub when: &'static str,
@@ -208,7 +209,7 @@ impl Rule {
         word_of(self.side)
     }
     pub fn spec(&self) -> &'static WindowCard {
-        card(self.card)
+        self.card
     }
     pub fn matches(&self, start_ms: i64) -> bool {
         self.matcher.matches(start_ms)
@@ -273,11 +274,28 @@ pub fn stock_side(d: f64, s: f64, d_bps: f64, s_bps: f64) -> &'static str {
 pub const STOCK_WHEN: &str =
     "每 15 分钟一场：纽约周日 21:00 到周五 19:45，纽约每天 20:00–20:59 没有（北京冬令时周一 10:00 到周六 08:45，每天 09:00–09:59 没有）";
 
+/// One of the US stock rules: all alike but for the stock. Its side is set window by window (``stock``): the one here stands
+/// for nothing.
+const fn stock(key: &'static str, name: &'static str, card: &'static WindowCard) -> Rule {
+    Rule {
+        key,
+        market: "stock",
+        card,
+        side: "up",
+        name,
+        when: STOCK_WHEN,
+        matcher: Matcher::StockHours,
+        lead: "0",
+        follow: false,
+        momentum: false,
+    }
+}
+
 pub static RULES: [Rule; 21] = [
     Rule {
         key: "gold_shut",
         market: "gold",
-        card: "XAU-15M",
+        card: &XAU,
         side: "up",
         name: "黄金休市 4 档",
         when: "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45）",
@@ -289,7 +307,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "gold_open",
         market: "gold",
-        card: "XAU-15M",
+        card: &XAU,
         side: "down",
         name: "黄金开盘第一档",
         when: "纽约 18:00，周一至周四（北京冬令时 07:00、夏令时 06:00；周一早上那场不做）",
@@ -301,7 +319,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "gold_0515",
         market: "gold",
-        card: "XAU-15M",
+        card: &XAU,
         side: "down",
         name: "黄金纽约 05:15",
         when: "纽约 05:15，周一至周五（北京冬令时 18:15、夏令时 17:15）",
@@ -313,7 +331,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "gold_0500",
         market: "gold",
-        card: "XAU-15M",
+        card: &XAU,
         side: "up",
         name: "黄金纽约 05:00",
         when: "纽约 05:00，周一至周五（北京冬令时 18:00、夏令时 17:00）",
@@ -325,7 +343,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "gold_1645",
         market: "gold",
-        card: "XAU-15M",
+        card: &XAU,
         side: "up",
         name: "黄金休市前一档",
         when: "纽约 16:45，周一至周五（北京冬令时 05:45、夏令时 04:45）",
@@ -337,7 +355,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "oil_shut",
         market: "oil",
-        card: "CL-15M",
+        card: &CL,
         // (its side is chosen window by window — follow —: this one stands for the records of the version that always bought
         // Down, and for the review's rows of a rule that names none)
         side: "down",
@@ -351,7 +369,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "oil_0045",
         market: "oil",
-        card: "CL-15M",
+        card: &CL,
         side: "down",
         name: "原油纽约 00:45",
         when: "纽约 00:45，周一至周五（北京冬令时 13:45、夏令时 12:45）",
@@ -363,7 +381,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "oil_open",
         market: "oil",
-        card: "CL-15M",
+        card: &CL,
         side: "down",
         name: "原油开盘第一档",
         when: "纽约 18:00，周一至周四（北京冬令时 07:00、夏令时 06:00；周一早上那场不做）",
@@ -375,7 +393,7 @@ pub static RULES: [Rule; 21] = [
     Rule {
         key: "gold_hedge",
         market: "gold",
-        card: "XAU-15M",
+        card: &XAU,
         side: "down",
         name: "黄金休市跌后买跌",
         when: "纽约 17:15–17:45，周一至周四（北京冬令时 06:15–06:45、夏令时 05:15–05:45），上一个 15 分钟收跌时",
@@ -384,162 +402,18 @@ pub static RULES: [Rule; 21] = [
         follow: false,
         momentum: true,
     },
-    Rule {
-        key: "stock_amzn",
-        market: "stock",
-        card: "AMZN-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 AMZN",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_avgo",
-        market: "stock",
-        card: "AVGO-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 AVGO",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_googl",
-        market: "stock",
-        card: "GOOGL-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 GOOGL",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_meta",
-        market: "stock",
-        card: "META-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 META",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_msft",
-        market: "stock",
-        card: "MSFT-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 MSFT",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_mu",
-        market: "stock",
-        card: "MU-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 MU",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_nvda",
-        market: "stock",
-        card: "NVDA-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 NVDA",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_qqq",
-        market: "stock",
-        card: "QQQ-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 QQQ",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_sndk",
-        market: "stock",
-        card: "SNDK-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 SNDK",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_spcx",
-        market: "stock",
-        card: "SPCX-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 SPCX",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_spy",
-        market: "stock",
-        card: "SPY-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 SPY",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
-    Rule {
-        key: "stock_tsm",
-        market: "stock",
-        card: "TSM-15M",
-        // (its side is set window by window — stock —: this one stands for nothing)
-        side: "up",
-        name: "美股 TSM",
-        when: STOCK_WHEN,
-        matcher: Matcher::StockHours,
-        lead: "0",
-        follow: false,
-        momentum: false,
-    },
+    stock("stock_amzn", "美股 AMZN", &STOCKS[0]),
+    stock("stock_avgo", "美股 AVGO", &STOCKS[1]),
+    stock("stock_googl", "美股 GOOGL", &STOCKS[2]),
+    stock("stock_meta", "美股 META", &STOCKS[3]),
+    stock("stock_msft", "美股 MSFT", &STOCKS[4]),
+    stock("stock_mu", "美股 MU", &STOCKS[5]),
+    stock("stock_nvda", "美股 NVDA", &STOCKS[6]),
+    stock("stock_qqq", "美股 QQQ", &STOCKS[7]),
+    stock("stock_sndk", "美股 SNDK", &STOCKS[8]),
+    stock("stock_spcx", "美股 SPCX", &STOCKS[9]),
+    stock("stock_spy", "美股 SPY", &STOCKS[10]),
+    stock("stock_tsm", "美股 TSM", &STOCKS[11]),
 ];
 
 pub fn rule_of(key: &str) -> Option<&'static Rule> {

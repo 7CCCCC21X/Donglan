@@ -514,7 +514,7 @@ impl PredictApi {
 
     fn cooling_error(left: f64) -> RemoteError {
         let n = left as u64 + 1;
-        RemoteError::retry(format!("Predict 接口限流冷却中（{n} 秒后重试）"), n)
+        RemoteError::held(format!("Predict 接口限流冷却中（{n} 秒后重试）"), n)
     }
 
     /// One request: the key's token, a slot (a read takes one of the reads' slots first; an order or a withdrawal one of the
@@ -1015,14 +1015,56 @@ impl PredictApi {
         }
     }
 
+    /// What ``address`` has won in markets resolved before ``before_ms`` and nobody claimed, as Predict lists its positions (GET
+    /// /positions/<address>?isResolved=true: the API key alone; the lost ones are not among them).
+    pub async fn unclaimed(&self, address: &str, before_ms: i64) -> Res<Unclaimed> {
+        let mut out = Unclaimed::default();
+        let mut after = String::new();
+        for _ in 0..CLAIM_PAGES {
+            let mut path = format!("/positions/{}?isResolved=true&first=100", quote(address));
+            if !after.is_empty() {
+                path += &format!("&after={}", quote(&after));
+            }
+            let answer = self.call("GET", &path, None, API_TIMEOUT, false, None).await?;
+            let Some(page) = answer.get("data").and_then(Value::as_array) else {
+                return Err(RemoteError::new("持仓的应答里没有列表"));
+            };
+            for row in page.iter().filter_map(Value::as_object) {
+                let market = row.obj("market").cloned().unwrap_or_default();
+                if crate::util::stamp_ms(&market.s("resolvedAt")).is_none_or(|at| at >= before_ms) {
+                    continue;
+                }
+                // (each share pays what its outcome does: 1 USDT when it won)
+                let pays = row.obj("outcome").filter(|o| !o.none("payoutPerShare")).map(|o| o.f("payoutPerShare"));
+                let usd = match pays {
+                    Some(each) => row.s("amount").parse::<u128>().map(|a| a as f64 / crate::wallet::WEI as f64 * each).unwrap_or(0.0),
+                    None => row.f("valueUsd"),
+                };
+                if usd > 0.0 {
+                    out.usd += usd;
+                    out.markets += 1;
+                }
+            }
+            after = answer.get("cursor").filter(|c| truthy(c)).map(py_str).unwrap_or_default();
+            if after.is_empty() || page.is_empty() {
+                return Ok(out);
+            }
+        }
+        out.more = true;
+        Ok(out)
+    }
+
     /// A window's market by its category (GET /categories/<slug>), then its details unless the category's own market object
-    /// carries every field an order needs; the slug put on it; None when the category is not listed (404).
+    /// carries every field an order needs; the slug put on it, and the protocol its category trades on (other_protocol); None
+    /// when the category is not listed (404).
     pub async fn category_market(&self, slug: &str) -> Res<Option<Obj>> {
         let answer = match self.call("GET", &format!("/categories/{}", quote(slug)), None, API_TIMEOUT, false, None).await {
             Ok(a) => a,
-            Err(e) if e.msg.contains("HTTP 404") => return Ok(None),
+            Err(e) if e.status() == 404 => return Ok(None),
             Err(e) => return Err(e),
         };
+        let stated = |o: &Value| o.get("protocol").and_then(Value::as_str).map(|p| p.trim().to_uppercase());
+        let protocol = answer.get("data").and_then(stated).or_else(|| stated(&answer)).unwrap_or_default();
         let found = predict_markets(&answer);
         let Some(first) = found.first() else { return Ok(None) };
         let first_id = first.s("id");
@@ -1032,6 +1074,7 @@ impl PredictApi {
                 out.insert("categorySlug".into(), json!(slug));
                 out.insert("id".into(), json!(first_id));
                 out.insert("_from".into(), json!("category"));
+                out.insert("_protocol".into(), json!(protocol));
                 return Ok(Some(out));
             }
         }
@@ -1040,8 +1083,31 @@ impl PredictApi {
         market.insert("categorySlug".into(), json!(slug));
         market.insert("id".into(), json!(id));
         market.insert("_from".into(), json!("details"));
+        market.insert("_protocol".into(), json!(protocol));
         Ok(Some(market))
     }
+}
+
+/// The pages of positions read at the most (100 each).
+const CLAIM_PAGES: usize = 20;
+
+/// What an account has won and not claimed: how much (USDT), in how many markets; ``more``: not every page was read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Unclaimed {
+    pub usd: f64,
+    pub markets: usize,
+    pub more: bool,
+}
+
+/// The protocol whose orders this program signs, as a category names it.
+pub const PROTOCOL: &str = "LEGACY";
+
+/// Whether a market found by its category (category_market) trades on another protocol than the one whose orders this program
+/// signs: every order of ours would be refused there. (Predict began to list new markets on its second one, "PREDICT", on
+/// 2026-12-17; a category that names none is taken as before.)
+pub fn other_protocol(market: &Obj) -> bool {
+    let p = market.s("_protocol");
+    !p.is_empty() && p != PROTOCOL
 }
 
 pub fn quote(text: &str) -> String {

@@ -13,9 +13,13 @@
 //!                            that lets more be risked (console::loosened) is answered with what, and saved with "sure": true
 //!   POST /pause  /resume  /mode?to=off|paper|on   (rt.sh)
 //!
-//! With STATUS_KEY set every path but / and /healthz needs it (?key=… or the X-Status-Key header). Every POST also needs the
-//! header X-RT: 1 — a page of another site can send neither, so nobody can pause or change the settings through a logged-in
-//! browser. A server on another address than the machine itself is refused at the start without a key (Config).
+//! With STATUS_KEY set every path but / and /healthz needs it, in the X-Status-Key header alone — never in an address, which a
+//! browser keeps in its history and a proxy in its logs. Every POST also needs the header X-RT: 1 — a page of another site can
+//! send neither, so nobody can pause or change the settings through a logged-in browser. Without a key, a request is also
+//! answered only when its Host is this machine's (localhost, an address in figures) or Cloud Shell's web preview: a page of
+//! another site whose name is made to point here (DNS rebinding) is of this server's own origin to the browser and can send any
+//! header — its name is in Host all the same. A server on another address than the machine itself is refused at the start
+//! without a key (Config).
 use crate::taker::{Me, control};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -37,6 +41,12 @@ pub const KEPT_FOR_LOCAL: usize = 8;
 /// An answer's write given this long (s): a reader that stops reading lets go of its place then.
 pub const WRITE_TIMEOUT_S: f64 = 10.0;
 pub const ACCEPT_PAUSE_MS: u64 = 100;
+/// The wrong keys an address not this machine's may give, and how long after the last of them its key is not looked at (s).
+pub const KEY_TRIES: u32 = 10;
+pub const KEY_WAIT_S: f64 = 60.0;
+/// The names a page of this server may be asked by without a key, beside this machine's own: Cloud Shell's web preview (its
+/// older addresses have "-dot-" for a dot).
+pub const PREVIEW_HOSTS: [&str; 3] = [".cloudshell.dev", ".devshell.appspot.com", "-dot-devshell.appspot.com"];
 
 pub struct Reply {
     pub status: u16,
@@ -104,19 +114,45 @@ fn same_key(given: &str, key: &str) -> bool {
     diff == 0 && a.len() == b.len()
 }
 
+/// Whether ``host`` — a request's Host header — names this machine or Cloud Shell's web preview of it: localhost, an address in
+/// figures (a name made to point here is never one), a preview's name; its port whatever it is. An empty one (no header: a
+/// script, never a browser) passes.
+fn own_host(host: &str) -> bool {
+    let host = host.trim().to_lowercase();
+    // ("[::1]:8080", "127.0.0.1:8080", "localhost")
+    let name = match host.strip_prefix('[') {
+        Some(rest) => return rest.split_once(']').is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok()),
+        None => host.split_once(':').map_or(host.as_str(), |(name, _)| name).trim_end_matches('.'),
+    };
+    name.is_empty()
+        || name == "localhost"
+        || name.parse::<std::net::Ipv4Addr>().is_ok()
+        || PREVIEW_HOSTS.iter().any(|end| name.len() > end.len() && name.ends_with(end))
+}
+
+/// The refusal of a request made by a name that is not this machine's, with no key set (see the head of this file); None
+/// when it may be answered. The page itself is refused too: what it would show could only be such refusals.
+fn wrong_host(key: &str, headers: &HashMap<String, String>) -> Option<Reply> {
+    let host = headers.get("host").map(String::as_str).unwrap_or("");
+    if !key.is_empty() || own_host(host) {
+        return None;
+    }
+    let named: String = host.chars().filter(|c| c.is_ascii_graphic()).take(80).collect();
+    Some(reply(
+        421,
+        TEXT,
+        format!(
+            "这个网址不认（Host: {named}）：没设口令时只认 localhost、数字 IP 地址和 Cloud Shell 的网页预览。\
+             要从别的域名打开控制台，先设一个口令：bash deploy/gcp/rt.sh set STATUS_KEY（至少 12 位）"
+        ),
+    ))
+}
+
 /// Whether a request is refused on its head alone (every path but /healthz and the page): the key, the method, a POST's
 /// X-RT header — judged before its body is read, so nobody without the key gets the server to take one in.
-fn turned_away(key: &str, method: &str, query: &HashMap<String, String>, headers: &HashMap<String, String>) -> Option<Reply> {
-    if !key.is_empty() {
-        let given = query
-            .get("key")
-            .cloned()
-            .filter(|k| !k.is_empty())
-            .or_else(|| headers.get("x-status-key").cloned())
-            .unwrap_or_default();
-        if !same_key(&given, key) {
-            return Some(reply(403, TEXT, "need ?key=STATUS_KEY"));
-        }
+fn turned_away(key: &str, method: &str, headers: &HashMap<String, String>) -> Option<Reply> {
+    if !key.is_empty() && !same_key(headers.get("x-status-key").map(String::as_str).unwrap_or(""), key) {
+        return Some(reply(403, TEXT, "需要口令（STATUS_KEY），放在请求头 X-Status-Key 里"));
     }
     if method != "GET" && method != "POST" {
         return Some(reply(405, TEXT, "method not allowed"));
@@ -144,10 +180,13 @@ pub async fn route(
         let ok = me.borrow().healthy();
         return reply(if ok { 200 } else { 503 }, TEXT, if ok { "ok" } else { "not running" });
     }
+    if let Some(no) = wrong_host(key, headers) {
+        return no;
+    }
     if open_path(method, path) {
         return reply(200, "text/html; charset=utf-8", PAGE);
     }
-    if let Some(no) = turned_away(key, method, query, headers) {
+    if let Some(no) = turned_away(key, method, headers) {
         return no;
     }
     if method == "GET" {
@@ -349,8 +388,37 @@ async fn read_body(sock: &mut tokio::net::TcpStream, req: &mut Request) -> Resul
     Ok(())
 }
 
+/// The wrong keys each address not this machine's gave: how many, and when the last (a right one forgets them). One that gave
+/// KEY_TRIES has its key not looked at — a right one neither — until KEY_WAIT_S after the last: a key is not found by trying.
+/// This machine's own are never held up: the operator's /pause comes from here, whatever a page left open keeps asking.
+#[derive(Default)]
+struct Tries(RefCell<HashMap<std::net::IpAddr, (u32, f64)>>);
+
+impl Tries {
+    /// Whether ``from`` waits now.
+    fn held(&self, from: Option<std::net::IpAddr>, now: f64) -> bool {
+        let Some(ip) = from else { return false };
+        self.0.borrow().get(&ip).is_some_and(|(n, last)| *n >= KEY_TRIES && now - last < KEY_WAIT_S)
+    }
+
+    /// ``from`` gave a key: whether it was the ``right`` one. True: it has to wait from now on.
+    fn gave(&self, from: Option<std::net::IpAddr>, right: bool, now: f64) -> bool {
+        let Some(ip) = from else { return false };
+        let mut by = self.0.borrow_mut();
+        if right {
+            by.remove(&ip);
+            return false;
+        }
+        by.retain(|_, (_, last)| now - *last < KEY_WAIT_S);
+        let tries = by.entry(ip).or_insert((0, now));
+        *tries = (tries.0 + 1, now);
+        tries.0 == KEY_TRIES
+    }
+}
+
 /// The request read (its head, then — the key and the header judged first — its body; five seconds for both) and routed.
-async fn answer(me: &Me, key: &str, sock: &mut tokio::net::TcpStream) -> Reply {
+/// ``from``: the address it came from (None: this machine's own).
+async fn answer(me: &Me, key: &str, tries: &Tries, from: Option<std::net::IpAddr>, sock: &mut tokio::net::TcpStream) -> Reply {
     let began = std::time::Instant::now();
     let limit = Duration::from_secs(5);
     let mut req = match tokio::time::timeout(limit, read_head(sock)).await {
@@ -358,8 +426,25 @@ async fn answer(me: &Me, key: &str, sock: &mut tokio::net::TcpStream) -> Reply {
         Ok(Err(kind)) => return reply(400, TEXT, format!("bad request: {kind}")),
         Err(_) => return reply(400, TEXT, "bad request: TimeoutError"),
     };
+    if req.path != "/healthz" {
+        if let Some(no) = wrong_host(key, &req.headers) {
+            return no;
+        }
+    }
     if !open_path(&req.method, &req.path) {
-        if let Some(no) = turned_away(key, &req.method, &req.query, &req.headers) {
+        // (no key given at all is no try: the page asks once without it to learn that one is needed)
+        let given = !key.is_empty() && req.headers.get("x-status-key").is_some_and(|k| !k.is_empty());
+        if given {
+            let now = crate::util::mono();
+            if tries.held(from, now) {
+                return reply(429, TEXT, format!("口令错的次数太多，{KEY_WAIT_S:.0} 秒后再试"));
+            }
+            let right = same_key(&req.headers["x-status-key"], key);
+            if let (true, Some(ip)) = (tries.gave(from, right, now), from) {
+                me.borrow_mut().note(&format!("控制台：{ip} 连续 {KEY_TRIES} 次口令不对，{KEY_WAIT_S:.0} 秒内不再看它的口令"));
+            }
+        }
+        if let Some(no) = turned_away(key, &req.method, &req.headers) {
             return no;
         }
     }
@@ -373,8 +458,8 @@ async fn answer(me: &Me, key: &str, sock: &mut tokio::net::TcpStream) -> Reply {
 /// No page of another site shows these inside its own (a frame under a decoy, the console's buttons clicked through it).
 const FRAMES: &str = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
-async fn handle(me: Me, key: String, mut sock: tokio::net::TcpStream) {
-    let r = answer(&me, &key, &mut sock).await;
+async fn handle(me: Me, key: String, tries: Rc<Tries>, from: Option<std::net::IpAddr>, mut sock: tokio::net::TcpStream) {
+    let r = answer(&me, &key, &tries, from, &mut sock).await;
     let csv = r.kind.starts_with("text/csv");
     let data = r.body.into_bytes();
     let extra = if csv { "Content-Disposition: attachment; filename=\"ruletaker-records.csv\"\r\n" } else { "" };
@@ -425,6 +510,21 @@ fn admits(from: Option<std::net::IpAddr>, open: usize, theirs: usize) -> bool {
     }
 }
 
+/// Who a connection is from: None for this machine itself; an IPv4 address written as IPv6 is the IPv4 one, and an IPv6 one
+/// is counted by its network (/64: one customer's, who has every address in it).
+fn caller(ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv6Addr};
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match ip {
+        _ if ip.is_loopback() => None,
+        IpAddr::V6(v6) => Some(IpAddr::V6(Ipv6Addr::from(u128::from(v6) >> 64 << 64))),
+        v4 => Some(v4),
+    }
+}
+
 /// The server, serving until the process ends (a port of 0: none).
 pub async fn serve(me: Me, host: String, port: u16, key: String) -> Result<(), String> {
     if port == 0 {
@@ -442,6 +542,7 @@ pub async fn serve(me: Me, host: String, port: u16, key: String) -> Result<(), S
     tokio::task::spawn_local(async move {
         let open = Rc::new(Cell::new(0usize));
         let by_address: Rc<RefCell<HashMap<std::net::IpAddr, usize>>> = Rc::new(RefCell::new(HashMap::new()));
+        let tries: Rc<Tries> = Rc::default();
         loop {
             let (sock, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
@@ -451,12 +552,7 @@ pub async fn serve(me: Me, host: String, port: u16, key: String) -> Result<(), S
                     continue;
                 }
             };
-            // (an IPv4 address written as IPv6 is the IPv4 one)
-            let ip = match peer.ip() {
-                std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6)),
-                v4 => v4,
-            };
-            let from = (!ip.is_loopback()).then_some(ip);
+            let from = caller(peer.ip());
             let theirs = from.and_then(|ip| by_address.borrow().get(&ip).copied()).unwrap_or(0);
             if !admits(from, open.get(), theirs) {
                 continue; // (closed at once: the page asks again in two seconds)
@@ -466,10 +562,10 @@ pub async fn serve(me: Me, host: String, port: u16, key: String) -> Result<(), S
             if let Some(ip) = from {
                 *by_address.borrow_mut().entry(ip).or_insert(0) += 1;
             }
-            let (me, key, slot) = (me.clone(), key.clone(), Slot(open.clone(), by_address.clone(), from));
+            let (me, key, tries, slot) = (me.clone(), key.clone(), tries.clone(), Slot(open.clone(), by_address.clone(), from));
             tokio::task::spawn_local(async move {
                 let _slot = slot;
-                handle(me, key, sock).await;
+                handle(me, key, tries, from, sock).await;
             });
         }
     });
@@ -488,6 +584,75 @@ mod tests {
         // another address: PER_ADDRESS of its own at the most, never the places kept for this machine
         assert!(admits(other, 0, PER_ADDRESS - 1) && !admits(other, 0, PER_ADDRESS));
         assert!(admits(other, MAX_CONNECTIONS - KEPT_FOR_LOCAL - 1, 0) && !admits(other, MAX_CONNECTIONS - KEPT_FOR_LOCAL, 0));
+    }
+
+    #[test]
+    fn without_a_key_only_this_machine_s_names_are_answered() {
+        let head = |host: Option<&str>| host.map(|h| ("host".to_string(), h.to_string())).into_iter().collect::<HashMap<_, _>>();
+        let own = [
+            "127.0.0.1:8080",
+            "localhost:8080",
+            "LOCALHOST",
+            "localhost.:8080",
+            "[::1]:8080",
+            "[2001:db8::7]",
+            "192.168.1.5:8080",
+            "8080-cs-1a2b3c-default.cs-asia-east1-jnrc.cloudshell.dev",
+            "8080-dot-3141592-dot-devshell.appspot.com",
+            "",
+        ];
+        for host in own {
+            assert!(wrong_host("", &head(Some(host))).is_none(), "{host}");
+        }
+        assert!(wrong_host("", &head(None)).is_none(), "a script with no Host");
+        let others = [
+            "rebound.example.com:8080",
+            "localhost.example.com",
+            "127.0.0.1.example.com:8080",
+            "evil-cloudshell.dev",
+            "evil-devshell.appspot.com",
+            ".cloudshell.dev",
+            "cloudshell.dev.example.com",
+            "[evil]:8080",
+            "[::1",
+            "notlocalhost",
+        ];
+        for host in others {
+            let no = wrong_host("", &head(Some(host))).expect(host);
+            assert!(no.status == 421 && no.body.contains(host) && no.body.contains("STATUS_KEY"), "{host}: {}", no.body);
+            assert!(wrong_host("a-key-of-twelve", &head(Some(host))).is_none(), "a key decides: {host}");
+        }
+        let long = "x".repeat(5000);
+        assert!(wrong_host("", &head(Some(&long))).unwrap().body.len() < 500);
+    }
+
+    #[test]
+    fn an_address_that_tries_keys_waits_and_this_machine_never_does() {
+        let (tries, other) = (Tries::default(), Some(std::net::IpAddr::from([203, 0, 113, 7])));
+        for n in 1..KEY_TRIES {
+            assert!(!tries.gave(other, false, n as f64) && !tries.held(other, n as f64), "try {n}");
+        }
+        assert!(tries.gave(other, false, 10.0), "told once: from now on it waits");
+        assert!(tries.held(other, 10.0) && tries.held(other, 10.0 + KEY_WAIT_S - 0.1));
+        assert!(!tries.held(Some(std::net::IpAddr::from([203, 0, 113, 8])), 10.0), "another address does not");
+        assert!(!tries.held(other, 10.0 + KEY_WAIT_S), "the wait over");
+        // (over: counted from none again)
+        assert!(!tries.gave(other, false, 10.0 + KEY_WAIT_S + 1.0) && !tries.held(other, 10.0 + KEY_WAIT_S + 1.0));
+        assert!(!tries.gave(other, true, 80.0) && tries.0.borrow().is_empty(), "a right key forgets the wrong ones");
+        for n in 0..3 * KEY_TRIES {
+            assert!(!tries.gave(None, false, n as f64) && !tries.held(None, n as f64), "this machine's own");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_caller_is_its_network() {
+        let of = |ip: &str| caller(ip.parse().unwrap()).map(|ip| ip.to_string());
+        assert_eq!(of("127.0.0.1"), None);
+        assert_eq!(of("::1"), None);
+        assert_eq!(of("::ffff:127.0.0.1"), None);
+        assert_eq!(of("::ffff:203.0.113.7").as_deref(), Some("203.0.113.7"));
+        assert_eq!(of("2001:db8:1:2:3:4:5:6").as_deref(), Some("2001:db8:1:2::"));
+        assert_eq!(of("2001:db8:1:2:ffff::9"), of("2001:db8:1:2::1"));
     }
 
     #[test]

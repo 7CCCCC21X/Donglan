@@ -547,7 +547,7 @@ impl Taker {
     /// points to that side by RULE_OIL_SHUT_BPS. No side named never passes.
     pub fn follow_guard(&self, slug: &str, side: &str, now: i64) -> String {
         let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
-        let Ok(b) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
+        let Ok(b) = w.try_borrow() else { return STATE_BUSY.into() };
         let lean = self.lean(slug, &b, now);
         if lean.side.is_empty() {
             lean.why
@@ -565,18 +565,18 @@ impl Taker {
     pub fn live_guard(&self, slug: &str, rule: &Rule, now: i64) -> String {
         if rule.momentum {
             let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
-            let Ok(b) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
+            let Ok(b) = w.try_borrow() else { return STATE_BUSY.into() };
             return self.hedge_why(&b, now);
         }
         if rule.follow {
             let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
-            let Ok(b) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
+            let Ok(b) = w.try_borrow() else { return STATE_BUSY.into() };
             let lean = self.lean(slug, &b, now);
             return if lean.side.is_empty() { lean.why } else { String::new() };
         }
         let Some(feed) = &self.index else { return "没有币安指数行情（盘中吃单要用）".into() };
         let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
-        let Ok(w) = w.try_borrow() else { return "内部状态正忙，这张单不发了（下一轮重新判断）".into() };
+        let Ok(w) = w.try_borrow() else { return STATE_BUSY.into() };
         if rule.market == "gold" && self.settings.gold_live.by_premium() {
             // (RULE_GOLD_LIVE_JUDGE premium: gold's course on Binance's premium, as the oil break rule's)
             return self.premium_guard(rule, &w, now);
@@ -719,7 +719,8 @@ impl Taker {
                     format!("⛔ 规则吃单：{}", self.calendar_why(now))
                 } else {
                     format!(
-                        "⚠️ 规则吃单：CME 休市日历只排到 {last}（还剩 {left} 天）。到期后不再下单：在设置文件补上之后的 CME_CLOSED_DAYS、CME_EARLY_DAYS（bash deploy/gcp/rt.sh edit）"
+                        "⚠️ 规则吃单：CME 休市日历只排到 {last}（还剩 {left} 天），到期后不再下单。{}",
+                        super::CALENDAR_ADD
                     )
                 });
             }
@@ -992,6 +993,7 @@ pub async fn run(me: Me) {
         turn(&me).await;
         super::watch::mind(&me, &mut side);
         super::watch::back_up(&me);
+        super::watch::mind_claims(&me);
         super::journal::empty_journal(&me);
         rest(&me).await;
     }

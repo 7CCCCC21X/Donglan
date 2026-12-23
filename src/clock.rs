@@ -7,11 +7,10 @@ use crate::util::{DAY_MS, Date, wall};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::RwLock;
 
-/// CME Globex holiday schedules (override with CME_EARLY_DAYS / CME_CLOSED_DAYS): an early halt of metals and energy (taken as
-/// shut from noon), and the days with no session. Listed wide on purpose: a day too many costs an afternoon, a day missing
-/// trades a standing index.
+/// CME Globex holiday schedules (CME_EARLY_DAYS / CME_CLOSED_DAYS add to them: CmeDays): an early halt of metals and energy
+/// (taken as shut from noon), and the days with no session. Listed wide on purpose: a day too many costs an afternoon, a day
+/// missing trades a standing index.
 pub const DEFAULT_CME_EARLY: &str = "2026-11-26,2026-11-27,2026-12-24,2026-12-31,2027-01-18,2027-02-15,2027-05-31,2027-06-18,2027-07-05,\
 2027-09-06,2027-11-25,2027-11-26";
 pub const DEFAULT_CME_CLOSED: &str = "2026-12-25,2027-01-01,2027-03-26,2027-12-24";
@@ -82,6 +81,38 @@ pub fn parse_dates(spec: &str, label: &str) -> Result<BTreeSet<Date>, String> {
     Ok(days)
 }
 
+/// One of CME's holiday lists as the settings have it: what they add to the built-in one and take out of it, as written, and
+/// the days it comes to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CmeDays {
+    pub given: String,
+    pub days: BTreeSet<Date>,
+}
+
+impl CmeDays {
+    /// ``given``: days and spans by commas, a "-" before one that is no holiday after all ("-2026-12-31"); "", off or none:
+    /// nothing. Added to the ``built_in`` list, never in its place: a list written for one new holiday would drop every other,
+    /// and those would be traded on a standing index.
+    pub fn parse(name: &str, given: &str, built_in: &str) -> Result<CmeDays, String> {
+        let mut days = parse_dates(built_in, name)?;
+        let mut kept: Vec<&str> = vec![];
+        for item in given.split(|c: char| matches!(c, ',' | '，' | '、' | ';' | '；') || c.is_whitespace()) {
+            if item.is_empty() || ["off", "none"].contains(&item.to_lowercase().as_str()) {
+                continue;
+            }
+            match item.strip_prefix('-') {
+                Some(no) => {
+                    let out = parse_dates(no, name)?;
+                    days.retain(|d| !out.contains(d));
+                }
+                None => days.extend(parse_dates(item, name)?),
+            }
+            kept.push(item);
+        }
+        Ok(CmeDays { given: kept.join(","), days })
+    }
+}
+
 /// CME's holiday schedules in force.
 #[derive(Clone, Debug)]
 pub struct Calendar {
@@ -104,11 +135,38 @@ impl Calendar {
     }
 }
 
-static CALENDAR: RwLock<Option<Calendar>> = RwLock::new(None);
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The calendar configure() put in force: the process's — in the tests each thread's, so one that changes it is no other's.
+#[cfg(not(test))]
+mod kept {
+    use super::Calendar;
+    static CALENDAR: std::sync::RwLock<Option<Calendar>> = std::sync::RwLock::new(None);
+    pub fn get() -> Option<Calendar> {
+        CALENDAR.read().ok().and_then(|c| c.clone())
+    }
+    pub fn set(calendar: Calendar) {
+        if let Ok(mut slot) = CALENDAR.write() {
+            *slot = Some(calendar);
+        }
+    }
+}
+#[cfg(test)]
+mod kept {
+    use super::Calendar;
+    thread_local! {
+        static CALENDAR: std::cell::RefCell<Option<Calendar>> = const { std::cell::RefCell::new(None) };
+    }
+    pub fn get() -> Option<Calendar> {
+        CALENDAR.with(|c| c.borrow().clone())
+    }
+    pub fn set(calendar: Calendar) {
+        CALENDAR.with(|c| *c.borrow_mut() = Some(calendar));
+    }
+}
+
 pub fn calendar() -> Calendar {
-    CALENDAR.read().ok().and_then(|c| c.clone()).unwrap_or_default()
+    kept::get().unwrap_or_default()
 }
 
 pub fn configure(early: Option<BTreeSet<Date>>, closed: Option<BTreeSet<Date>>) {
@@ -119,9 +177,7 @@ pub fn configure(early: Option<BTreeSet<Date>>, closed: Option<BTreeSet<Date>>) 
     if let Some(c) = closed {
         cal.cme_closed = c;
     }
-    if let Ok(mut slot) = CALENDAR.write() {
-        *slot = Some(cal);
-    }
+    kept::set(cal);
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 

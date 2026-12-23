@@ -1,36 +1,49 @@
 //! The records' store: SQLite (a key -> JSON value table, the Python version's own: either can run on the other's file), every
 //! key read into memory at the start, written behind by a thread of its own.
 //!
-//! ``put`` serialises the value at once and queues the write; the writer commits in batches with synchronous=FULL. ``flush``
-//! waits until everything queued so far is on disk. A real order's hash reaches the disk before its request leaves through the
-//! taker's own journal file, not through this store.
+//! ``put`` serialises the value at once and leaves it to the writer, which commits all that waits together with synchronous=FULL;
+//! of a key saved again before it was written the newest alone waits, so a disk that refuses for hours holds up no more than one
+//! copy of each. ``flush`` waits until everything saved so far is on disk. A real order's hash reaches the disk before its request
+//! leaves through the taker's own journal file, not through this store.
 use crate::util::now_ms;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-enum Item {
-    Put(String, String),
-    Delete(Vec<String>),
+/// What waits to be written.
+#[derive(Default)]
+struct Waiting {
+    /// each key's newest text (None: the row is to go)
+    rows: IndexMap<String, Option<String>>,
+    /// how many saves there were in all, those written among them
+    queued: u64,
+    /// the store is gone: what waits is written, then the writer ends
+    closed: bool,
 }
 
 #[derive(Default)]
 struct Shared {
+    waiting: Mutex<Waiting>,
+    more: Condvar,
+    /// the saves on disk, counted as Waiting::queued counts them
     written: Mutex<u64>,
-    cond: Condvar,
+    done: Condvar,
     error: Mutex<String>,
+}
+
+/// A lock's content, whatever became of the thread that held it last.
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Store {
     pub path: String,
     /// every key's value as last put (the rule records are taken out at the start: the taker holds them)
     data: IndexMap<String, Value>,
-    tx: Option<Sender<Item>>,
-    queued: AtomicU64,
+    /// the thread that writes (None: a store in memory)
+    writer: Option<std::thread::JoinHandle<()>>,
     shared: Arc<Shared>,
     /// the rows whose value could not be read at the start (key, the value as stored): the taker moves them aside and, when
     /// one was its state or a record, pauses
@@ -166,8 +179,7 @@ impl Store {
         let mut store = Store {
             path: path.to_string(),
             data: IndexMap::new(),
-            tx: None,
-            queued: AtomicU64::new(0),
+            writer: None,
             shared,
             unreadable: vec![],
         };
@@ -204,14 +216,13 @@ impl Store {
             }
         }
         drop(conn);
-        let (tx, rx) = channel();
         let shared = store.shared.clone();
         let file = path.to_string();
-        std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("store-writer".into())
-            .spawn(move || write_loop(&file, rx, shared))
+            .spawn(move || write_loop(&file, shared))
             .map_err(|e| format!("数据库写入线程起不来：{e}"))?;
-        store.tx = Some(tx);
+        store.writer = Some(writer);
         Ok(store)
     }
 
@@ -220,19 +231,17 @@ impl Store {
     }
 
     pub fn persistent(&self) -> bool {
-        self.tx.is_some()
+        self.writer.is_some()
     }
 
     /// The tests' stand-in for a disk that refuses the writes.
     pub fn fail_for_test(&self, text: &str) {
-        if let Ok(mut e) = self.shared.error.lock() {
-            *e = text.to_string();
-        }
+        *held(&self.shared.error) = text.to_string();
     }
 
     /// The write that failed last ("" while the writes go through).
     pub fn error(&self) -> String {
-        self.shared.error.lock().map(|e| e.clone()).unwrap_or_default()
+        held(&self.shared.error).clone()
     }
 
     pub fn get(&self, key: &str) -> Option<Value> {
@@ -254,8 +263,10 @@ impl Store {
 
     /// The keys under ``prefix`` and their values, taken out of memory (the caller keeps them from now on).
     pub fn take_prefix(&mut self, prefix: &str) -> Vec<(String, Value)> {
-        let keys: Vec<String> = self.data.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
-        keys.into_iter().filter_map(|k| self.data.shift_remove(&k).map(|v| (k, v))).collect()
+        let all = std::mem::take(&mut self.data);
+        let (taken, kept): (IndexMap<_, _>, IndexMap<_, _>) = all.into_iter().partition(|(k, _)| k.starts_with(prefix));
+        self.data = kept;
+        taken.into_iter().collect()
     }
 
     /// The value written behind; kept in memory unless it is a rule record (the taker holds those).
@@ -264,13 +275,13 @@ impl Store {
         if !key.starts_with(crate::rules::PREFIX) {
             self.data.insert(key.to_string(), value.clone());
         }
-        self.enqueue(Item::Put(key.to_string(), text));
+        self.enqueue([(key.to_string(), Some(text))]);
     }
 
     /// A rule record written behind, serialised from the taker's own copy (nothing kept here: the taker holds it).
     pub fn put_record(&mut self, key: &str, rec: &serde_json::Map<String, Value>) {
         let text = serde_json::to_string(rec).unwrap_or_else(|_| "null".into());
-        self.enqueue(Item::Put(key.to_string(), text));
+        self.enqueue([(key.to_string(), Some(text))]);
     }
 
     pub fn delete_keys(&mut self, keys: &[String]) {
@@ -278,34 +289,43 @@ impl Store {
             self.data.shift_remove(key);
         }
         if !keys.is_empty() {
-            self.enqueue(Item::Delete(keys.to_vec()));
+            self.enqueue(keys.iter().map(|k| (k.clone(), None)));
         }
     }
 
-    fn enqueue(&self, item: Item) {
-        if let Some(tx) = &self.tx {
-            self.queued.fetch_add(1, Ordering::SeqCst);
-            if tx.send(item).is_err() {
-                if let Ok(mut e) = self.shared.error.lock() {
-                    *e = "数据库写入线程已停止".into();
-                }
-            }
+    /// The rows left to the writer, each over what waits under its key.
+    fn enqueue(&self, rows: impl IntoIterator<Item = (String, Option<String>)>) {
+        let Some(writer) = &self.writer else { return };
+        if writer.is_finished() {
+            *held(&self.shared.error) = "数据库写入线程已停止".into();
         }
+        {
+            let mut waiting = held(&self.shared.waiting);
+            waiting.rows.extend(rows);
+            waiting.queued += 1;
+        }
+        self.shared.more.notify_one();
+    }
+
+    /// How many rows wait to be written, and how many saves there were in all.
+    #[cfg(test)]
+    pub fn waiting(&self) -> (usize, u64) {
+        let waiting = held(&self.shared.waiting);
+        (waiting.rows.len(), waiting.queued)
     }
 
     /// A waiter for everything queued so far: blocks (on a thread of its own) until written; false past ``timeout``.
     pub fn flush_waiter(&self, timeout: f64) -> impl FnOnce() -> bool + Send + 'static {
-        let target = self.queued.load(Ordering::SeqCst);
+        let target = held(&self.shared.waiting).queued;
         let shared = self.shared.clone();
-        let persistent = self.tx.is_some();
+        let persistent = self.persistent();
         move || {
             if !persistent {
                 return true;
             }
-            let Ok(guard) = shared.written.lock() else { return false };
             let (guard, _) = shared
-                .cond
-                .wait_timeout_while(guard, Duration::from_secs_f64(timeout.max(0.0)), |w| *w < target)
+                .done
+                .wait_timeout_while(held(&shared.written), Duration::from_secs_f64(timeout.max(0.0)), |w| *w < target)
                 .unwrap_or_else(|e| e.into_inner());
             *guard >= target
         }
@@ -317,89 +337,91 @@ impl Store {
     }
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        held(&self.shared.waiting).closed = true;
+        self.shared.more.notify_one();
+    }
+}
+
 /// ``flush`` without holding up the loop (the wait on a blocking thread).
 pub async fn flush_async(waiter: impl FnOnce() -> bool + Send + 'static) -> bool {
     tokio::task::spawn_blocking(waiter).await.unwrap_or(false)
 }
 
-fn write_loop(path: &str, rx: Receiver<Item>, shared: Arc<Shared>) {
-    let mut conn = loop {
-        match connect(path) {
-            Ok(c) => {
-                // (connected after all: no longer a failure — with nothing written meanwhile, nothing else would clear it)
-                if let Ok(mut err) = shared.error.lock() {
-                    err.clear();
+/// What is still to be written, taken over ``rows``: the newest of each key, and the figure they bring the file to. False: the
+/// store is gone and nothing is left to write.
+fn take_waiting(shared: &Shared, rows: &mut IndexMap<String, Option<String>>, upto: &mut u64, wait: bool) -> bool {
+    let mut waiting = held(&shared.waiting);
+    if wait {
+        waiting = shared.more.wait_while(waiting, |w| w.rows.is_empty() && !w.closed).unwrap_or_else(|e| e.into_inner());
+    }
+    rows.extend(std::mem::take(&mut waiting.rows));
+    *upto = waiting.queued;
+    !(rows.is_empty() && waiting.closed)
+}
+
+fn write_rows(conn: &mut rusqlite::Connection, rows: &IndexMap<String, Option<String>>) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut put = tx.prepare_cached(
+            "INSERT INTO kv (key, value, updated) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET \
+             value = excluded.value, updated = excluded.updated",
+        )?;
+        let mut del = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
+        let stamp = now_ms() as f64 / 1000.0;
+        for (key, value) in rows {
+            match value {
+                Some(v) => put.execute(rusqlite::params![key, v, stamp])?,
+                None => del.execute(rusqlite::params![key])?,
+            };
+        }
+    }
+    tx.commit()
+}
+
+/// What waits is written whole in one transaction, or tried again — never counted as written while it is not: flush() says
+/// false until it is (a full disk: the taker then sends no order, as nothing could find it after a restart), and error says why
+/// meanwhile.
+fn write_loop(path: &str, shared: Arc<Shared>) {
+    let say = |text: String| *held(&shared.error) = text;
+    let mut conn: Option<rusqlite::Connection> = None;
+    let mut rows = IndexMap::new();
+    let (mut upto, mut attempt) = (0u64, 0u32);
+    loop {
+        let result = match conn.as_mut() {
+            Some(c) if rows.is_empty() => {
+                if !take_waiting(&shared, &mut rows, &mut upto, true) {
+                    return;
                 }
-                break c;
+                write_rows(c, &rows)
+            }
+            Some(c) => write_rows(c, &rows),
+            // (connected at last: no longer a failure — with nothing written meanwhile, nothing else would clear it)
+            None => connect(path).map(|c| conn = Some(c)),
+        };
+        match result {
+            Ok(()) => {
+                say(String::new());
+                attempt = 0;
+                if upto > *held(&shared.written) {
+                    rows.clear();
+                    *held(&shared.written) = upto;
+                    shared.done.notify_all();
+                }
             }
             Err(e) => {
-                if let Ok(mut err) = shared.error.lock() {
-                    *err = format!("数据库写入失败：{e}");
+                attempt += 1;
+                let text = format!("数据库写入失败：{e}");
+                crate::error!("{text}（第 {attempt} 次，稍后再试）");
+                say(text);
+                std::thread::sleep(Duration::from_secs_f64((0.5 * attempt as f64).min(30.0)));
+                // (what was saved meanwhile goes with it, over the older; a new connection at the next try)
+                if !take_waiting(&shared, &mut rows, &mut upto, false) {
+                    return;
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                conn = None;
             }
-        }
-    };
-    while let Ok(first) = rx.recv() {
-        let mut batch = vec![first];
-        while batch.len() < 500 {
-            match rx.try_recv() {
-                Ok(item) => batch.push(item),
-                Err(_) => break,
-            }
-        }
-        // A batch is written or tried again — never counted as written while it is not: flush() says false until it is (a full
-        // disk: the taker then sends no order, as nothing could find it after a restart), and error says why meanwhile
-        let mut attempt = 0u32;
-        loop {
-            let result = (|| -> rusqlite::Result<()> {
-                let tx = conn.transaction()?;
-                {
-                    let mut put = tx.prepare_cached(
-                        "INSERT INTO kv (key, value, updated) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET \
-                         value = excluded.value, updated = excluded.updated",
-                    )?;
-                    let mut del = tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?;
-                    let stamp = now_ms() as f64 / 1000.0;
-                    for item in &batch {
-                        match item {
-                            Item::Put(k, v) => {
-                                put.execute(rusqlite::params![k, v, stamp])?;
-                            }
-                            Item::Delete(keys) => {
-                                for k in keys {
-                                    del.execute(rusqlite::params![k])?;
-                                }
-                            }
-                        }
-                    }
-                }
-                tx.commit()
-            })();
-            match result {
-                Ok(()) => {
-                    if let Ok(mut e) = shared.error.lock() {
-                        e.clear();
-                    }
-                    break;
-                }
-                Err(e) => {
-                    attempt += 1;
-                    let text = format!("数据库写入失败：{e}");
-                    crate::error!("{text}（第 {attempt} 次，稍后再试）");
-                    if let Ok(mut err) = shared.error.lock() {
-                        *err = text;
-                    }
-                    std::thread::sleep(Duration::from_secs_f64((0.5 * attempt as f64).min(30.0)));
-                    if let Ok(c) = connect(path) {
-                        conn = c;
-                    }
-                }
-            }
-        }
-        if let Ok(mut written) = shared.written.lock() {
-            *written += batch.len() as u64;
-            shared.cond.notify_all();
         }
     }
 }
@@ -429,6 +451,40 @@ mod tests {
         let recs = again.take_prefix("rule:");
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].1["slug"], "x");
+        assert_eq!((again.take_prefix("rule:").len(), again.get_str("control:mode").as_str()), (0, "paper"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_disk_that_refuses_holds_up_one_copy_of_each_row() {
+        let dir = std::env::temp_dir().join(format!("ruletaker-stuck-{}", std::process::id()));
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let mut s = Store::open(&path).unwrap();
+        s.put("rule:old", &json!({"slug": "old"}));
+        assert!(s.flush(10.0) && s.waiting() == (0, 1));
+        // (another connection holds the write lock: the writer waits on it, as on a disk that takes nothing)
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        s.put("rule:x", &json!({"n": 0}));
+        assert!(!s.flush(0.2), "not written: never said to be");
+        for n in 1..=20_000 {
+            s.put("rule:x", &json!({"n": n}));
+        }
+        s.put("rule:y", &json!({"n": 1}));
+        s.delete_keys(&["rule:y".to_string(), "rule:old".to_string()]);
+        let (rows, saves) = s.waiting();
+        assert!((3..=3).contains(&rows) && saves == 20_004, "{rows} rows, {saves} saves");
+        let before = s.flush_waiter(10.0);
+        other.execute_batch("COMMIT").unwrap();
+        assert!(before() && s.flush(10.0) && s.waiting().0 == 0);
+        let read = |key: &str| peek(&path, key).unwrap();
+        assert_eq!((read("rule:x"), read("rule:y"), read("rule:old")), (Some(json!({"n": 20_000})), None, None));
+        // the store let go: what was saved last is written all the same
+        s.put("rule:x", &json!({"n": -1}));
+        let (writer, shared) = (s.writer.take().unwrap(), s.shared.clone());
+        drop(s);
+        writer.join().unwrap();
+        assert_eq!((read("rule:x"), *held(&shared.written)), (Some(json!({"n": -1})), 20_005));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

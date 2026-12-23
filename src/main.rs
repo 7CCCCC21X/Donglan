@@ -39,19 +39,41 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use util::{bj, clean_error, mono, now_ms, version};
 
-pub fn load_env(env_file: Option<&str>) -> Env {
-    let mut env: Env = std::env::vars().collect();
-    let candidates: Vec<String> = match env_file {
-        Some(f) => vec![f.to_string()],
-        None => vec!["/etc/ruletaker/ruletaker.env".into(), ".env".into()],
-    };
-    for path in candidates {
-        if std::path::Path::new(&path).is_file() {
-            load_env_file(&path, &mut env);
-            break;
-        }
+/// Where the settings file is looked for when the command line names none: the first of these that is there.
+const ENV_FILES: [&str; 2] = ["/etc/ruletaker/ruletaker.env", ".env"];
+
+/// The settings: what the process environment has (``own``) and, under it, the settings file's — ``named`` on the command line
+/// (--env), else the first of ``usual`` that is there. One that cannot be read is an error, never an empty one: the service
+/// would start on its defaults, off, and nothing would say why. (A usual one is let go when the environment has the settings
+/// itself: RULE_TAKER.)
+pub fn load_env(own: Env, named: Option<&str>, usual: &[&str]) -> Result<Env, String> {
+    use std::io::ErrorKind;
+    let mut env = own;
+    if let Some(path) = named {
+        load_env_file(path, &mut env)?;
+        return Ok(env);
     }
-    env
+    for path in usual {
+        let there = match std::fs::metadata(path) {
+            Ok(m) => m.is_file(),
+            Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+        };
+        if !there {
+            continue;
+        }
+        match load_env_file(path, &mut env) {
+            Err(e) if env.contains_key("RULE_TAKER") => warn!("{e}：用环境变量里的设置"),
+            Err(e) => return Err(format!("{e}：换一个能读它的用户运行，或用 --env 指定别的文件")),
+            Ok(()) => {}
+        }
+        break;
+    }
+    Ok(env)
+}
+
+/// The process environment (what is no text in it left out).
+fn process_env() -> Env {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
 }
 
 /// The Compute Engine zone this runs in (the metadata server), "" elsewhere.
@@ -166,7 +188,7 @@ async fn run_service(config: Config, env: Env) -> i32 {
     symbols.dedup();
     let index = Rc::new(index::IndexFeed::new(&symbols, &config.binance_fapi, &config.binance_ws));
     let telegram = make_telegram(&config);
-    let base_env: Env = env.iter().filter(|(k, _)| k.starts_with("RULE_")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let base_env: Env = env.iter().filter(|(k, _)| config::rule_name(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let (host, port, key) = (config.status_host.clone(), config.status_port, config.status_key.clone());
     let told_by = config.clone();
     let made = taker::Taker::new(taker::Parts {
@@ -1007,7 +1029,9 @@ pub fn settings_command(env_file: Option<&str>, env: &Env, words: &[String]) -> 
     }
     // (the file's own lines: what the process environment adds — STATE_DB, systemd's names — is no slip of the pen in it)
     let mut file = Env::new();
-    config::load_env_file(env_file.unwrap_or("/etc/ruletaker/ruletaker.env"), &mut file);
+    if let Err(e) = load_env_file(env_file.unwrap_or(ENV_FILES[0]), &mut file) {
+        return (1, format!("⚠️ {e}：以 /status 显示的为准\n"));
+    }
     let db = env.get("STATE_DB").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let db = db.unwrap_or_else(|| "data/ruletaker.sqlite3".to_string());
     let row = |key: &str| store::peek(&db, key);
@@ -1041,8 +1065,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // (the settings, or the end of the program with ``code``: what cannot be read is said, never taken as empty)
+    let settings = |code: i32| {
+        load_env(process_env(), env_file.as_deref(), &ENV_FILES).unwrap_or_else(|e| {
+            eprintln!("❌ {e}");
+            std::process::exit(code)
+        })
+    };
     if command == "replay" {
-        let (code, text) = replay_command(&load_env(env_file.as_deref()), &words);
+        let (code, text) = replay_command(&settings(1), &words);
         // (its reader gone — `… | head` —: nothing more to say, and nothing to complain of)
         use std::io::Write;
         let mut out = std::io::stdout().lock();
@@ -1050,7 +1081,7 @@ fn main() {
         std::process::exit(code);
     }
     if command == "settings" {
-        let (code, text) = settings_command(env_file.as_deref(), &load_env(env_file.as_deref()), &words);
+        let (code, text) = settings_command(env_file.as_deref(), &settings(1), &words);
         print!("{text}");
         std::process::exit(code);
     }
@@ -1058,10 +1089,10 @@ fn main() {
     let local = tokio::task::LocalSet::new();
     if command == "key" {
         // (the settings only when named: the key alone needs none)
-        let env = if env_file.is_some() { load_env(env_file.as_deref()) } else { Env::new() };
+        let env = if env_file.is_some() { settings(2) } else { Env::new() };
         std::process::exit(local.block_on(&runtime, key_command(env, from_stdin)));
     }
-    let env = load_env(env_file.as_deref());
+    let env = settings(2);
     // the private key kept encrypted on this machine, as systemd hands it to the service (none outside systemd)
     let stored = config::Stored::from_systemd();
     let config = match stored.as_ref().map_err(String::clone).and_then(|stored| Config::load(&env, stored)) {

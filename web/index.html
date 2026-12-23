@@ -116,6 +116,7 @@ main.stale{opacity:.5}
 <script>
 "use strict";
 const KEY="rt-status-key";let key="";try{key=localStorage.getItem(KEY)||""}catch(e){}
+let declined=false; // (the key asked for and not given: the page's own refresh does not ask again every few seconds, a button does)
 const $=id=>document.getElementById(id);
 function h(tag,attrs,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(v==null||v===false)continue;if(k==="class")e.className=v;else if(k.startsWith("on"))e.addEventListener(k.slice(2),v);else e.setAttribute(k,v===true?"":v)}for(const c of kids.flat()){if(c==null||c===false)continue;e.append(c instanceof Node?c:String(c))}return e}
 function toast(text,bad){const t=$("toast");t.textContent=text;t.className="show"+(bad?" bad":"");clearTimeout(toast.t);toast.t=setTimeout(()=>t.className="",bad?6000:3000)}
@@ -128,7 +129,9 @@ async function api(path,opts={}){
   try{r=await fetch(path,{...opts,headers,cache:"no-store",signal:ctl.signal})}
   catch(e){throw new Error(e.name==="AbortError"?Math.round(ms/1000)+" 秒没有答复（通道断了？rt.sh console 会自动重连）":e.message)}
   finally{clearTimeout(timer)}
-  if(r.status===403&&!opts.retried){const k=prompt("请输入状态页口令（STATUS_KEY）");if(k!==null){key=k.trim();try{localStorage.setItem(KEY,key)}catch(e){}return api(path,{...opts,retried:true})}}
+  if(r.status===403&&!opts.retried&&(!declined||opts.method==="POST")){const k=prompt((key?"口令不对，再输一次":"请输入状态页口令")+"（STATUS_KEY）");declined=k===null;
+    if(k!==null){key=k.trim();try{localStorage.setItem(KEY,key)}catch(e){}return api(path,{...opts,retried:true})}}
+  if(r.status===403&&declined)throw new Error("没有输入口令（STATUS_KEY）：刷新这个网页再输");
   if(!r.ok)throw new Error("HTTP "+r.status+" "+(await r.text()).slice(0,200));
   return r.json()}
 const post=(path,body)=>api(path,{method:"POST",body:JSON.stringify(body)});

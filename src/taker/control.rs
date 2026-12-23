@@ -654,7 +654,8 @@ pub async fn self_check(me: &Me) -> String {
         match (t.calendar_left(now), t.cal_last) {
             (Some(0), _) => r.either(live, t.calendar_why(now)),
             (Some(left), Some(last)) if left <= super::CALENDAR_WARN_DAYS => r.warn(format!(
-                "CME 休市日历只排到 {last}（还剩 {left} 天）：到期前在设置文件补上之后的 CME_CLOSED_DAYS、CME_EARLY_DAYS，到期后不下单"
+                "CME 休市日历只排到 {last}（还剩 {left} 天），到期后不下单：{}",
+                super::CALENDAR_ADD
             )),
             (Some(_), Some(last)) => r.ok(format!("CME 休市日历排到 {last}")),
             _ => r.warn("CME 休市日历是空的：节假日也会照常下单"),
@@ -852,6 +853,12 @@ pub async fn self_check(me: &Me) -> String {
         }
     } else if s.mode != "off" {
         r.no("没有 API Key（RULE_API_KEY / PREDICT_API_KEY）");
+    }
+    if me.borrow().config.rate_per_min == 0.0 {
+        r.warn(
+            "接口限速：没有限（PREDICT_RATE_PER_MIN=0）——发多快都不拦，一分钟超过 Key 的额度，Predict 会拒绝所有请求 30 秒，\
+             抢单时连单都发不出去。填成 Key 每分钟额度的八九成",
+        );
     }
     // the spare keys: each asked once now (a read through it alone), so one Predict refuses is found here, not in a race — and
     // with it the key's own budget this minute (that answer's figures): which key is best put first
@@ -1131,6 +1138,9 @@ pub async fn self_check(me: &Me) -> String {
     } else {
         r.warn("规则场次：接下来一天没有开着的规则场次（价格都是 0、市场关了，或者是周末 / 节假日）");
     }
+    if let Some(moved) = t.moved_text() {
+        r.either(live, moved);
+    }
     if s.mode != "off" && s.stock.mode != "off" {
         let st = &s.stock;
         let tracked = t.stock_windows();
@@ -1373,10 +1383,12 @@ async fn run_order_test(me: &Me) -> String {
         list.into_iter().map(|(_, s, m)| (s, m)).collect()
     };
     let btc = format!("btc-updown-15m-{}", (now - now % 900_000) / 1000);
-    if let Ok(Some(found)) = api.category_market(&btc).await {
-        markets.push((btc, found));
-    }
     let mut tried: Vec<String> = vec![];
+    match api.category_market(&btc).await {
+        Ok(Some(found)) if crate::predict::other_protocol(&found) => tried.push(format!("{btc}：{NEW_PROTOCOL}")),
+        Ok(Some(found)) => markets.push((btc, found)),
+        _ => {}
+    }
     for (slug, market) in markets.into_iter().take(4) {
         let mid = market.s("id");
         let mut market = market;

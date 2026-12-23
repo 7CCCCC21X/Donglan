@@ -121,7 +121,7 @@ pub type MenuHead = Rc<dyn Fn() -> (String, String)>;
 pub fn hint(text: &str) -> &'static str {
     if ["401", "Unauthorized", "404", "Not Found"].iter().any(|w| text.contains(w)) {
         "（机器人 Token 不对：到 @BotFather 核对，再 bash deploy/gcp/rt.sh edit 改）"
-    } else if text.contains("409") || text.contains("Conflict") {
+    } else if text.contains("HTTP 409") || text.contains("Conflict") {
         "（另一个程序也在用这个机器人收消息——同一个 Token 只能一个程序收：给本服务单独建一个机器人）"
     } else if text.contains("chat not found") {
         "（还没在机器人的对话里按 Start，或 TELEGRAM_CHAT_ID 写错了）"
@@ -634,7 +634,7 @@ impl Telegram {
                 Err(error) => {
                     *self.error.borrow_mut() = clean_error(&error);
                     let wait = if error.retry_after > 0 { error.retry_after } else { 1 + attempt * 2 };
-                    if error.msg.contains("HTTP 4") && !error.msg.contains("429") {
+                    if (400..500).contains(&error.status()) && ![408, 429].contains(&error.status()) {
                         refused = true;
                         break; // (refused for good: a wrong chat, a bot not in the group)
                     }
@@ -729,7 +729,7 @@ impl Telegram {
                 }
                 Err(error) => {
                     self.poll_failed(&error);
-                    sleep(if error.msg.contains("409") { 10.0 } else { 3.0 }).await; // 409: another process polls this token
+                    sleep(if error.status() == 409 { 10.0 } else { 3.0 }).await; // 409: another process polls this token
                     continue;
                 }
             };

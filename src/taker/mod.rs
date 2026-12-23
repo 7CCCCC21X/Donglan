@@ -237,8 +237,14 @@ pub const ALLOWANCE_LONG_MS: i64 = 3_600_000;
 /// The last check's refusals whose window is looked at again at once (HELD_BACK_MAX times in a row at the most) rather than
 /// REJECT_PAUSE_MS on: nothing wrong with the window — settings changed under the order, the course's guard, the order's
 /// signed expiry come too near on its way (signed again at the next look), the taker busy at that instant.
-pub const RECHECKED: [&str; 6] =
-    ["规则吃单的设置刚改过", "盘中：", "按价差：", "上一个 15 分钟：", "距订单签的到期时间不足", "内部状态正忙"];
+/// (Known by the words they begin with: each said by these names alone.)
+pub const RECHECKED: [&str; 6] = [SETTINGS_MOVED, BY_COURSE, BY_PREMIUM, BY_QUARTER, EXPIRY_NEAR, STATE_BUSY];
+pub const SETTINGS_MOVED: &str = "规则吃单的设置刚改过，这张单不发了（下一轮按新设置重新判断）";
+pub const EXPIRY_NEAR: &str = "距订单签的到期时间不足 2 分钟（Predict 不收这样的单）：这张不发了，下一轮重新签";
+pub const STATE_BUSY: &str = "内部状态正忙，这张单不发了（下一轮重新判断）";
+pub const BY_COURSE: &str = "盘中：";
+pub const BY_PREMIUM: &str = "按价差：";
+pub const BY_QUARTER: &str = "上一个 15 分钟：";
 pub const HELD_BACK_MAX: i64 = 3;
 pub const CONFLICT_GRACE_MS: i64 = 90_000;
 pub const CONFLICT_MISSES: i64 = 6;
@@ -261,6 +267,8 @@ pub const RECENT_MS: i64 = 2 * DAY_MS;
 
 /// The CME holiday calendar's last days, told in /check, the status and once a day.
 pub const CALENDAR_WARN_DAYS: i64 = 30;
+/// What the operator is to do about it: the days after, added while the service runs.
+pub const CALENDAR_ADD: &str = "把之后的日子加上，当场生效：给机器人发 /set CME_CLOSED_DAYS 日期（全天休市）、/set CME_EARLY_DAYS 日期（提前收市），几天用逗号分开";
 pub const SEND_WAIT_S: f64 = 25.0;
 pub const READY_RETRY_MS: i64 = 60_000;
 pub const STRIKE_EVERY_MS: i64 = 5_000;
@@ -277,6 +285,9 @@ pub const WARM_CONNS_MOST: usize = 8;
 pub const STATUS_OLD_MS: i64 = 20 * 60_000;
 pub const SIGN_CACHE: usize = 64;
 
+/// What a market on Predict's second protocol is not bought for.
+pub const NEW_PROTOCOL: &str = "市场在 Predict 的新协议上，这个版本还不会下那种单，不做";
+
 pub fn mode_rank(mode: &str) -> i32 {
     match mode {
         "paper" => 1,
@@ -292,6 +303,8 @@ pub struct Win {
     pub rule: &'static str,
     pub start: i64,
     pub market: Option<Obj>,
+    /// Predict lists its market on another protocol than our orders' (predict::other_protocol): not taken as its market
+    pub new_protocol: bool,
     pub listed_ms: i64,
     pub open_ms: i64,
     pub probe_ms: i64,
@@ -539,6 +552,11 @@ pub struct Taker {
     pub backup_ms: i64,
     pub backing_up: Option<JoinHandle<()>>,
     pub backup_error: String,
+    /// what the account has won and nobody claimed for a day, the day it was read (watch::mind_claims), the read's last try
+    /// and its task
+    pub claims: Option<(String, crate::predict::Unclaimed)>,
+    pub claims_ms: i64,
+    pub claiming: Option<JoinHandle<()>>,
     /// the failures that last (watch.rs), by name, and when they were last looked for
     pub troubles: IndexMap<&'static str, watch::Trouble>,
     pub troubles_ms: i64,
@@ -599,7 +617,7 @@ impl Taker {
         let base_env: Env = base_env
             .unwrap_or_else(|| console::current(&config.rules, config.max_daily_loss_usd).into_iter().collect())
             .into_iter()
-            .filter(|(k, _)| k.starts_with("RULE_") && k != "RULE_TAKER")
+            .filter(|(k, _)| crate::config::rule_name(k) && k != "RULE_TAKER")
             .collect();
         let saved: Saved = store
             .get(console::SAVED)
@@ -607,6 +625,7 @@ impl Taker {
             .map(|o| o.iter().map(|(k, v)| (k.clone(), crate::util::py_str(v))).collect())
             .unwrap_or_default();
         let (settings, loss_cap, saved_settings, settings_dropped) = console::settle_saved(&base_env, &saved, &mode)?;
+        crate::clock::configure(Some(settings.cme_early.days.clone()), Some(settings.cme_closed.days.clone()));
         if !settings_dropped.is_empty() {
             let as_json: serde_json::Map<String, Value> = saved_settings.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             store.put(console::SAVED, &Value::Object(as_json));
@@ -790,6 +809,9 @@ impl Taker {
             backup_ms: 0,
             backing_up: None,
             backup_error: String::new(),
+            claims: None,
+            claims_ms: 0,
+            claiming: None,
             troubles: IndexMap::new(),
             troubles_ms: 0,
             clock_seen: (0, 0.0),
@@ -1015,7 +1037,7 @@ impl Taker {
     pub fn notify(&self, text: &str) {
         crate::info!("{text}");
         if let Some(t) = &self.telegram {
-            if self.config.notify {
+            if self.settings.notify {
                 t.send(text);
             }
         }
@@ -1025,7 +1047,7 @@ impl Taker {
     pub fn notify_others(&self, text: &str) {
         crate::info!("{text}");
         if let Some(t) = &self.telegram {
-            if self.config.notify {
+            if self.settings.notify {
                 t.send_others(text);
             }
         }
@@ -1103,6 +1125,13 @@ impl Taker {
     }
 
     pub fn configure(&mut self, settings: RuleSettings) {
+        if (&settings.cme_early.days, &settings.cme_closed.days) != (&self.settings.cme_early.days, &self.settings.cme_closed.days) {
+            crate::clock::configure(Some(settings.cme_early.days.clone()), Some(settings.cme_closed.days.clone()));
+            self.cal_last = crate::clock::calendar().last_day();
+            // (what was told of the calendar before: looked at again)
+            self.cal_told.clear();
+            (self.holiday_told, self.holiday_next_ms) = (0, 0);
+        }
         self.settings = settings;
         self.settings_epoch += 1;
         self.signed.clear();
@@ -1414,7 +1443,7 @@ impl Taker {
     pub fn calendar_why(&self, now: i64) -> String {
         match (self.calendar_left(now), self.cal_last) {
             (Some(0), Some(last)) => format!(
-                "CME 休市日历只排到 {last}，之后哪天休市不知道（错过一天就会在不动的指数上下单）：在设置文件补上之后的 CME_CLOSED_DAYS、CME_EARLY_DAYS 再重启"
+                "CME 休市日历只排到 {last}，之后哪天休市不知道（错过一天就会在不动的指数上下单）：{CALENDAR_ADD}"
             ),
             _ => String::new(),
         }
@@ -1438,7 +1467,7 @@ impl Taker {
         }
         if let Some(decided) = self.decided.get(&digest) {
             if *decided != self.settings {
-                return "规则吃单的设置刚改过，这张单不发了（下一轮按新设置重新判断）".into();
+                return SETTINGS_MOVED.into();
             }
         }
         let empty = Obj::new();
@@ -1467,7 +1496,7 @@ impl Taker {
             );
         }
         if order.i("expires") * 1000 - now < SEND_MIN_LEFT_MS {
-            return "距订单签的到期时间不足 2 分钟（Predict 不收这样的单）：这张不发了，下一轮重新签".into();
+            return EXPIRY_NEAR.into();
         }
         let why = self.block(order.f("shares") * order.f("limit"), Some(&digest));
         if !why.is_empty() {
@@ -1490,22 +1519,22 @@ impl Taker {
                 // (the premium still says the record's side, by the threshold: before the start as in the course)
                 let why = self.follow_guard(slug, &rec.s("side"), now);
                 if !why.is_empty() {
-                    return format!("按价差：{why}");
+                    return format!("{BY_PREMIUM}{why}");
                 }
             } else if rule.momentum {
                 // (the quarter before still gone its way, the seconds still its: before the start as in the course)
                 let why = match self.track.get(slug).map(|w| w.try_borrow()) {
                     Some(Ok(b)) => self.hedge_why(&b, now),
-                    Some(Err(_)) => "内部状态正忙，这张单不发了（下一轮重新判断）".into(),
+                    Some(Err(_)) => STATE_BUSY.into(),
                     None => "这一场不在跟踪".into(),
                 };
                 if !why.is_empty() {
-                    return format!("上一个 15 分钟：{why}");
+                    return format!("{BY_QUARTER}{why}");
                 }
             } else if order.t("live") {
                 let why = self.live_guard(slug, rule, now);
                 if !why.is_empty() {
-                    return format!("盘中：{why}");
+                    return format!("{BY_COURSE}{why}");
                 }
             }
         }
@@ -1566,7 +1595,7 @@ pub fn install(taker: Taker) -> Me {
     *api.before_send.borrow_mut() = Some(Rc::new(move |digest: &str| match w.upgrade() {
         Some(me) => match me.try_borrow() {
             Ok(t) => t.before_send(digest),
-            Err(_) => "内部状态正忙，这张单不发了（下一轮重新判断）".to_string(),
+            Err(_) => STATE_BUSY.to_string(),
         },
         None => "服务正在停止，不再发单".to_string(),
     }));

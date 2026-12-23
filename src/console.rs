@@ -303,15 +303,6 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "20～3600：开场前这么多秒起按价差买（到开场前 15 秒为止）",
                 ),
                 f(
-                    "RULE_INDEX_HOLD_S",
-                    "按币安行情下单：同一个判断要连续几秒",
-                    "number",
-                    json!(["0", "2", "3", "5"]),
-                    "秒",
-                    "一出现就买",
-                    "0～60：原油按价差（开场前和盘中）、黄金盘中、休市跌后买跌，这些按币安每秒行情决定的单，要连续这么多秒都是同一个判断才下；中间断了、换了边，或两次判断隔了 2.5 秒以上，就重新计时。只有一秒的跳动（12-18 06:30 那种）不会触发；代价是比第一次过线晚这么多秒",
-                ),
-                f(
                     "RULE_OIL_0045_CENTS",
                     "纽约 00:45：买跌不高于",
                     "number",
@@ -353,6 +344,15 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "规则名，逗号分开（off = 没有）：这些规则照常看盘口、按当时的卖价记下会买多少，但不真下单，其他规则照常真买。新规则先这样跑几天，在复盘和抢单记录里看它的“只记录”结果再决定开不开。规则名：gold_shut 休市 4 档、gold_open 开盘第一档、gold_0515、gold_0500、gold_1645、gold_hedge 休市跌后买跌、oil_shut 原油休市 4 档、oil_0045、oil_open",
                 ),
                 f(
+                    "RULE_INDEX_HOLD_S",
+                    "按币安行情下单：同一个判断要连续几秒",
+                    "number",
+                    json!(["0", "2", "3", "5"]),
+                    "秒",
+                    "一出现就买",
+                    "黄金、原油都管。0～60：原油按价差（开场前和盘中）、黄金盘中、休市跌后买跌，这些按币安每秒行情决定的单，要连续这么多秒都是同一个判断才下；中间断了、换了边，或两次判断隔了 2.5 秒以上，就重新计时。只有一秒的跳动（12-18 06:30 那种）不会触发；代价是比第一次过线晚这么多秒",
+                ),
+                f(
                     "RULE_FAST_HOURS",
                     "每秒检查时段（北京时间）",
                     "text",
@@ -378,6 +378,33 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "",
                     "",
                     "给机器人发 /peers 时，和这些 Predict 账户的公开成交逐场对比（他们买哪边、什么时候买、均价、赢没赢）。写成 名字=0x账户地址，逗号分开，最多 10 个；off = 没有。只读，不影响下单",
+                ),
+                f(
+                    "RULE_NOTIFY",
+                    "成交和结算的通知",
+                    "choice",
+                    onoff(),
+                    "",
+                    "",
+                    "on = 每张成交、每场结算都发 Telegram；off = 这些不发。告警（要你处理的事）不管开关都发",
+                ),
+                f(
+                    "CME_CLOSED_DAYS",
+                    "CME 全天休市的日子：另外加",
+                    "text",
+                    json!(["off"]),
+                    "",
+                    "",
+                    "加在内置的日历上（内置的排到 2027-12-24），不会把内置的换掉。写成 2028-04-14，几天用逗号分开，一段写 2028-04-14..2028-04-17；内置的哪天其实不休市，前面加 - 去掉（-2027-12-24）；off = 不加。每次写全部要加的日子。这些天黄金、原油的规则场次不买",
+                ),
+                f(
+                    "CME_EARLY_DAYS",
+                    "CME 提前收市的日子：另外加",
+                    "text",
+                    json!(["off"]),
+                    "",
+                    "",
+                    "写法和上一项一样：这一天纽约中午 12:00 起就算停盘，傍晚（北京第二天早上）的休市场次不买",
                 ),
             ],
         ),
@@ -626,7 +653,8 @@ pub fn file_report(file: &Env, saved: &Saved, saved_mode: &str, only: Option<&st
             "⚠️ RULE_TAKER：设置文件写的是 {file_mode}，实际是 {mode}（机器人或网页调过模式）；要恢复，给机器人发 /mode {file_mode}"
         ));
     }
-    let base: Env = file.iter().filter(|(k, _)| k.starts_with("RULE_") && *k != "RULE_TAKER").map(|(k, v)| (k.clone(), v.clone())).collect();
+    let rules = |k: &str| crate::config::rule_name(k) && k != "RULE_TAKER";
+    let base: Env = file.iter().filter(|(k, _)| rules(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     if let (Ok((settings, cap, kept, _)), Ok((own, own_cap))) = (settle_saved(&base, saved, &mode), build(&base, &Saved::new(), &mode)) {
         let (now, alone) = (current(&settings, cap), current(&own, own_cap));
         for key in kept.keys().filter(|k| asked(k)) {
@@ -781,6 +809,15 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
             }
         }
     }
+    // (a holiday taken off the calendar: that evening's windows are bought again, on an index that stands still)
+    let off = |was: &crate::clock::CmeDays, now: &[&crate::clock::CmeDays]| -> Vec<String> {
+        was.days.iter().filter(|d| !now.iter().any(|n| n.days.contains(d))).map(|d| d.to_string()).collect()
+    };
+    for (what, gone) in [("全天休市", off(&b.cme_closed, &[&a.cme_closed])), ("提前收市", off(&b.cme_early, &[&a.cme_early, &a.cme_closed]))] {
+        if !gone.is_empty() {
+            say(format!("这些天不再当 CME {what}，照常下单：{}", gone.join("、")));
+        }
+    }
     if a.index_hold_s < b.index_hold_s {
         say(format!("信号要保持的时间缩短：{} → {} 秒", g(b.index_hold_s), g(a.index_hold_s)));
     }
@@ -876,6 +913,10 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_LEAD_MINUTES".into(), settings.lead_minutes.to_string());
     let peers: Vec<String> = settings.peers.iter().map(|(name, address)| format!("{name}={address}")).collect();
     out.insert("RULE_PEERS".into(), if peers.is_empty() { "off".into() } else { peers.join(",") });
+    out.insert("RULE_NOTIFY".into(), if settings.notify { "on" } else { "off" }.into());
+    for (name, days) in [("CME_CLOSED_DAYS", &settings.cme_closed), ("CME_EARLY_DAYS", &settings.cme_early)] {
+        out.insert(name.into(), if days.given.is_empty() { "off".into() } else { days.given.clone() });
+    }
     let gl = &settings.gold_live;
     out.insert("RULE_GOLD_LIVE_JUDGE".into(), gl.judge.clone());
     out.insert("RULE_GOLD_LIVE_BPS".into(), num(gl.bps));

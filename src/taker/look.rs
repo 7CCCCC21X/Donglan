@@ -88,7 +88,7 @@ impl Taker {
         let mut r = Obj::new();
         r.insert("slug".into(), json!(slug));
         r.insert("rule".into(), json!(rule.key));
-        r.insert("card".into(), json!(rule.card));
+        r.insert("card".into(), json!(card.key));
         r.insert("side".into(), json!(if rule.follow || rule.stock() { w.side() } else { rule.side }));
         r.insert("mode".into(), json!(mode.unwrap_or(self.mode_of(rule))));
         if rule.follow {
@@ -523,6 +523,12 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let problem = rule.spec().title_problem(&question, b.start);
         if !problem.is_empty() {
             b.word = format!("市场标题和场次对不上：{problem}");
+            b.probe_ms = now + 10 * 60_000;
+            return Ok(());
+        }
+        if crate::predict::other_protocol(&market) {
+            b.word = NEW_PROTOCOL.into();
+            b.new_protocol = true; // (told: troubles_now)
             b.probe_ms = now + 10 * 60_000;
             return Ok(());
         }
@@ -1215,7 +1221,7 @@ pub async fn place(
     Ok(())
 }
 
-/// What a failed order request tells about the order: nothing went out (a local gate, the key's cooldown, a 429), Predict
+/// What a failed order request tells about the order: nothing went out (a local gate, the keys' cooldown, a 429), Predict
 /// refused it outright (a 4xx that is no conflict nor a duplicate), or it may be there (a timeout, a lost answer, a 5xx, a
 /// 408 or 499 from a gateway, a 409) — then it is looked for by its hash and never sent again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1229,15 +1235,14 @@ pub fn sent_or_not(error: &crate::util::RemoteError) -> Placed {
     if error.unsent() {
         return Placed::NotSent;
     }
-    let text = clean(error);
     let status = error.status();
-    if status == 429 || text.contains("限流冷却中") {
+    if status == 429 {
         return Placed::NotSent;
     }
     // (408, 499: a gateway's word on a request that may have reached Predict all the same — looked for by its hash, as an
     // answer lost; 409 and a duplicate's words: the order may be there)
     let definite = (error.kind == Kind::Rejected || (400..500).contains(&status)) && ![408, 409, 499].contains(&status);
-    if definite && !says_duplicate(&text, &error.code) {
+    if definite && !says_duplicate(&clean(error), &error.code) {
         return Placed::Refused;
     }
     Placed::Maybe

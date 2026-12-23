@@ -4,6 +4,7 @@
 //! and started again.
 use super::*;
 use crate::sync::{running, spawn};
+use crate::util::{bj, comma};
 
 /// How often the lasting failures are looked for (ms); how long one lasts before it is told — and with the taker needing
 /// speed within TROUBLE_SOON_MS —; told again after this long, still there, ahead of such a stretch; and how long one must be
@@ -25,6 +26,11 @@ pub const BACKUP_HOUR: u32 = 8;
 pub const BACKUP_QUIET_MS: i64 = 20 * 60_000;
 pub const BACKUP_AGAIN_MS: i64 = 3_600_000;
 pub const BACKUP_KEEP: usize = 7;
+/// What the account won is looked for once a day, when the day's copy is made: what nobody claimed this long after its market
+/// resolved (ms), told from this much on (USDT). The day it was told, kept over a restart.
+pub const CLAIM_AFTER_MS: i64 = DAY_MS;
+pub const CLAIM_LEAST_USD: f64 = 1.0;
+pub const CLAIMS: &str = "control:claims";
 /// A background task that ended is started again this long after its last start at the soonest (s), and said this often at the
 /// most (s).
 pub const SIDE_AGAIN_S: f64 = 5.0;
@@ -59,6 +65,9 @@ impl Taker {
         }
         if self.cooling() > 0.0 {
             out.push(("API Key", "所有 API Key 都在限流冷却，不看盘口也不下单".into()));
+        }
+        if let Some(moved) = self.moved_text() {
+            out.push(("市场协议", moved));
         }
         if !self.by_market.is_empty() && !self.stream.connected() {
             let why = self.stream.error();
@@ -102,6 +111,26 @@ impl Taker {
             ));
         }
         out
+    }
+
+    /// The windows followed whose markets our orders cannot be sent to (predict::other_protocol), in words — known a day ahead,
+    /// when Predict lists them; None while there is none.
+    pub fn moved_text(&self) -> Option<String> {
+        let moved: Vec<(&'static str, i64)> = self
+            .track
+            .values()
+            .filter_map(|w| w.try_borrow().ok().filter(|b| b.new_protocol && b.market.is_none()).map(|b| (b.rule().name, b.start)))
+            .collect();
+        let first = moved.iter().map(|(_, start)| *start).min()?;
+        let mut names: Vec<&str> = moved.iter().map(|(name, _)| *name).collect();
+        names.sort();
+        names.dedup();
+        Some(format!(
+            "Predict 把这些规则的市场放到了新协议上，这个版本不会下那种单，到时一张都买不到：{}（{} 场，最早 {}）",
+            names.join("、"),
+            moved.len(),
+            bj(first, true)
+        ))
     }
 
     /// This machine's clock CLOCK_OFF_MS or more from Predict's, in words (BookStream::clock_off); None while it is not.
@@ -255,6 +284,57 @@ pub fn back_up(me: &Me) {
         }
     });
     me.borrow_mut().backing_up = Some(task);
+}
+
+/// What the account has won and nobody claimed, looked for once a day at the quiet moment of the day's copy, and said when it is
+/// there: a win stays shares until it is claimed on Predict's site, and buys nothing till then. A read that fails is tried again
+/// an hour later; nothing of it holds the trading up.
+pub fn mind_claims(me: &Me) {
+    let (api, account, now, day) = {
+        let mut t = me.borrow_mut();
+        let now = t.now();
+        let day = day_of(now);
+        let read = t.claims.as_ref().is_some_and(|(on, _)| *on == day);
+        if read || running(&t.claiming) || t.settings.mode != "on" || now - t.claims_ms < BACKUP_AGAIN_MS || t.cooling() > 0.0 {
+            return;
+        }
+        let Some(account) = t.wallet.as_ref().map(|w| w.maker.clone()) else { return };
+        let quiet = t.busy_in(now).is_none_or(|left| left >= BACKUP_QUIET_MS);
+        if !quiet || crate::util::wall(now, crate::util::BEIJING_MS).1 < BACKUP_HOUR {
+            return;
+        }
+        t.claims_ms = now;
+        (t.api.clone(), account, now, day)
+    };
+    let weak = Rc::downgrade(me);
+    let task = spawn(async move {
+        let read = api.unclaimed(&account, now - CLAIM_AFTER_MS).await;
+        let Some(me) = weak.upgrade() else { return };
+        let mut t = me.borrow_mut();
+        match read {
+            Ok(found) => {
+                if found.usd >= CLAIM_LEAST_USD && t.store.get_str(CLAIMS) != day {
+                    t.store.put(CLAIMS, &json!(day));
+                    let text = format!("💰 规则吃单：{}。领取之前这些钱不能用来下单", unclaimed_text(&found));
+                    t.alarm(&text);
+                }
+                t.claims = Some((day, found));
+            }
+            Err(e) => crate::warn!("规则吃单：没领取的赢单读不到（{}），一小时后再试", clean_error(&e)),
+        }
+    });
+    me.borrow_mut().claiming = Some(task);
+}
+
+/// What was won and not claimed, in words.
+pub fn unclaimed_text(found: &crate::predict::Unclaimed) -> String {
+    format!(
+        "有 {}{} 场赢了的单结算一天多还没领取，{}约 ${}：看看自动领取的程序是不是停了，也可以到 Predict 网站的持仓页自己领",
+        if found.more { "至少 " } else { "" },
+        found.markets,
+        if found.more { "至少" } else { "" },
+        comma(found.usd, 2)
+    )
 }
 
 fn lasted_text(ms: i64) -> String {
