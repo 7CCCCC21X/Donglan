@@ -902,20 +902,23 @@ venv/bin/python tests/bench_hotpath.py
 
 | 文件 | 内容 |
 |---|---|
-| `src/taker/` | 规则吃单本体：`look.rs`（看盘、定份数、签名、下单）、`orders.rs`（跟单、撤单、结算）、`flow.rs`（主循环、节奏、预热、核对、盘中）、`control.rs`（暂停 / 模式 / 自检 / 挂单测试 / 网页设置）、`trial.rs`（小单实测）、`text.rs`（状态文字） |
+| `src/main.rs` | 启动、退出和命令行（`check`、`latency`、`plan`、`settings`、`replay`） |
+| `src/taker/` | 规则吃单本体：`mod.rs`（状态、下单前的检查、发单）、`look.rs`（看盘、定份数、签名、下单）、`presend.rs`（预发单）、`stock.rs`（美股）、`orders.rs`（跟单、撤单、结算）、`journal.rs`（订单日志、放走的预发单再核对）、`records.rs`（记录和没做完的记录的索引）、`flow.rs`（主循环、节奏、预热、核对、盘中）、`watch.rs`（故障告警、机器时间、备份、没领取的赢单）、`control.rs`（暂停 / 模式 / 自检 / 挂单测试 / 网页设置）、`trial.rs`（小单实测）、`text.rs`（状态文字） |
 | `src/rules.rs` | 规则和场次、盘口换算、记录的统计、抢单记录 |
 | `src/stream.rs` | Predict 盘口推送 |
 | `src/ws.rs` | WebSocket 连接：握手、帧、`permessage-deflate` 解压（推送和钱包事件都用它） |
 | `src/predict.rs` | Predict REST 接口、限流节拍、链上读余额和授权、应答解析 |
 | `src/wallet.rs` | 订单签名（EIP-712，Predict 账户的 Kernel 包装） |
-| `src/index.rs` | 币安合约指数（盘中吃单用） |
+| `src/index.rs` | 币安合约的指数和标记价（盘中、按价差买、跌后买跌、美股都用它） |
 | `src/http.rs` | 长连接 HTTP/1.1（TLS、连接池、断连检测、POST 绝不重发） |
 | `src/store.rs` | SQLite 记录（和 Python 版同一个表、同一种格式） |
 | `src/record.rs`、`src/replay.rs` | 盘口录制（一场一个文件，另一条线程写盘）、回放命令（列表、时间线、原始记录；给机器人 `/replay` 的那一份） |
 | `src/telegram.rs`、`src/server.rs` | Telegram、状态页和控制台的接口 |
 | `src/console.rs`、`src/review.rs`、`web/index.html` | 控制台的设置、复盘的统计和 CSV、网页本身 |
+| `src/peers.rs` | `/peers`：别的账号的公开成交和自己的逐场对照 |
 | `src/config.rs`、`src/clock.rs`、`src/cards.rs` | 设置、纽约时间和 CME 日历、15 分钟市场 |
-| `src/tests.rs`、`src/parity.rs`、`tests/vectors/` | 全过程测试、和 Python 版逐字节对照的数据 |
+| `src/util.rs`、`src/sync.rs` | 小工具：时间、数字和文字的写法、错误、任务和等待 |
+| `src/tests.rs`、`src/tests/`、`src/parity.rs`、`tests/vectors/` | 全过程测试（`src/tests/` 按题目分：放宽先问、订单和记账、时间和行情、设置和服务）、和 Python 版逐字节对照的数据 |
 | `deploy/gcp/` | Google Cloud 部署脚本（`rt.sh`，含安全加固 `lockdown`）、systemd 服务、虚拟机安装脚本 |
 | `tests/deploy/`、`.github/workflows/tests.yml` | 部署脚本的测试；GitHub 上每次推送自动跑的那一套 |
 | `Cargo.toml`、`Cargo.lock` | Rust 依赖；全部依赖的版本和哈希锁定 |

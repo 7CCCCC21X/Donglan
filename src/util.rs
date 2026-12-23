@@ -831,6 +831,10 @@ mod tests {
         assert_eq!(bj(1_763_500_000_000, true), "11-19 05:06");
         assert_eq!(bj_clock(1_763_500_000_359), "05:06:40.359");
         assert_eq!(day_of(1_763_500_000_000), "2025-11-19");
+        // a date's instants: each of them that date, the one before and the one after them not
+        let day = day_span("2025-11-19");
+        assert_eq!([day.start - 1, day.start, day.end - 1, day.end].map(day_of), ["2025-11-18", "2025-11-19", "2025-11-19", "2025-11-20"]);
+        assert!(day_span("no date").is_empty());
     }
 
     #[test]

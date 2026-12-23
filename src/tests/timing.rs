@@ -64,6 +64,17 @@ fn a_clock_set_back_holds_up_neither_the_withdrawal_of_a_rest_nor_the_plan() {
         let t = r.me.borrow();
         assert!(t.planned_ms > 0 && t.planned_ms <= r.clock.get(), "planned by the clock as it is now");
         assert!(t.errors.iter().any(|(_, n)| n.contains("时间往回调了 599.0 秒")), "{:?}", t.errors);
+        drop(t);
+        // the window's own reads: due now, not ten minutes on
+        let (w, now) = (window(&r, &slug_of(start())), r.clock.get());
+        {
+            let mut b = w.borrow_mut();
+            (b.look_ms, b.probe_ms, b.status_ms) = (now + 5_000, now + 60_000, now - 1);
+        }
+        r.clock.set(now - 600_000);
+        r.me.borrow_mut().mind_clock();
+        let b = w.borrow();
+        assert_eq!((b.look_ms, b.probe_ms, b.status_ms), (0, 0, 0));
     });
 }
 
@@ -80,6 +91,13 @@ fn a_clock_that_only_goes_on_changes_nothing_that_is_due() {
         // … and an hour on
         r.advance(3_600_000);
         r.me.borrow_mut().mind_clock();
+        assert!(!noted(&r, "往回调"));
+        // a turn held up ten seconds, the clock five on: what it is behind by is less than the turn took — nothing waits longer
+        {
+            let mut t = r.me.borrow_mut();
+            t.clock_seen = (t.now() - 5_000, mono() - 10.0);
+            t.mind_clock();
+        }
         assert!(!noted(&r, "往回调"));
     });
 }
@@ -290,6 +308,17 @@ fn a_stock_window_s_book_not_read_at_once_is_read_again_within_its_one_look() {
         r.push(&mid, next_book(&[("0.53", "25")], &[]));
         stock_steps(&r).await;
         assert_eq!(r.created().len(), 1, "{}", window(&r, &stock_key("AVGO")).borrow().word);
+        // a read whose answer would come after its last moment: not waited for
+        let r = stock_batch(&["AVGO"], &[]).await;
+        stock_up(&r, "AVGO");
+        r.api.books.borrow_mut().insert(mid.clone(), book(&[("0.52", "40")], &[]));
+        *r.api.slow.borrow_mut() = vec![("/markets/mid-avgo/orderbook", 1.0)];
+        r.clock.set(start() - 6_640);
+        let began = mono();
+        stock_steps(&r).await;
+        assert!((0.6..0.95).contains(&(mono() - began)), "{}", mono() - began);
+        assert!(r.created().is_empty());
+        assert_eq!(stock_said(&r, "AVGO"), "盘口没读到（开场前 6 秒还没读回来），这一场不买");
     });
 }
 
@@ -391,9 +420,13 @@ fn neither_side_of_a_market_is_bought_while_the_other_s_order_may_rest() {
         r.push(HEDGE_MID, next_book(&[("0.70", "100")], &[("0.46", "100")]));
         r.sends().await;
         assert_eq!(r.created().len(), 1, "{}", hedge_word(&r));
+        // (at its look already: nothing is read for an order that cannot go)
+        r.me.borrow_mut().allowance.clear();
+        let asked = r.api.nodes_asked.borrow().len();
         r.push(HEDGE_MID, next_book(&[("0.55", "100")], &[("0.40", "100")]));
         r.sends().await;
         assert_eq!(r.created().len(), 1, "bought against its own rest");
+        assert_eq!(r.api.nodes_asked.borrow().len(), asked);
         let word = |r: &Rig| window(r, &slug_of(hstart())).borrow().word.clone();
         assert_eq!(word(&r), "同一场反方向的单还没有结果或没撤完，等它撤掉再买（不和自己的单成交）");
         // … and bought once that is withdrawn (Predict: off the book)
@@ -414,6 +447,23 @@ fn neither_side_of_a_market_is_bought_while_the_other_s_order_may_rest() {
         let hash = r.me.borrow().recs.get(&up).map(|rec| crate::rules::orders(rec).last().unwrap().s("hash")).unwrap();
         r.me.borrow_mut().order_mut(&up, &hash).unwrap().insert("presend".into(), json!(true));
         assert!(!r.me.borrow().other_side_out(&key));
+    });
+    run(async {
+        // both sides on offer in one push, neither's order out yet, the token run out: both wait for the sign-in — one goes out,
+        // the other is held back at its own last check
+        let (r, feed) = hedge_rig(hstart() - 30_000, &[]).await;
+        hedge_index(&r, &feed, "3000", None, "2999.7");
+        r.me.borrow().api.jwt_exp.set(crate::util::now_ms() / 1000 - 600);
+        *r.api.slow.borrow_mut() = vec![("/auth", 0.05)];
+        r.push(HEDGE_MID, next_book(&[("0.55", "100")], &[("0.46", "100")]));
+        assert!(r.created().is_empty(), "not signed in");
+        for _ in 0..4 {
+            settle_tasks().await;
+        }
+        r.sends().await;
+        assert_eq!(r.created().len(), 1, "{} / {}", window(&r, &slug_of(hstart())).borrow().word, hedge_word(&r));
+        let words = [window(&r, &slug_of(hstart())).borrow().word.clone(), hedge_word(&r)];
+        assert!(words.iter().any(|w| w.starts_with("同一场反方向的单还没有结果")), "{words:?}");
     });
 }
 

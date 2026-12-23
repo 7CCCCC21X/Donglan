@@ -644,6 +644,58 @@ mod tests {
         }
     }
 
+    /// What is answered to ``head`` sent from ``from``; the body it names never comes.
+    async fn answered(me: &Me, key: &str, tries: &Tries, from: Option<std::net::IpAddr>, head: &str) -> Reply {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut asking = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut sock, _) = listener.accept().await.unwrap();
+        asking.write_all(head.as_bytes()).await.unwrap();
+        answer(me, key, tries, from, &mut sock).await
+    }
+
+    #[test]
+    fn a_request_is_judged_by_its_head_before_its_body_is_waited_for() {
+        crate::tests::run(async {
+            let r = crate::tests::rig(crate::tests::start() - 3_600_000, &[]);
+            let post = |host: &str, more: &str| format!("POST /api/control HTTP/1.1\r\nHost: {host}\r\n{more}Content-Length: 18\r\n\r\n");
+            let (tries, own, key) = (Tries::default(), "127.0.0.1:8080", "secret-key-123");
+            let began = std::time::Instant::now();
+            for (key, head, status) in [
+                ("", post("rebound.example.com:8080", "X-RT: 1\r\n"), 421),
+                ("", post(own, ""), 403),
+                (key, post(own, "X-RT: 1\r\n"), 403),
+                (key, post(own, "X-RT: 1\r\nX-Status-Key: secret-key-124\r\n"), 403),
+            ] {
+                assert_eq!(answered(&r.me, key, &tries, None, &head).await.status, status, "{head}");
+            }
+            assert!(began.elapsed().as_secs_f64() < 2.0, "a body was waited for");
+        });
+    }
+
+    #[test]
+    fn a_key_is_not_found_by_trying() {
+        crate::tests::run(async {
+            let r = crate::tests::rig(crate::tests::start() - 3_600_000, &[]);
+            let get = |key: &str| format!("GET /status.json HTTP/1.1\r\nHost: 203.0.113.1\r\nX-Status-Key: {key}\r\n\r\n");
+            let (tries, me) = (Tries::default(), &r.me);
+            let [one, other] = [7, 8].map(|n| Some(std::net::IpAddr::from([203, 0, 113, n])));
+            for n in 0..KEY_TRIES {
+                assert_eq!(answered(me, "secret-key-123", &tries, one, &get(&format!("guess-{n}"))).await.status, 403);
+            }
+            // the right one now: not looked at, from there; from another address or this machine it is
+            assert_eq!(answered(me, "secret-key-123", &tries, one, &get("secret-key-123")).await.status, 429);
+            for from in [other, None] {
+                assert_eq!(answered(me, "secret-key-123", &tries, from, &get("secret-key-123")).await.status, 200, "{from:?}");
+            }
+            // this machine's own wrong ones hold nobody up
+            for _ in 0..2 * KEY_TRIES {
+                assert_eq!(answered(me, "secret-key-123", &tries, None, &get("wrong")).await.status, 403);
+            }
+            assert_eq!(answered(me, "secret-key-123", &tries, None, &get("secret-key-123")).await.status, 200);
+            assert!(me.borrow().errors.iter().any(|(_, n)| n.contains("203.0.113.7 连续")), "{:?}", me.borrow().errors);
+        });
+    }
+
     #[test]
     fn an_ipv6_caller_is_its_network() {
         let of = |ip: &str| caller(ip.parse().unwrap()).map(|ip| ip.to_string());

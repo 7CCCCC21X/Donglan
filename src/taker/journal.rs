@@ -39,7 +39,8 @@ pub struct Journal {
     /// the lines in it, and when the last one was written (ms)
     pub lines: u64,
     wrote_ms: i64,
-    emptying: Option<JoinHandle<()>>,
+    /// it could not be read at the start: what it held stays, whatever is written after it
+    unread: bool,
 }
 
 /// A pre-sent order let go: its record's key, the order as it stood, and when it is looked for in the match events (ms).
@@ -172,6 +173,7 @@ impl Taker {
         use std::os::unix::fs::OpenOptionsExt;
         let mut options = std::fs::OpenOptions::new();
         options.append(true).create(true).mode(0o600);
+        self.journal.unread = problem.is_some();
         if written && problem.is_none() && self.let_go.is_empty() {
             // (append and truncate cannot be asked together: the file is emptied first)
             let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
@@ -290,7 +292,8 @@ impl Taker {
 }
 
 /// The pre-sent orders let go looked for in Predict's match events once they can no longer trade: MATCH_HASHES of them a read,
-/// off the race's seconds, beside the turns. One that is there bought after all (take_back); the others are done with.
+/// off the race's seconds, beside the turns. One that is there bought after all (take_back); the others are done with — by a
+/// read that came to its end: else they are looked for again (LET_GO_RETRY_MS).
 pub fn check_let_go(me: &Me) {
     let hashes: Vec<String> = {
         let t = me.borrow();
@@ -316,64 +319,47 @@ async fn look_for_let_go(me: Me, hashes: Vec<String>) {
     let read = api.matches(&hashes).await;
     let mut t = me.borrow_mut();
     let now = t.now();
-    let (rows, cut) = match read {
-        Ok(read) => read,
-        Err(e) => {
-            let mut left = 0;
-            for hash in &hashes {
-                let Some(go) = t.let_go.get_mut(hash) else { continue };
-                go.due_ms = now + LET_GO_RETRY_MS;
-                if now >= go.order.i("expires") * 1000 + LET_GO_AFTER_MS + LET_GO_GIVE_UP_MS {
-                    t.let_go.shift_remove(hash);
-                    left += 1;
-                }
-            }
-            if left > 0 {
-                t.note(&format!("{left} 张没碰到卖单的预发单，一天里一直没能到 Predict 的成交记录里再核对一遍（{}）", clean(&e)));
-            }
-            return;
-        }
+    let (rows, short) = match read {
+        Ok((rows, cut)) => (rows, if cut { "成交记录太多，没读到头".to_string() } else { String::new() }),
+        Err(e) => (vec![], clean(&e)),
     };
+    let mut given_up = 0;
     for hash in &hashes {
         let exec = order_execution(&rows, hash);
         if exec.shares > DUST || exec.unread > 0 {
             t.take_back(hash, exec.shares);
-        } else if !cut {
-            t.let_go.shift_remove(hash);
+            continue;
         }
+        let Some(go) = t.let_go.get_mut(hash) else { continue };
+        if !short.is_empty() && now < go.order.i("expires") * 1000 + LET_GO_AFTER_MS + LET_GO_GIVE_UP_MS {
+            go.due_ms = now + LET_GO_RETRY_MS;
+            continue;
+        }
+        t.let_go.shift_remove(hash);
+        given_up += usize::from(!short.is_empty());
+    }
+    if given_up > 0 {
+        t.note(&format!("{given_up} 张没碰到卖单的预发单，一天里一直没能到 Predict 的成交记录里再核对一遍（{short}）"));
     }
 }
 
-/// The journal emptied, once nothing in it is wanted any more: no line for JOURNAL_QUIET_MS, no order on its way, off the busy
-/// stretches, none of the let-go orders still to be looked for, and the store has written everything it was given.
-pub fn empty_journal(me: &Me) {
-    let (waiter, mark) = {
-        let t = me.borrow();
-        let (now, journal) = (t.now(), &t.journal);
-        let quiet = t.busy_in(now).is_none_or(|left| left >= JOURNAL_QUIET_MS);
+impl Taker {
+    /// The journal emptied, once nothing in it is wanted any more: no line for JOURNAL_QUIET_MS, no order on its way, off the
+    /// busy stretches, none of the let-go orders still to be looked for, and the store has written everything it was given.
+    /// (Looked at after each turn: what does not hold yet is no wait.)
+    pub fn empty_journal(&mut self) {
+        let (now, journal) = (self.now(), &self.journal);
         if journal.lines == 0
-            || journal.file.is_none()
+            || journal.unread
             || now - journal.wrote_ms < JOURNAL_QUIET_MS
-            || !quiet
-            || !t.sending.is_empty()
-            || !t.let_go.is_empty()
-            || journal.emptying.as_ref().is_some_and(|e| !e.is_finished())
+            || self.busy_in(now).is_some_and(|left| left < JOURNAL_QUIET_MS)
+            || !self.sending.is_empty()
+            || !self.let_go.is_empty()
+            || !self.store.flush(0.0)
         {
             return;
         }
-        (t.store.flush_waiter(10.0), journal.lines)
-    };
-    let weak = Rc::downgrade(me);
-    let task = spawn(async move {
-        let written = crate::store::flush_async(waiter).await;
-        let Some(me) = weak.upgrade() else { return };
-        let mut t = me.borrow_mut();
-        // (a line written meanwhile: its order may not be in the store yet)
-        if !written || t.journal.lines != mark {
-            return;
-        }
-        let now = t.now();
-        let journal = &mut t.journal;
+        let journal = &mut self.journal;
         journal.wrote_ms = now; // (one that cannot be emptied is tried again JOURNAL_QUIET_MS on)
         if journal.file.as_ref().is_some_and(|f| f.set_len(0).is_ok()) {
             journal.lines = 0;
@@ -382,8 +368,7 @@ pub fn empty_journal(me: &Me) {
                 let _ = sync.send(());
             }
         }
-    });
-    me.borrow_mut().journal.emptying = Some(task);
+    }
 }
 
 #[cfg(test)]

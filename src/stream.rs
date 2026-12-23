@@ -1278,7 +1278,8 @@ mod tests {
     fn a_subscription_left_unanswered_is_asked_for_again_or_the_connection_opened_anew() {
         use crate::ws::tests::{frame, read_request, written};
         use tokio::io::AsyncWriteExt;
-        // (a server that hears each request — (connection, method, market) — and answers with a book those ``answers`` says)
+        // (a server that hears each request — (connection, method, market) — and answers with a book those ``answers`` says; a
+        // market named "mute…" gets its book with no answer)
         async fn serve(answers: impl Fn(usize, usize, &str) -> bool + 'static) -> (u16, Rc<RefCell<Vec<(usize, String, String)>>>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -1316,7 +1317,9 @@ mod tests {
                                     continue;
                                 }
                                 let reply = json!({"type": "R", "requestId": ask["requestId"], "success": true}).to_string();
-                                tcp.write_all(&frame(true, false, 0x1, reply.as_bytes())).await.unwrap();
+                                if !mid.starts_with("mute") {
+                                    tcp.write_all(&frame(true, false, 0x1, reply.as_bytes())).await.unwrap();
+                                }
                                 if method == "subscribe" {
                                     let book = json!({"type": "M", "topic": topic, "data": {"version": 1, "updateTimestampMs": now_ms(),
                                                       "asks": [[0.55, 10]], "bids": [[0.45, 5]]}});
@@ -1368,6 +1371,16 @@ mod tests {
             let (s, task) = watch(port);
             crate::sync::sleep(0.7).await;
             assert_eq!((heard.borrow().len(), s.conns[0].connects.get()), (2, 1));
+            assert_eq!(*s.conns[0].error.borrow(), "", "given up on for want of an answer nobody gets");
+            s.stop();
+            task.await.unwrap();
+            // a book of its own come, its answer never: subscribed all the same
+            let (port, heard) = serve(|_, _, _| true).await;
+            let (s, task) = watch(port);
+            s.want(&BTreeSet::from(["m1".to_string(), "mute2".to_string()]));
+            assert!(within(3.0, || s.books.borrow().contains_key("mute2")).await, "{:?}", heard.borrow());
+            crate::sync::sleep(0.5).await;
+            assert_eq!(heard.borrow().iter().filter(|h| h.2 == "mute2").count(), 1, "{:?}", heard.borrow());
             s.stop();
             task.await.unwrap();
         });

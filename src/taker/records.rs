@@ -127,7 +127,12 @@ mod tests {
 
     fn told(recs: &Records, from: i64) -> (Vec<String>, Vec<String>) {
         let name = |r: &&Obj| r.s("slug");
-        (recs.open().into_iter().map(|(k, _)| k.clone()).collect(), recs.placed(from).iter().map(name).collect())
+        let told: (Vec<String>, Vec<String>) =
+            (recs.open().into_iter().map(|(k, _)| k.clone()).collect(), recs.placed(from).iter().map(name).collect());
+        // (nothing left in the lists of a record gone)
+        let (lists, placed) = (recs.lists.borrow(), recs.values().filter(|r| !r.arr("orders").is_empty()).count());
+        assert_eq!((lists.open.len(), lists.placed.len(), lists.starts.len()), (told.0.len(), placed, placed));
+        told
     }
 
     #[test]

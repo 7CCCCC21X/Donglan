@@ -678,6 +678,12 @@ mod tests {
             *f.getter.borrow_mut() = Some(getter);
             assert!(f.read_price("XAUUSDT").await.is_err());
             assert!(left(For::Cards) > 599.0 && left(For::Stock) > 599.0);
+            // … and one that names no wait: every read all the same for a minute, whatever is left of the clock's
+            free();
+            let getter: Getter = Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::new("HTTP 418: banned")) }));
+            *f.getter.borrow_mut() = Some(getter);
+            assert!(f.read_price("XAUUSDT").await.is_err());
+            assert!((left(For::Cards) - left(For::Stock)).abs() < 0.01 && left(For::Stock) > LIMITED_WAIT_S - 1.0);
             // anything else (a 503): no hold
             free();
             let getter: Getter = Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::new("HTTP 503: down")) }));

@@ -32,14 +32,6 @@ async fn let_go_checked(r: &Rig) {
     }
 }
 
-/// The journal's emptying, done (when one was begun).
-async fn journal_emptied(r: &Rig) {
-    journal::empty_journal(&r.me);
-    for _ in 0..200 {
-        crate::sync::sleep(0.005).await;
-    }
-}
-
 fn hashes_of(r: &Rig) -> Vec<String> {
     let t = r.me.borrow();
     t.record(&slug_of(start()), Some("on")).map(|rec| crate::rules::orders(rec).map(|o| o.s("hash")).collect()).unwrap_or_default()
@@ -181,6 +173,47 @@ fn the_let_go_check_waits_out_a_failed_read_and_gives_up_after_a_day() {
 }
 
 #[test]
+fn the_let_go_check_keeps_off_the_race_and_a_read_cut_short_or_unread_ends_nothing() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        r.me.borrow_mut().presend_event(&gone_event(&hash), 0);
+        let due = r.me.borrow().let_go[&hash].due_ms;
+        // due, but in the race's seconds; or with every key cooling: not now
+        r.me.borrow_mut().let_go[&hash].due_ms = r.clock.get();
+        assert!(r.me.borrow().quiet_ms(r.clock.get()) > 0);
+        let_go_checked(&r).await;
+        assert_eq!(match_reads(&r), 0, "read in the race's seconds");
+        r.me.borrow_mut().let_go[&hash].due_ms = due;
+        r.clock.set(due);
+        assert_eq!(r.me.borrow().quiet_ms(due), 0);
+        let api = r.me.borrow().api.clone();
+        api.cool_key(0); // (its only one)
+        let_go_checked(&r).await;
+        assert_eq!(match_reads(&r), 0, "read while the keys cool");
+        api.warm();
+        // more pages than are read, this order on none of them: once more a minute on, not at every turn
+        let other = match_event("0xother", 5 * WEI, WEI / 2, 200);
+        let page = |k: usize| json!({"success": true, "cursor": format!("c{k}"), "data": [other.clone()]});
+        *r.api.match_pages.borrow_mut() = (0..crate::predict::MATCH_PAGES).map(page).collect();
+        let_go_checked(&r).await;
+        let_go_checked(&r).await;
+        assert_eq!((match_reads(&r), r.me.borrow().let_go.len()), (crate::predict::MATCH_PAGES, 1));
+        assert_eq!(r.me.borrow().let_go[&hash].due_ms, due + journal::LET_GO_RETRY_MS);
+        // a match of its own whose size does not read: it bought something all the same
+        r.api.match_pages.borrow_mut().clear();
+        let mut odd = match_event(&hash, 5 * WEI, WEI / 2, 200);
+        odd["taker"]["amount"] = json!("a lot");
+        *r.api.match_rows.borrow_mut() = Some(vec![odd]);
+        r.advance(journal::LET_GO_RETRY_MS);
+        let_go_checked(&r).await;
+        assert_eq!((hashes_of(&r), r.me.borrow().let_go.len()), (vec![hash], 0));
+        assert_eq!(r.order(0).state(), "unknown");
+    });
+}
+
+#[test]
 fn a_restart_still_looks_for_the_let_go_orders_and_keeps_the_journal_until_then() {
     run(async {
         let (dir, path) = store_at("let-go-restart");
@@ -197,14 +230,37 @@ fn a_restart_still_looks_for_the_let_go_orders_and_keeps_the_journal_until_then(
         let again = rig_with(moment() + 60_000, Store::open(&path).unwrap(), api, &[("RULE_LEAD_MINUTES", "300")]);
         assert_eq!(again.me.borrow().let_go.keys().cloned().collect::<Vec<_>>(), vec![hash.clone()]);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), lines); // (a second restart finds it too)
+        drop(again);
+        // the power gone in the middle of a line: what is written after it begins on a line of its own
+        for gone in [false, true] {
+            let torn = format!("{lines}{{\"key\": \"rule:half");
+            std::fs::write(&file, &torn).unwrap();
+            let r = rig_with(moment() + 60_000, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_LEAD_MINUTES", "300")]);
+            let mut order = r.me.borrow().let_go[&hash].order.clone();
+            order.insert("hash".into(), json!("0xnext"));
+            let key = crate::rules::rid(&slug_of(start()), "on");
+            if gone {
+                r.me.borrow_mut().journal_gone(&key, "0xnext");
+            } else {
+                assert!(r.me.borrow_mut().journal_write(&key, &order));
+            }
+            let now = std::fs::read_to_string(&file).unwrap();
+            assert!(now.starts_with(&format!("{torn}\n")), "{now}");
+            let last: Value = serde_json::from_str(now.lines().last().unwrap()).unwrap();
+            assert_eq!(if gone { last.s("gone") } else { last["order"].s("hash") }, "0xnext");
+        }
+        std::fs::write(&file, &lines).unwrap();
+        let again = rig_with(moment() + 60_000, Store::open(&path).unwrap(), FakePredict::new(), &[("RULE_LEAD_MINUTES", "300")]);
         // looked for: nothing of it — and the journal, quiet for ten minutes, emptied
         let due = again.me.borrow().let_go[&hash].due_ms;
         again.clock.set(due.max(again.clock.get()));
-        journal_emptied(&again).await;
+        assert!(again.me.borrow().store.flush(10.0));
+        again.me.borrow_mut().empty_journal();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), lines, "emptied with an order still to be looked for");
         let_go_checked(&again).await;
         assert!(again.me.borrow().let_go.is_empty() && hashes_of(&again).is_empty());
-        journal_emptied(&again).await;
+        assert!(again.me.borrow().store.flush(10.0));
+        again.me.borrow_mut().empty_journal();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
         let _ = std::fs::remove_dir_all(dir);
     });
@@ -222,30 +278,65 @@ fn the_journal_is_emptied_only_when_nothing_in_it_is_wanted() {
         let size = || std::fs::metadata(&file).unwrap().len();
         let full = size();
         assert!(full > 0 && r.me.borrow().journal.lines == 1);
+        let left_alone = |r: &Rig, why: &str| {
+            r.me.borrow_mut().empty_journal();
+            assert_eq!(size(), full, "emptied {why}");
+        };
+        assert!(r.me.borrow().store.flush(10.0));
         // ten minutes after its last line, not before
         r.advance(journal::JOURNAL_QUIET_MS - 1);
-        journal_emptied(&r).await;
-        assert_eq!(size(), full);
-        r.advance(1);
+        left_alone(&r, "at once");
+        // a window's quarter of an hour less than ten minutes away
+        let near = start() - taker::NEAR_MS;
+        r.clock.set(near - journal::JOURNAL_QUIET_MS + 1);
+        left_alone(&r, "just before a busy stretch");
+        r.clock.set(near - journal::JOURNAL_QUIET_MS);
+        // an order on its way
+        r.me.borrow_mut().sending.insert("0xabc".into(), slug_of(start()));
+        left_alone(&r, "with an order on its way");
+        r.me.borrow_mut().sending.clear();
         // a database that takes no write: the journal may be all there is of the order
         let lock = rusqlite::Connection::open(&path).unwrap();
         lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
         r.me.borrow_mut().store.put("note:x", &json!(1));
-        journal::empty_journal(&r.me);
-        crate::sync::sleep(0.2).await;
-        assert_eq!(size(), full, "emptied before the store had everything");
-        // (a line written while it waits for the store: left as it is)
-        let (key, order) = (crate::rules::rid(&slug_of(start()), "on"), r.order(0));
-        assert!(r.me.borrow_mut().journal_write(&key, &order));
+        left_alone(&r, "before the store had everything");
         drop(lock);
-        crate::sync::sleep(1.0).await;
-        assert_eq!((size() > full, r.me.borrow().journal.lines), (true, 2));
-        r.advance(journal::JOURNAL_QUIET_MS);
-        journal_emptied(&r).await;
+        assert!(r.me.borrow().store.flush(10.0));
+        r.me.borrow_mut().empty_journal();
         assert_eq!((size(), r.me.borrow().journal.lines), (0, 0));
         // and it goes on as before: the next line is its first
+        let (key, order) = (crate::rules::rid(&slug_of(start()), "on"), r.order(0));
         assert!(r.me.borrow_mut().journal_write(&key, &order));
         assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn a_journal_that_could_not_be_read_is_never_emptied() {
+    run(async {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = store_at("journal-shut");
+        let file = format!("{path}{}", journal::JOURNAL_SUFFIX);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "what an earlier run left\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::read(&file).is_err() {
+            // (root reads everything: nothing to see for it; the service, its tests on the VM and GitHub's are no root)
+            let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[]);
+            assert!(r.me.borrow().paused.contains("日志原样留着"), "{}", r.me.borrow().paused);
+            r.me.borrow_mut().paused.clear();
+            r.found().await;
+            r.push(MID, book(&[("0.55", "100")], &[]));
+            r.sends().await;
+            assert_eq!(r.me.borrow().journal.lines, 1, "{}", r.word());
+            r.advance(journal::JOURNAL_QUIET_MS);
+            assert!(r.me.borrow().store.flush(10.0));
+            r.me.borrow_mut().empty_journal();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let kept = std::fs::read_to_string(&file).unwrap();
+            assert!(kept.starts_with("what an earlier run left\n") && kept.lines().count() == 2, "{kept}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     });
 }
@@ -322,17 +413,35 @@ fn a_window_whose_pre_sending_is_over_stays_so_when_it_is_made_anew() {
         assert!(over(&again));
         presend_turn(&again).await;
         assert_eq!(again.created().len(), sent);
+        let _ = std::fs::remove_dir_all(dir);
+        let anew = |r: &Rig| {
+            let mut t = r.me.borrow_mut();
+            t.track.clear();
+            let now = t.now();
+            t.plan(now);
+        };
         // a window that has not seen one: pre-sent for
         let r = presend_rig(2_000, &[]).await;
         presend_turn(&r).await;
-        r.me.borrow_mut().track.clear();
-        {
-            let mut t = r.me.borrow_mut();
-            let now = t.now();
-            t.plan(now);
-        }
+        anew(&r);
         assert!(!over(&r));
-        let _ = std::fs::remove_dir_all(dir);
+        // over by one of its own that matched
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        let matched = json!({"type": "orderMarketMatchPlan", "orderHash": hash, "plannedFill": (5 * WEI).to_string()});
+        r.me.borrow_mut().presend_event(&matched, 0);
+        assert!(over(&r));
+        anew(&r);
+        assert!(over(&r), "pre-sending again after one of them bought");
+        // over by an offer seen while its pre-sent orders on their way hold all of its shares
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "50")]).await;
+        presend_turn(&r).await;
+        assert_eq!(held(r.me.borrow().record(&slug_of(start()), Some("on")).unwrap()), 50.0);
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        assert!(over(&r) && r.created().len() == 1, "{}", r.word());
+        anew(&r);
+        assert!(over(&r), "pre-sending again after an offer showed");
     });
 }
 
@@ -464,6 +573,21 @@ fn the_self_check_says_which_open_orders_are_not_this_taker_s() {
         r.sends().await;
         let text = control::self_check(&r.me).await;
         assert!(text.contains("✅ 挂单：Predict 上这个账户有 1 张，都在这边的记录里"), "{text}");
+        // (the operator's own tests' orders, still there: this taker's too)
+        for (key, kept) in [
+            ("test:1", json!({"at": r.clock.get(), "hash": "0xTEST"})),
+            ("trial:1", json!({"at": r.clock.get(), "steps": [{"kind": "one", "orders": [{"hash": "0xTRIAL"}]}]})),
+        ] {
+            let hash = if key.starts_with("test") { "0xtest" } else { "0xtrial" };
+            r.me.borrow_mut().store.put(key, &kept);
+            let row = json!({"id": key, "status": "OPEN", "amount": "1", "amountFilled": "0", "order": {"hash": hash}});
+            r.api.orders.borrow_mut().insert(hash.into(), row.as_object().cloned().unwrap());
+        }
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("✅ 挂单：Predict 上这个账户有 3 张，都在这边的记录里"), "{text}");
+        for hash in ["0xtest", "0xtrial"] {
+            r.api.orders.borrow_mut().remove(hash);
+        }
         let other = json!({"id": "id77", "status": "OPEN", "amount": "1", "amountFilled": "0", "order": {"hash": "0xsomeoneelse"}});
         r.api.orders.borrow_mut().insert("0xsomeoneelse".into(), other.as_object().cloned().unwrap());
         let text = control::self_check(&r.me).await;

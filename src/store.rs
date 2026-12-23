@@ -503,6 +503,7 @@ mod tests {
         }
         let failed = std::time::Instant::now();
         while failed.elapsed().as_millis() < 900 {
+            assert!(!s.flush(0.0), "said to be written {:?} after it failed", failed.elapsed());
             assert!(s.error().contains("disk full"), "said to be well {:?} after it failed", failed.elapsed());
             std::thread::sleep(Duration::from_micros(200));
         }

@@ -1013,7 +1013,7 @@ pub async fn run(me: Me) {
         super::watch::mind(&me, &mut side);
         super::watch::back_up(&me);
         super::watch::mind_claims(&me);
-        super::journal::empty_journal(&me);
+        me.borrow_mut().empty_journal();
         rest(&me).await;
     }
     me.borrow_mut().running = false;

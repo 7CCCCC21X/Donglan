@@ -229,10 +229,13 @@ fn a_holiday_added_from_the_bot_is_in_force_at_once_and_one_taken_out_is_asked_f
         assert_eq!(shut(&r), 5);
         let last = r.me.borrow().cal_last;
         assert_eq!(last, Some(Date::ymd(2027, 12, 24)));
-        // that Wednesday closed early: its evening's windows let go in the very command
+        // that Wednesday closed early: its evening's windows let go in the very command, and said
+        let tg = listening(&r);
         let said = say(&r, "/set", "CME_EARLY_DAYS 2026-11-18,2028-01-17").await;
         assert!(said.contains("✅") && said.contains("2026-11-18"), "{said}");
         assert_eq!((shut(&r), r.me.borrow().cal_last), (0, Some(Date::ymd(2028, 1, 17))));
+        let told = taken(&tg);
+        assert!(told.iter().any(|(text, _)| text.starts_with("📅 规则吃单：11-19 06:00–07:00（黄金休市 4 档")), "{told:?}");
         // what the built-in list has is still in it
         assert!(crate::clock::calendar().cme_closed.contains(&Date::ymd(2026, 12, 25)));
         // kept over a restart
@@ -245,6 +248,16 @@ fn a_holiday_added_from_the_bot_is_in_force_at_once_and_one_taken_out_is_asked_f
         assert!(loosens.join("；").contains("不再当 CME") && loosens.join("；").contains("2026-11-18"), "{loosens:?}");
         say(&again, "/set", "CME_EARLY_DAYS off").await;
         assert_eq!((shut(&again), again.me.borrow().cal_last), (5, last));
+        // the settings file's own: in force from the start, whatever else is saved over the file
+        let given = [NIGHT[0], NIGHT[1], ("CME_EARLY_DAYS", "2026-11-18")];
+        let own = rig(start() - 5 * 3_600_000, &given);
+        turn(&own).await;
+        assert_eq!(shut(&own), 0);
+        say(&own, "/set", "RULE_GOLD_SHARES 20").await;
+        assert_eq!(crate::console::current(&own.me.borrow().settings, 0.0)["RULE_GOLD_SHARES"], "20");
+        assert_eq!(shut(&own), 0);
+        turn(&again).await; // (the calendar is the process's own: this one's again)
+        say(&again, "/set", "CME_EARLY_DAYS off").await;
         // a day that is none refused, and nothing of it kept
         let said = say(&again, "/set", "CME_CLOSED_DAYS 2026-13-01").await;
         assert!(said.contains("❌") && said.contains("CME_CLOSED_DAYS"), "{said}");

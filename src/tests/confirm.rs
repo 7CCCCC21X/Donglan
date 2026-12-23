@@ -325,6 +325,13 @@ fn a_change_through_the_bot_is_told_once_and_a_page_s_to_every_chat() {
         assert_eq!(sent.iter().filter(|(chat, _)| *chat == 42).count(), 1, "the bot's reply alone: {sent:?}");
         assert!(sent.iter().any(|(chat, text)| *chat == -100 && text.contains("设置已改（机器人）")), "{sent:?}");
         fake.calls.borrow_mut().clear();
+        tg.on_update(&typed("/reset RULE_GOLD_SHARES"));
+        settle_tasks().await;
+        tg.drain(2.0).await;
+        let sent = told(&fake);
+        assert_eq!(sent.iter().filter(|(chat, _)| *chat == 42).count(), 1, "the bot's reply alone: {sent:?}");
+        assert!(sent.iter().any(|(chat, text)| *chat == -100 && text.contains("恢复成设置文件的值（机器人）")), "{sent:?}");
+        fake.calls.borrow_mut().clear();
         let mut values = serde_json::Map::new();
         values.insert("RULE_GOLD_SHARES".into(), json!("10"));
         assert!(matches!(control::save_settings(&r.me, &values, control::By::Page).await, control::SaveResult::Done(_)));
