@@ -386,37 +386,33 @@ fn write_rows(conn: &mut rusqlite::Connection, rows: &IndexMap<String, Option<St
 /// false until it is (a full disk: the taker then sends no order, as nothing could find it after a restart), and error says why
 /// meanwhile.
 fn write_loop(path: &str, shared: Arc<Shared>) {
-    let say = |text: String| *held(&shared.error) = text;
     let mut conn: Option<rusqlite::Connection> = None;
     let mut rows = IndexMap::new();
     let (mut upto, mut attempt) = (0u64, 0u32);
     loop {
         let result = match conn.as_mut() {
-            Some(c) if rows.is_empty() => {
-                if !take_waiting(&shared, &mut rows, &mut upto, true) {
+            None => connect(path).map(|c| conn = Some(c)),
+            Some(c) => {
+                if rows.is_empty() && !take_waiting(&shared, &mut rows, &mut upto, true) {
                     return;
                 }
-                write_rows(c, &rows)
+                write_rows(c, &rows).map(|()| rows.clear())
             }
-            Some(c) => write_rows(c, &rows),
-            // (connected at last: no longer a failure — with nothing written meanwhile, nothing else would clear it)
-            None => connect(path).map(|c| conn = Some(c)),
         };
         match result {
+            // (connected anew, what the failed write held still to be written: a failure until it is)
+            Ok(()) if !rows.is_empty() => {}
             Ok(()) => {
-                say(String::new());
                 attempt = 0;
-                if upto > *held(&shared.written) {
-                    rows.clear();
-                    *held(&shared.written) = upto;
-                    shared.done.notify_all();
-                }
+                held(&shared.error).clear();
+                *held(&shared.written) = upto;
+                shared.done.notify_all();
             }
             Err(e) => {
                 attempt += 1;
                 let text = format!("数据库写入失败：{e}");
                 crate::error!("{text}（第 {attempt} 次，稍后再试）");
-                say(text);
+                *held(&shared.error) = text;
                 std::thread::sleep(Duration::from_secs_f64((0.5 * attempt as f64).min(30.0)));
                 // (what was saved meanwhile goes with it, over the older; a new connection at the next try)
                 if !take_waiting(&shared, &mut rows, &mut upto, false) {
@@ -487,6 +483,36 @@ mod tests {
         drop(s);
         writer.join().unwrap();
         assert_eq!((read("rule:x"), *held(&shared.written)), (Some(json!({"n": -1})), 20_005));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_write_is_a_failure_until_its_rows_are_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("ruletaker-refused-{}", std::process::id()));
+        let path = dir.join("t.sqlite3").to_string_lossy().to_string();
+        let mut s = Store::open(&path).unwrap();
+        s.put("rule:old", &json!({"n": 1}));
+        assert!(s.flush(10.0) && s.error().is_empty());
+        // every write refused — the writer connects anew half a second on, and is refused again
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("CREATE TRIGGER no BEFORE INSERT ON kv BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+        s.put("rule:x", &json!({"n": 2}));
+        let from = std::time::Instant::now();
+        while s.error().is_empty() && from.elapsed().as_secs() < 5 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let failed = std::time::Instant::now();
+        while failed.elapsed().as_millis() < 900 {
+            assert!(s.error().contains("disk full"), "said to be well {:?} after it failed", failed.elapsed());
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        s.put("rule:y", &json!({"n": 3}));
+        assert!(!s.flush(0.0), "said to be written");
+        assert_eq!(peek(&path, "rule:x").unwrap(), None);
+        // the disk takes them again: all that waited, and only then
+        other.execute_batch("DROP TRIGGER no").unwrap();
+        assert!(s.flush(10.0) && s.error().is_empty());
+        assert_eq!((peek(&path, "rule:x").unwrap(), peek(&path, "rule:y").unwrap()), (Some(json!({"n": 2})), Some(json!({"n": 3}))));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
