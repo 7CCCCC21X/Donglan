@@ -1400,6 +1400,20 @@ mod tests {
             assert_eq!(asks(), 4, "asked for a market nobody wants: {:?}", heard.borrow());
             s.stop();
             task.await.unwrap();
+            // twice as long each time, but never longer than a minute — ten seconds with a busy stretch near
+            let s = BookStream::new("k", 1);
+            s.answers.set(true);
+            let wait = |lost: u32, hurry: bool| {
+                s.hurry.set(hurry);
+                let asked = Asked { method: "subscribe", mid: "m".into(), at: 100.0, lost };
+                s.conns[0].pending.borrow_mut().insert(1, asked);
+                s.unanswered(0).map(|(at, id)| (at - 100.0, id))
+            };
+            let waits: Vec<_> = [(0, false), (1, false), (3, false), (4, false), (40, false), (0, true), (1, true), (2, true)]
+                .iter()
+                .map(|(lost, hurry)| wait(*lost, *hurry))
+                .collect();
+            assert_eq!(waits, [5.0, 10.0, 40.0, 60.0, 60.0, 5.0, 10.0, 10.0].map(|s| Some((s, 1))));
             // no request ever answered: nothing to measure a lost one by — left as it is
             let (port, heard) = serve(|_, _, _| false).await;
             let (s, task) = watch(port);

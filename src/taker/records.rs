@@ -337,7 +337,10 @@ mod tests {
         let of = |mode: &str| Counts { mode: mode.into(), orders: [order("a", false), order("b", false), order("c", true)].iter().filter_map(Counted::of).collect() };
         let named = |c: &Counts, out: Option<&str>| c.real(out).map(|o| o.hash.clone()).collect::<String>();
         let real = of("on");
-        assert_eq!((named(&real, None), named(&real, Some("")), named(&real, Some("a"))), ("ab".into(), "ab".into(), "b".into()));
+        assert_eq!((named(&real, None), named(&real, Some("a"))), ("ab".into(), "b".into()));
+        // (no hash to leave out: none is — not even one whose own was lost)
+        let lost = Counts { mode: "on".into(), orders: Counted::of(&order("", false)).into_iter().collect() };
+        assert_eq!((named(&real, Some("")), lost.real(Some("")).count()), ("ab".into(), 1));
         assert_eq!(named(&of("paper"), None), "");
     }
 }

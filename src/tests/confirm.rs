@@ -537,6 +537,8 @@ fn a_command_that_only_stops_is_run_however_late_it_comes() {
             tg.on_update(&of(9));
             settle_tasks().await;
             assert_eq!(stopped(&r), (false, "on".to_string()), "{text}");
+            tg.drain(1.0).await;
+            assert!(!started || fake.calls.borrow().is_empty(), "a stranger's word from before the start answered");
             tg.on_update(&of(42));
             settle_tasks().await;
             tg.drain(1.0).await;

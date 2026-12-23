@@ -289,6 +289,9 @@ fn a_stock_window_s_book_not_read_at_once_is_read_again_within_its_one_look() {
         // is not spent on waiting for that one
         let r = stock_batch(&["AVGO"], &[]).await;
         stock_up(&r, "AVGO");
+        crate::sync::sleep(0.01).await;
+        r.stream.books.borrow_mut().remove(&mid); // (what the reads since it was found brought)
+        assert!(r.stream.book(&mid).is_none() && r.stream.held(&mid).is_none());
         r.me.borrow_mut().fast = true;
         window(&r, &stock_key("AVGO")).borrow_mut().rest_at = Some(mono() - 5.0);
         r.api.books.borrow_mut().insert(mid.clone(), book(&[("0.52", "40")], &[]));
