@@ -417,7 +417,16 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["0", "100", "150", "300"]),
                     "份",
                     "每场份数平分",
-                    "每张预发单买多少份（不超过每场份数）。设了以后，几张在路上的同时碰上一笔大卖单时，一场最多可能买到“这个数 × 最多几张在路上”；看到卖单后发的单还是按每场份数",
+                    "每张预发单买多少份（不超过每场份数）。设了以后，几张在路上的同时碰上一笔大卖单，一场会买超每场份数：最多超多少看下一项；看到卖单后发的单还是按每场份数",
+                ),
+                f(
+                    "RULE_PRESEND_OVER_SHARES",
+                    "一场最多超买多少份",
+                    "number",
+                    json!(["0", "50", "100", "150"]),
+                    "份",
+                    "不超买",
+                    "只在设了“每张买多少份”时有用：在路上的预发单（按全部成交算）加上已买到的，最多比每场份数多这么多份。留空 = 和每场份数一样多（一场最多 2 倍）；0 = 一份都不超。同时在路上的张数 =（每场份数＋这个数）÷ 每张份数：想发得密，就把每张份数改小",
                 ),
                 f(
                     "RULE_PRESEND_TAIL_S",
@@ -536,6 +545,96 @@ fn num(v: f64) -> String {
 
 pub fn field(key: &str) -> Option<Field> {
     groups().into_iter().flat_map(|(_, fs)| fs).find(|f| f.key == key)
+}
+
+/// Whether the service reads a setting of this name at all: the control page's, or the settings file's alone.
+pub fn known(name: &str) -> bool {
+    crate::config::FILE_SETTINGS.contains(&name) || field(name).is_some()
+}
+
+/// The known name nearest a misspelt one — a third of its letters off at the most —, None: none is near.
+pub fn nearest(name: &str) -> Option<&'static str> {
+    // (Levenshtein's distance: letters put in, left out or changed)
+    let distance = |a: &str, b: &str| {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.iter().enumerate() {
+            let mut above_left = std::mem::replace(&mut row[0], i + 1);
+            for (j, y) in b.iter().enumerate() {
+                let best = (above_left + usize::from(x != y)).min(row[j] + 1).min(row[j + 1] + 1);
+                above_left = std::mem::replace(&mut row[j + 1], best);
+            }
+        }
+        row[b.len()]
+    };
+    let name = name.to_uppercase();
+    let fields = groups().into_iter().flat_map(|(_, fs)| fs).map(|f| f.key);
+    let (off, best) = crate::config::FILE_SETTINGS.into_iter().chain(fields).map(|k| (distance(&name, k), k)).min()?;
+    (off <= name.len() / 3).then_some(best)
+}
+
+/// A misspelt name in words: what it is not, and what it may have been meant to be.
+pub fn unknown_text(name: &str) -> String {
+    match nearest(name) {
+        Some(near) => format!("没有 {name} 这个设置（是不是 {near}？）"),
+        None => format!("没有 {name} 这个设置（全部设置见 ruletaker.env.example 和 README）"),
+    }
+}
+
+/// What a settings file's values come to once the service has laid the control page's and the bot's over them (``saved``;
+/// ``saved_mode``: the mode they switched to): a line for each name in the file the service does not know, and for each value
+/// another one stands over — of ``only`` one setting, or of all. The bool: whether anything asked for is not in force.
+pub fn file_report(file: &Env, saved: &Saved, saved_mode: &str, only: Option<&str>) -> (bool, Vec<String>) {
+    let asked = |name: &str| only.is_none_or(|o| o == name);
+    let mut lines = vec![];
+    // (the names of this service's settings alone: whatever else a file holds is not its business)
+    let ours = ["RULE_", "PREDICT_", "TELEGRAM_", "STATUS_", "BINANCE_", "CME_", "BSC_", "LIVE_", "STATE_", "LOG_"];
+    let mut names: Vec<&String> = file.keys().filter(|n| ours.iter().any(|p| n.starts_with(p))).collect();
+    names.sort();
+    for name in names {
+        if asked(name) && !known(name) {
+            lines.push(format!("⚠️ {}：写了也不起作用", unknown_text(name)));
+        }
+    }
+    let file_mode = file.get("RULE_TAKER").map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).unwrap_or("off".into());
+    let mode = if crate::taker::mode_rank(saved_mode) < crate::taker::mode_rank(&file_mode) && !saved_mode.is_empty() {
+        saved_mode.to_string()
+    } else {
+        file_mode.clone()
+    };
+    if asked("RULE_TAKER") && mode != file_mode {
+        lines.push(format!(
+            "⚠️ RULE_TAKER：设置文件写的是 {file_mode}，实际是 {mode}（机器人或网页调过模式）；要恢复，给机器人发 /mode {file_mode}"
+        ));
+    }
+    let base: Env = file.iter().filter(|(k, _)| k.starts_with("RULE_") && *k != "RULE_TAKER").map(|(k, v)| (k.clone(), v.clone())).collect();
+    if let (Ok((settings, cap, kept, _)), Ok((own, own_cap))) = (settle_saved(&base, saved, &mode), build(&base, &Saved::new(), &mode)) {
+        let (now, alone) = (current(&settings, cap), current(&own, own_cap));
+        for key in kept.keys().filter(|k| asked(k)) {
+            let (Some(is), Some(was)) = (now.get(key), alone.get(key)) else { continue };
+            if is != was {
+                let say = |v: &String| if v.is_empty() { "（空）".to_string() } else { v.clone() };
+                lines.push(format!(
+                    "⚠️ {}（{key}）：设置文件的值是 {}，实际用的是 {}（机器人或网页存过，它优先）；要用文件的值，给机器人发 /reset {key}",
+                    label(key),
+                    say(was),
+                    say(is)
+                ));
+            }
+        }
+    }
+    (!lines.is_empty(), lines)
+}
+
+/// A saved value as a receipt says it: what it means at 0 where that is not plain, and what was in force before.
+pub fn receipt(key: &str, new: &str, old: Option<&String>) -> String {
+    let zero = field(key).map(|f| f.zero).filter(|z| !z.is_empty() && new == "0").map(|z| format!("（{z}）")).unwrap_or_default();
+    let say = |v: &str| if v.is_empty() { "（空）".to_string() } else { v.to_string() };
+    let before = match old {
+        Some(old) if old != new => format!("（原来 {}）", say(old)),
+        _ => String::new(),
+    };
+    format!("{}＝{}{zero}{before}", label(key), say(new))
 }
 
 pub fn label(key: &str) -> String {
@@ -664,6 +763,7 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_PRESEND_UNTIL_S".into(), num(p.until_s));
     out.insert("RULE_PRESEND_PART".into(), p.part.to_string());
     out.insert("RULE_PRESEND_SHARES".into(), p.shares.to_string());
+    out.insert("RULE_PRESEND_OVER_SHARES".into(), p.over.map(|n| n.to_string()).unwrap_or_default());
     out.insert("RULE_PRESEND_TAIL_S".into(), num(p.tail_s));
     out.insert("RULE_PRESEND_TAIL_MS".into(), num(p.tail_ms));
     out.insert("RULE_PRESEND_TAIL_SHARES".into(), p.tail_shares.to_string());
@@ -721,6 +821,7 @@ mod tests {
             ("RULE_PRESEND_UNTIL_S", "12"),
             ("RULE_PRESEND_PART", "10"),
             ("RULE_PRESEND_SHARES", "150"),
+            ("RULE_PRESEND_OVER_SHARES", "100"),
             ("RULE_PRESEND_TAIL_S", "60"),
             ("RULE_PRESEND_TAIL_MS", "150"),
             ("RULE_PRESEND_TAIL_SHARES", "300"),

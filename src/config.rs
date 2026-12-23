@@ -62,6 +62,51 @@ pub const RULE_LIVE_KEYS: [(&str, &str); 4] = [
 ];
 pub const RULE_FAST_DEFAULT: &str = "01:00-07:00";
 
+/// The settings read from the settings file alone; the control page's (console::groups) are the others: every name the
+/// service knows (console::known) — one it does not is a slip of the pen that would change nothing.
+pub const FILE_SETTINGS: [&str; 40] = [
+    "ADMIN_USER_ID",
+    "BINANCE_BASE_URL",
+    "BINANCE_WS_URL",
+    "BSC_RPC_URL",
+    "CME_CLOSED_DAYS",
+    "CME_EARLY_DAYS",
+    "LIVE_TRADING_ALLOWED",
+    "LOG_LEVEL",
+    "PREDICT_ACCOUNT",
+    "PREDICT_API_KEY",
+    "PREDICT_CHAIN_ID",
+    "PREDICT_FEE_BPS",
+    "PREDICT_PRIVATE_KEY",
+    "PREDICT_RATE_PER_MIN",
+    "RULE_API_KEY",
+    "RULE_API_KEY_2",
+    "RULE_API_KEY_3",
+    "RULE_API_KEY_4",
+    "RULE_API_KEY_5",
+    "RULE_API_KEY_6",
+    "RULE_API_KEY_7",
+    "RULE_API_KEY_8",
+    "RULE_API_KEY_9",
+    "RULE_NOTIFY",
+    "RULE_RECORD",
+    "RULE_RECORD_DAYS",
+    "RULE_REGION",
+    "RULE_SHARES",
+    "RULE_SNIPE_MS",
+    "RULE_TAKER",
+    "RULE_VERIFY_MS",
+    "RULE_WS_CONNECTIONS",
+    "STATE_DB",
+    "STATUS_HOST",
+    "STATUS_KEY",
+    "STATUS_PORT",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+    "TELEGRAM_COMMANDS",
+    "TELEGRAM_COMMAND_TOKEN",
+];
+
 pub fn default_cents(key: &str) -> i64 {
     RULE_DEFAULT_CENTS.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(0)
 }
@@ -206,9 +251,12 @@ pub struct Presend {
     /// never come to more than the rule's shares — with RULE_PRESEND_SHARES set, the most on their way at once
     pub part: i64,
     /// RULE_PRESEND_SHARES: each pre-sent order's own shares (0: RULE_PRESEND_PART's part of the rule's, as above) — never more
-    /// than the rule's shares, RULE_PRESEND_PART of them on their way at once: a window may come to RULE_PRESEND_PART times them
-    /// when that many meet one offer; its own order (an offer seen) keeps to the rule's shares
+    /// than the rule's shares, RULE_PRESEND_PART of them on their way at once at the most: several meeting one offer buy more
+    /// than the rule's shares, RULE_PRESEND_OVER_SHARES more at the most; its own order (an offer seen) keeps to the rule's
     pub shares: i64,
+    /// RULE_PRESEND_OVER_SHARES: how many shares past the rule's a window's pre-sent orders may come to, those on their way
+    /// counted whole — with RULE_PRESEND_SHARES alone, the others never pass them. None (not set): as many again as the rule's
+    pub over: Option<i64>,
     /// RULE_PRESEND_TAIL_S: past RULE_PRESEND_UNTIL_S the pre-sent orders go on, sparser, until this many seconds after the
     /// makers' moment (0 = they end at RULE_PRESEND_UNTIL_S): a maker late that day still meets an order waiting out its bump
     pub tail_s: f64,
@@ -220,7 +268,7 @@ pub struct Presend {
 
 impl Default for Presend {
     fn default() -> Presend {
-        Presend { ms: 0.0, from_s: 1.5, until_s: 10.5, part: 5, shares: 0, tail_s: 0.0, tail_ms: 200.0, tail_shares: 0 }
+        Presend { ms: 0.0, from_s: 1.5, until_s: 10.5, part: 5, shares: 0, over: None, tail_s: 0.0, tail_ms: 200.0, tail_shares: 0 }
     }
 }
 
@@ -324,6 +372,10 @@ impl Presend {
         }
         let part = bounded(e, "RULE_PRESEND_PART", 5.0, 1.0, PRESEND_PART_MAX as f64, true)? as i64;
         let shares = bounded(e, "RULE_PRESEND_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
+        let over = match get(e, "RULE_PRESEND_OVER_SHARES", "").trim() {
+            "" => None,
+            _ => Some(bounded(e, "RULE_PRESEND_OVER_SHARES", 0.0, 0.0, 100_000.0, true)? as i64),
+        };
         let tail_s = bounded(e, "RULE_PRESEND_TAIL_S", 0.0, 0.0, PRESEND_TAIL_MAX_S, false)?;
         if tail_s > 0.0 && tail_s <= until_s {
             return Err(format!(
@@ -334,7 +386,7 @@ impl Presend {
         }
         let tail_ms = bounded(e, "RULE_PRESEND_TAIL_MS", 200.0, 20.0, 5000.0, false)?;
         let tail_shares = bounded(e, "RULE_PRESEND_TAIL_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
-        Ok(Presend { ms, from_s, until_s, part, shares, tail_s, tail_ms, tail_shares })
+        Ok(Presend { ms, from_s, until_s, part, shares, over, tail_s, tail_ms, tail_shares })
     }
 }
 

@@ -369,6 +369,15 @@ fn redact_with(text: &str, urls: bool) -> String {
 }
 
 /// An error's text for logs and messages: Telegram tokens and URLs taken out (a URL may carry a key), cut to 280 characters.
+/// The version, with the commit it was built from where the build was told one (RULETAKER_BUILD: rt.sh update leaves it on
+/// the VM) — "3.0.0+0d5848e".
+pub fn version() -> String {
+    match option_env!("RULETAKER_BUILD").map(str::trim).filter(|b| !b.is_empty()) {
+        Some(build) => format!("{}+{build}", env!("CARGO_PKG_VERSION")),
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
 pub fn clean_error(text: impl fmt::Display) -> String {
     let text = text.to_string();
     let text = if may_hold_secret(&text) { redact(&text) } else { text };

@@ -1,12 +1,13 @@
 //! 规则吃单 · 独立服务（Rust 版）。
 //!
-//!   ruletaker [run | latency | check | plan] [--env FILE] [--no-order-probe]
+//!   ruletaker [run | latency | check | plan | settings [NAME]] [--env FILE] [--no-order-probe]
 //!
 //!   run       the service (the default): the rule taker, its Telegram notifications and its status page
 //!   latency   read-only: how far Predict is from this machine (compare regions before moving; no order is sent)
 //!   check     read-only: the settings, the sign-in, the Predict account, the balance, the allowances, and whether Predict's
 //!             order endpoint answers this region (an empty order body: refused as invalid, never placed)
 //!   plan      no network: the rules' windows of the next two days in Beijing and New York time
+//!   settings  no network: the settings file's values that are not the ones in force, and its names the service does not know
 pub mod cards;
 pub mod clock;
 pub mod config;
@@ -35,9 +36,7 @@ use config::{Config, Env, load_env_file};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use util::{bj, clean_error, mono, now_ms};
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use util::{bj, clean_error, mono, now_ms, version};
 
 pub fn load_env(env_file: Option<&str>) -> Env {
     let mut env: Env = std::env::vars().collect();
@@ -81,12 +80,75 @@ fn make_telegram(config: &Config) -> Rc<telegram::Telegram> {
     ))
 }
 
+/// How long a start waits for the state database's lock (s): the service before this one may still be writing its records.
+const LOCK_WAIT_S: f64 = 10.0;
+/// A start that fails is told on Telegram once, then this far apart while it goes on for the same reason (ms).
+pub const START_TOLD_MS: i64 = 30 * 60_000;
+
+async fn hold_state(path: &str, wait_s: f64) -> Result<store::Lock, String> {
+    let until = mono() + wait_s;
+    loop {
+        match store::lock(path)? {
+            Some(lock) => return Ok(lock),
+            None if mono() >= until => {
+                return Err(format!("另一个规则吃单服务正在用同一个数据库（{path}）：这一个不启动，免得两个服务各下一遍单"));
+            }
+            None => sync::sleep(0.5).await,
+        }
+    }
+}
+
+/// The note a failed start leaves beside the state database: when it was told, and why it failed.
+fn start_note(state_db: &str) -> String {
+    format!("{state_db}.startfail")
+}
+
+/// Whether a failed start's reason was told already: the note says the same, less than START_TOLD_MS ago.
+pub fn start_told(note: &str, why: &str, now: i64) -> bool {
+    let (at, said) = note.split_once('\n').unwrap_or((note, ""));
+    at.trim().parse::<i64>().is_ok_and(|at| (0..START_TOLD_MS).contains(&(now - at))) && said == why
+}
+
+/// The settings a failed start is told with when the whole do not parse: Telegram's own, and where the state is.
+pub fn notice_config(env: &Env, stored: &config::Stored) -> Option<Config> {
+    let own = |name: &str| name.starts_with("TELEGRAM_") || matches!(name, "ADMIN_USER_ID" | "STATE_DB");
+    let env: Env = env.iter().filter(|(k, _)| own(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let secrets = stored.secrets.iter().filter(|(k, _)| own(k)).cloned().collect();
+    Config::load(&env, &config::Stored { store: stored.store, key: String::new(), secrets }).ok()
+}
+
+/// A start that failed: in the log, and on Telegram (systemd starts the service again every few seconds: start_told()).
+async fn start_failed(config: &Config, why: &str) {
+    error!("启动失败：{why}");
+    let (note, why) = (start_note(&config.state_db), clean_error(why));
+    if start_told(&std::fs::read_to_string(&note).unwrap_or_default(), &why, now_ms()) {
+        return;
+    }
+    let telegram = make_telegram(config);
+    telegram.alarm(&format!(
+        "❌ 规则吃单没启动：{why}。服务每隔几秒自己重试，修好之前不下单（看日志：bash deploy/gcp/rt.sh logs）"
+    ));
+    telegram.stop(); // (one round of tries: the next start tries again)
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), telegram.drain(15.0)).await;
+    if telegram.sent.get() > 0 {
+        let _ = std::fs::write(&note, format!("{}\n{why}", now_ms()));
+    }
+}
+
 async fn run_service(config: Config, env: Env) -> i32 {
-    info!("规则吃单 {VERSION}（Rust）启动｜{}", config.secrets_line());
+    info!("规则吃单 {}（Rust）启动｜{}", version(), config.secrets_line());
+    // (held until the process ends)
+    let _lock = match hold_state(&config.state_db, LOCK_WAIT_S).await {
+        Ok(lock) => lock,
+        Err(e) => {
+            start_failed(&config, &e).await;
+            return 2;
+        }
+    };
     let store = match store::Store::open(&config.state_db) {
         Ok(s) => s,
         Err(e) => {
-            error!("{e}");
+            start_failed(&config, &e).await;
             return 2;
         }
     };
@@ -105,6 +167,7 @@ async fn run_service(config: Config, env: Env) -> i32 {
     let telegram = make_telegram(&config);
     let base_env: Env = env.iter().filter(|(k, _)| k.starts_with("RULE_")).map(|(k, v)| (k.clone(), v.clone())).collect();
     let (host, port, key) = (config.status_host.clone(), config.status_port, config.status_key.clone());
+    let told_by = config.clone();
     let made = taker::Taker::new(taker::Parts {
         config,
         store,
@@ -120,10 +183,11 @@ async fn run_service(config: Config, env: Env) -> i32 {
     let me = match made {
         Ok(t) => taker::install(t),
         Err(e) => {
-            error!("启动失败：{e}");
+            start_failed(&told_by, &e).await;
             return 2;
         }
     };
+    let _ = std::fs::remove_file(start_note(&told_by.state_db));
     me.borrow_mut().region = region.clone();
     {
         let me2 = me.clone();
@@ -171,7 +235,8 @@ async fn run_service(config: Config, env: Env) -> i32 {
             }
             let text = me.borrow().mode_text();
             telegram.send(&format!(
-                "🚀 规则吃单 {VERSION}（Rust）已启动（{}）：{text}",
+                "🚀 规则吃单 {}（Rust）已启动（{}）：{text}",
+                version(),
                 if region.is_empty() { "未知区域" } else { &region }
             ));
         });
@@ -285,8 +350,9 @@ pub(crate) async fn probe(config: Config, rounds: usize, base: &str, ws_url: &st
         if config.api_key.is_empty() { vec![] } else { vec![("x-api-key", config.api_key.as_str())] };
     let zone = if config.region.is_empty() { gce_zone().await } else { config.region.clone() };
     say.line(format!(
-        "Predict 网络延迟探测（只读，不下单）｜区域 {}｜版本 {VERSION}（Rust）{}",
+        "Predict 网络延迟探测（只读，不下单）｜区域 {}｜版本 {}（Rust）{}",
         if zone.is_empty() { "未知" } else { &zone },
+        version(),
         if config.api_key.is_empty() { "｜没有设置 API Key：可能被拒绝" } else { "" }
     ));
     say.line("（约 1 分钟，其间占这把 Key 每分钟额度的四分之一左右：别在抢单时段跑）");
@@ -624,7 +690,7 @@ async fn index_delays(url: &str, seconds: f64) -> Result<Vec<f64>, String> {
 }
 
 async fn check(config: Config, probe_order: bool) -> i32 {
-    println!("规则吃单 {VERSION}（Rust）自检（只读）");
+    println!("规则吃单 {}（Rust）自检（只读）", version());
     println!("{}", config.secrets_line());
     let s = &config.rules;
     println!(
@@ -764,6 +830,10 @@ fn plan(config: &Config, days: i64) -> i32 {
             if shown.is_empty() { "没有".into() } else { shown.join("、") }
         );
     }
+    let holiday = rules::holiday_text(&rules::holiday_evenings(s, now, now + days * 86_400_000));
+    if !holiday.is_empty() {
+        println!("📅 CME 节假日的晚上，不买：{holiday}");
+    }
     0
 }
 
@@ -791,7 +861,7 @@ pub fn rest_verdict(poll_s: f64, rest_ages: &[f64], lags: &[f64], n_rest: usize,
 }
 
 fn usage() -> &'static str {
-    "用法：ruletaker [run | latency | check | plan | key | replay] [--env 文件] [--no-order-probe] [--stdin]\n\
+    "用法：ruletaker [run | latency | check | plan | key | replay | settings] [--env 文件] [--no-order-probe] [--stdin]\n\
      \x20 run      运行服务（默认）\n\
      \x20 latency  只读：量这台机器到 Predict 的网络延迟\n\
      \x20 check    只读：设置、登录、账户、余额、授权、下单接口是否对这个区域开放\n\
@@ -800,6 +870,8 @@ fn usage() -> &'static str {
      \x20          给了 --env 且设了 PREDICT_ACCOUNT，再在链上核对它是不是这个 Predict 账户的控制钥匙\n\
      \x20 replay   不联网：录下的盘口——不写场次列出所有录制；写场次（例：replay 12-04 06:45 黄金）打印那一场对手挂单时刻\n\
      \x20          前后的时间线；--at 时:分[:秒] 改看那个时刻前后，--all 整场，--raw 原始记录\n\
+     \x20 settings 不联网：设置文件里的值有没有真的生效——哪些名字服务不认识、哪些被机器人或网页存过的值盖住；\n\
+     \x20          后面写一个设置名就只看它（没有这个设置退出码 4，它没生效退出码 3）\n\
      \x20 --env    环境变量文件（默认 /etc/ruletaker/ruletaker.env 或 ./.env；key 只在给了时才读）"
 }
 
@@ -902,7 +974,9 @@ pub fn read_args(args: impl IntoIterator<Item = String>) -> Asked {
             "--env" => cli.env_file = args.next(),
             other if other.starts_with("--env=") => cli.env_file = Some(other["--env=".len()..].to_string()),
             _ if cli.command == "replay" => cli.words.push(arg),
-            "run" | "latency" | "check" | "plan" | "key" | "replay" => cli.command = arg,
+            "run" | "latency" | "check" | "plan" | "key" | "replay" | "settings" => cli.command = arg,
+            // (``settings``' one word: the setting asked of)
+            _ if cli.command == "settings" && cli.words.is_empty() && !arg.starts_with('-') => cli.words.push(arg),
             "--no-order-probe" => cli.probe = false,
             "--stdin" => cli.from_stdin = true,
             "-h" | "--help" => return Asked::Help,
@@ -921,6 +995,33 @@ pub fn replay_command(env: &Env, words: &[String]) -> (i32, String) {
     replay::run(record::folder_of(&db).as_deref(), words)
 }
 
+/// ``settings [NAME]``: whether the settings file's values are the ones in force (console::file_report) — no network, no key, the
+/// state database read beside the service. (exit code, what to print): 0 they are, 3 NAME's is not, 4 there is no such setting.
+pub fn settings_command(env_file: Option<&str>, env: &Env, words: &[String]) -> (i32, String) {
+    let only = words.first().map(|w| w.trim().to_uppercase());
+    if let Some(name) = only.as_deref().filter(|n| !console::known(n)) {
+        return (4, format!("❌ {}\n", console::unknown_text(name)));
+    }
+    // (the file's own lines: what the process environment adds — STATE_DB, systemd's names — is no slip of the pen in it)
+    let mut file = Env::new();
+    config::load_env_file(env_file.unwrap_or("/etc/ruletaker/ruletaker.env"), &mut file);
+    let db = env.get("STATE_DB").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let db = db.unwrap_or_else(|| "data/ruletaker.sqlite3".to_string());
+    let row = |key: &str| store::peek(&db, key);
+    let (saved, mode) = match (row(console::SAVED), row("control:mode")) {
+        (Ok(saved), Ok(mode)) => (saved, mode),
+        (Err(e), _) | (_, Err(e)) => return (1, format!("⚠️ 机器人和网页存过的设置没读到（{e}）：以 /status 显示的为准\n")),
+    };
+    let saved: console::Saved = saved
+        .and_then(|v| v.as_object().cloned())
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), util::py_str(v))).collect())
+        .unwrap_or_default();
+    let mode = mode.and_then(|m| m.as_str().map(String::from)).unwrap_or_default();
+    let (off, lines) = console::file_report(&file, &saved, &mode, only.as_deref());
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    (if off && only.is_some() { 3 } else { 0 }, text)
+}
+
 fn main() {
     let Cli { command, env_file, probe, from_stdin, words } = match read_args(std::env::args().skip(1)) {
         Asked::Go(cli) => cli,
@@ -929,7 +1030,7 @@ fn main() {
             return;
         }
         Asked::Version => {
-            println!("ruletaker {VERSION}");
+            println!("ruletaker {}", version());
             return;
         }
         Asked::Unknown(other) => {
@@ -945,6 +1046,11 @@ fn main() {
         let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
         std::process::exit(code);
     }
+    if command == "settings" {
+        let (code, text) = settings_command(env_file.as_deref(), &load_env(env_file.as_deref()), &words);
+        print!("{text}");
+        std::process::exit(code);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     let local = tokio::task::LocalSet::new();
     if command == "key" {
@@ -954,10 +1060,16 @@ fn main() {
     }
     let env = load_env(env_file.as_deref());
     // the private key kept encrypted on this machine, as systemd hands it to the service (none outside systemd)
-    let config = match config::Stored::from_systemd().and_then(|stored| Config::load(&env, &stored)) {
+    let stored = config::Stored::from_systemd();
+    let config = match stored.as_ref().map_err(String::clone).and_then(|stored| Config::load(&env, stored)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("设置有误：{e}");
+            if command == "run" {
+                if let Some(least) = notice_config(&env, &stored.unwrap_or_default()) {
+                    local.block_on(&runtime, start_failed(&least, &format!("设置有误：{e}")));
+                }
+            }
             std::process::exit(2);
         }
     };

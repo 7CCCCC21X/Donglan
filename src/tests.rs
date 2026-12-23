@@ -5143,6 +5143,8 @@ fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
         assert_eq!((p.tail_s, p.tail_ms, p.tail_shares), (0.0, 200.0, 0), "no sparse ones unless RULE_PRESEND_TAIL_S is set");
         let shares = |v: &str| Config::from_env(&env_of(&[("RULE_PRESEND_SHARES", v)])).unwrap().rules.presend.shares;
         assert_eq!((shares("300"), shares("100000")), (300, 100_000));
+        let over = |v: &str| Config::from_env(&env_of(&[("RULE_PRESEND_OVER_SHARES", v)])).unwrap().rules.presend.over;
+        assert_eq!((p.over, over(""), over(" "), over("0"), over("100000")), (None, None, None, Some(0), Some(100_000)));
         let tail = [("RULE_PRESEND_TAIL_S", "60"), ("RULE_PRESEND_TAIL_MS", "150.5"), ("RULE_PRESEND_TAIL_SHARES", "300")];
         let p = Config::from_env(&env_of(&tail)).unwrap().rules.presend;
         assert_eq!((p.tail_s, p.tail_ms, p.tail_shares), (60.0, 150.5, 300));
@@ -5170,6 +5172,9 @@ fn pre_sending_is_off_unless_set_and_its_settings_are_checked() {
             ("RULE_PRESEND_SHARES", "-1"),
             ("RULE_PRESEND_SHARES", "100001"),
             ("RULE_PRESEND_SHARES", "2.5"),
+            ("RULE_PRESEND_OVER_SHARES", "-1"),
+            ("RULE_PRESEND_OVER_SHARES", "100001"),
+            ("RULE_PRESEND_OVER_SHARES", "2.5"),
             ("RULE_PRESEND_TAIL_S", "10.5"), // (not past RULE_PRESEND_UNTIL_S: no sparse seconds in it)
             ("RULE_PRESEND_TAIL_S", "5"),
             ("RULE_PRESEND_TAIL_S", "901"),
@@ -5378,11 +5383,12 @@ fn pre_sent_orders_go_out_in_their_seconds_every_gap_and_never_past_the_rule_s_s
 }
 
 /// RULE_PRESEND_SHARES: each pre-sent order buys that many (the rule's 50 here — where a fifth of them each had five come to
-/// 50), RULE_PRESEND_PART of them on their way at once; the window's own order, an offer seen, still keeps to the rule's shares.
+/// 50), RULE_PRESEND_PART of them on their way at once where RULE_PRESEND_OVER_SHARES allows; the window's own order, an offer
+/// seen, still keeps to the rule's shares.
 #[test]
 fn pre_sent_orders_of_their_own_size_go_out_part_at_once_and_the_window_s_own_order_keeps_to_its_shares() {
     run(async {
-        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "50")]).await;
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "50"), ("RULE_PRESEND_OVER_SHARES", "200")]).await;
         presend_turn(&r).await;
         assert_eq!(r.created().len(), 1, "{}", r.word());
         assert_eq!(r.taker_amount(0), 50 * WEI);
@@ -5427,6 +5433,76 @@ fn pre_sent_orders_of_their_own_size_go_out_part_at_once_and_the_window_s_own_or
     });
 }
 
+/// RULE_PRESEND_OVER_SHARES: every pre-sent order on its way filled whole, a window never comes to more than that past the
+/// rule's shares — as many again when it is not set, none past them at 0 —, however many RULE_PRESEND_PART would let out
+/// (12-23 07:00: 300 + 300 + 86.8 bought for 300).
+#[test]
+fn a_window_s_pre_sent_orders_never_come_to_more_than_its_shares_and_the_overbuy_allowed() {
+    run(async {
+        // (each order's shares, what RULE_PRESEND_OVER_SHARES says, how many of ten go out, the most a window of 50 may come to)
+        for (each, over, out, most) in
+            [("50", None, 2, 100), ("50", Some("0"), 1, 50), ("50", Some("49"), 1, 99), ("50", Some("50"), 2, 100), ("20", Some("10"), 3, 60)]
+        {
+            let mut pairs = vec![("RULE_PRESEND_SHARES", each), ("RULE_PRESEND_PART", "10")];
+            pairs.extend(over.map(|n| ("RULE_PRESEND_OVER_SHARES", n)));
+            let r = presend_rig(2_000, &pairs).await;
+            for _ in 0..20 {
+                presend_turn(&r).await;
+                r.advance(50);
+            }
+            assert_eq!(r.created().len(), out, "{each} each, {over:?}: {}", r.word());
+            let slug = slug_of(start());
+            let on_the_way = r.me.borrow().record(&slug, Some("on")).map(held).unwrap();
+            assert!(on_the_way <= most as f64, "{on_the_way} of {most}");
+            let said = format!("在路上的预发单已到一场的上限（{most} 份：每场 50 份，最多再多 {} 份），等它们的结果", most - 50);
+            assert!(r.word().contains(&said), "{}", r.word());
+            // all of them met one large offer: that is what the window has bought, and nothing more goes out for it
+            {
+                let mut t = r.me.borrow_mut();
+                let key = crate::rules::rid(&slug, "on");
+                let hashes: Vec<String> = t.recs[&key].arr("orders").iter().map(|o| o.s("hash")).collect();
+                for hash in hashes {
+                    let o = t.order_mut(&key, &hash).unwrap();
+                    let shares = o.f("shares");
+                    o.insert("state".into(), json!("final"));
+                    o.insert("filled".into(), json!(shares));
+                }
+            }
+            r.advance(50);
+            presend_turn(&r).await;
+            assert_eq!(r.created().len(), out, "{}", r.word());
+            assert!(r.word().contains("这一场已买满 50 份"), "{}", r.word());
+        }
+        // the status: the most a window may come to, and the pace that leaves when it is well short of the one set
+        let text = |pairs: &[(&str, &str)]| {
+            let mut all = vec![("RULE_PRESEND_MS", "40"), ("RULE_PRESEND_PART", "10"), ("RULE_LEAD_MINUTES", "300")];
+            all.extend_from_slice(pairs);
+            let r = rig(start(), &all);
+            let t = r.me.borrow();
+            let pace = t.presend_pace_text();
+            assert_eq!(t.status().contains(&format!("\n⚠️ {pace}\n")), !pace.is_empty(), "{}", t.status());
+            format!("{}\n{pace}", t.presend_text())
+        };
+        let own = |more: &[(&'static str, &'static str)]| {
+            let mut all = vec![("RULE_GOLD_SHARES", "300"), ("RULE_OIL_SHARES", "200"), ("RULE_PRESEND_SHARES", "300")];
+            all.extend_from_slice(more);
+            text(&all)
+        };
+        let said = own(&[]);
+        assert!(said.contains("一场最多可能买到 黄金 600 份、原油 400 份，RULE_PRESEND_OVER_SHARES 没设＝最多到每场份数的 2 倍"), "{said}");
+        assert!(said.contains("同一时间只能有 2 张在路上，实际约每 140 ms 一张"), "{said}");
+        let said = own(&[("RULE_PRESEND_OVER_SHARES", "0")]);
+        assert!(said.contains("一场最多可能买到 黄金 300 份、原油 200 份，RULE_PRESEND_OVER_SHARES=0＝不超过每场份数"), "{said}");
+        assert!(said.contains("同一时间只能有 1 张在路上，实际约每 280 ms 一张"), "{said}");
+        let said = own(&[("RULE_PRESEND_OVER_SHARES", "50"), ("RULE_PRESEND_SHARES", "50"), ("RULE_OIL", "off")]);
+        assert!(said.contains("一场最多可能买到 350 份，RULE_PRESEND_OVER_SHARES=50＝最多比每场份数多 50 份"), "{said}");
+        assert!(!said.contains("张在路上，实际约每"), "seven at once keep the 40 ms: {said}");
+        // the last value a setting takes wins (the shares of each order: 50)
+        let said = text(&[("RULE_GOLD_SHARES", "50"), ("RULE_OIL_SHARES", "50")]);
+        assert!(said.contains("每张买规则份数的 1/10") && !said.contains("RULE_PRESEND_OVER_SHARES"), "{said}");
+    });
+}
+
 #[test]
 fn a_pre_sent_order_of_its_own_size_is_never_past_the_rule_s_shares_and_none_goes_out_once_they_are_bought() {
     let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_PRESEND_SHARES", "300"), ("RULE_LEAD_MINUTES", "300")]);
@@ -5437,9 +5513,11 @@ fn a_pre_sent_order_of_its_own_size_is_never_past_the_rule_s_shares_and_none_goe
         for (shares, limit, want) in [(1500, "0.65", "300"), (300, "0.65", "300"), (50, "0.58", "50"), (1, "0.58", "2")] {
             assert_eq!(t.presend_slice(shares, d(limit)), d(want), "{shares} at {limit}");
         }
-        // what the window's orders on their way and its fills may come to: five of them
-        assert_eq!(t.presend_ceiling(300, d("300")), d("1500"));
-        assert_eq!(t.presend_ceiling(50, d("50")), d("250"));
+        // what the window's orders on their way and its fills may come to: five of them, twice the rule's shares at the most
+        assert_eq!(t.presend_ceiling(300, d("300")), d("600"));
+        assert_eq!(t.presend_ceiling(1500, d("300")), d("1500"));
+        assert_eq!(t.presend_ceiling(50, d("50")), d("100"));
+        assert_eq!(t.presend_ceiling(300, d("20")), d("100"));
     }
     // without it: a fifth of the rule's shares each, the rule's shares in all
     let r = rig(start(), &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")]);
@@ -11168,9 +11246,9 @@ fn several_settings_in_one_message_are_checked_and_saved_together() {
         let said = control::command(&r.me, "/set", paste).await;
         assert!(said.starts_with("✅ 已保存 9 项：\n· "), "{said}");
         assert_eq!(said.lines().count(), 10, "{said}");
-        assert_eq!(said.lines().nth(1).unwrap(), "· 黄金：每场最多买多少份＝150", "{said}");
-        assert_eq!(said.lines().nth(2).unwrap(), "· 预发单：每张买多少份＝75", "{said}");
-        assert!(said.lines().nth(9).unwrap().ends_with("＝gold_hedge"), "{said}");
+        assert!(said.lines().nth(1).unwrap().starts_with("· 黄金：每场最多买多少份＝150（原来 "), "{said}");
+        assert_eq!(said.lines().nth(2).unwrap(), "· 预发单：每张买多少份＝75（原来 0）", "{said}");
+        assert!(said.lines().nth(9).unwrap().ends_with("＝gold_hedge（原来 off）"), "{said}");
         {
             let t = r.me.borrow();
             assert_eq!(t.saved_settings.len(), 9);
@@ -11184,7 +11262,7 @@ fn several_settings_in_one_message_are_checked_and_saved_together() {
         }
         // a line without "/set", blank lines, Windows' line ends, the bot's name: all the same
         let said = control::command(&r.me, "/set", "RULE_GOLD_SHARES 120\r\n\r\nrule_oil_shares 80\n/set@Rule_Bot RULE_PRESEND_SHARES 60").await;
-        assert!(said.starts_with("✅ 已保存 3 项") && said.contains("\n· 原油：每场最多买多少份＝80\n"), "{said}");
+        assert!(said.starts_with("✅ 已保存 3 项") && said.contains("\n· 原油：每场最多买多少份＝80（原来 "), "{said}");
         assert_eq!((r.me.borrow().settings.shares_of("oil"), r.me.borrow().settings.presend.shares), (80, 60));
         // one of them wrong: none changed — the others neither
         let before = r.me.borrow().saved_settings.clone();
@@ -11844,5 +11922,279 @@ fn the_last_trade_is_found_past_a_full_page_and_ties_go_to_the_last_made() {
         pages.set(0);
         assert_eq!(feed.last_trade("AVGOUSDT", cut - 20_000, &taker::stock::STOCK_TRADE_SPANS).await.unwrap(), None);
         assert_eq!(pages.get(), 3);
+    });
+}
+
+// ---- what a start holds, says and keeps: the lock, a failed start's notice, the settings' receipts --------------------------
+#[test]
+fn one_service_alone_holds_a_state_database() {
+    let dir = std::env::temp_dir().join(format!("ruletaker-lock-{}", std::process::id()));
+    let path = dir.join("state.sqlite3").to_string_lossy().to_string();
+    let first = crate::store::lock(&path).unwrap().expect("the first one");
+    // (another holding of the same file, as another process's would be: refused, nothing waited for)
+    assert!(crate::store::lock(&path).unwrap().is_none());
+    // another database is another service's
+    let other = dir.join("other.sqlite3").to_string_lossy().to_string();
+    assert!(crate::store::lock(&other).unwrap().is_some());
+    // the command line's reads and the store itself never ask for it
+    let mut s = Store::open(&path).unwrap();
+    s.put("control:mode", &json!("paper"));
+    assert!(s.flush(10.0));
+    assert_eq!(crate::store::peek(&path, "control:mode").unwrap(), Some(json!("paper")));
+    assert_eq!(crate::store::peek(&path, "nothing").unwrap(), None);
+    assert_eq!(crate::store::peek(&dir.join("none.sqlite3").to_string_lossy(), "x").unwrap(), None);
+    // let go: the next one takes it, whatever file was left behind
+    drop(first);
+    assert!(std::path::Path::new(&format!("{path}.lock")).exists());
+    assert!(crate::store::lock(&path).unwrap().is_some());
+    // in memory: nothing to share, nothing written
+    assert!(crate::store::lock(":memory:").unwrap().is_some() && crate::store::lock(":memory:").unwrap().is_some());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_second_service_does_not_start_and_says_why() {
+    run(async {
+        let dir = std::env::temp_dir().join(format!("ruletaker-second-{}", std::process::id()));
+        let path = dir.join("state.sqlite3").to_string_lossy().to_string();
+        let first = crate::hold_state(&path, 0.0).await.unwrap();
+        let why = crate::hold_state(&path, 0.0).await.err().unwrap();
+        assert!(why.contains("另一个规则吃单服务正在用同一个数据库") && why.contains(&path), "{why}");
+        // the one before still writing its records as this one starts: waited for
+        let free = async {
+            crate::sync::sleep(0.2).await;
+            drop(first);
+        };
+        let (_, held) = tokio::join!(free, crate::hold_state(&path, 5.0));
+        assert!(held.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn a_failed_start_is_told_once_and_again_after_a_while() {
+    let now = 1_800_000_000_000i64;
+    let note = |ago: i64, why: &str| format!("{}\n{why}", now - ago);
+    assert!(crate::start_told(&note(5_000, "数据库打不开"), "数据库打不开", now));
+    assert!(crate::start_told(&note(crate::START_TOLD_MS - 1, "两行\n的原因"), "两行\n的原因", now));
+    // another reason, long ago, a clock set back, no note, a note no one wrote: told
+    assert!(!crate::start_told(&note(5_000, "数据库打不开"), "设置有误", now));
+    assert!(!crate::start_told(&note(crate::START_TOLD_MS, "x"), "x", now));
+    assert!(!crate::start_told(&note(-5_000, "x"), "x", now));
+    assert!(!crate::start_told("", "x", now) && !crate::start_told("x\nx", "x", now) && !crate::start_told("", "", now));
+    // settings that do not parse: the notice's own are taken from what does — Telegram's, the state's place — and no key
+    let mut e = env_of(&[
+        ("RULE_TAKER", "on"),
+        ("RULE_GOLD_SHARES", "many"),
+        ("PREDICT_PRIVATE_KEY", "nonsense"),
+        ("TELEGRAM_CHAT_ID", "-100123:7"),
+        ("ADMIN_USER_ID", "42"),
+        ("STATE_DB", "/var/lib/x.sqlite3"),
+    ]);
+    e.remove("PREDICT_API_KEY");
+    let stored = crate::config::Stored {
+        store: true,
+        key: "0xkept".into(),
+        secrets: vec![("TELEGRAM_BOT_TOKEN".into(), "1:kept".into()), ("PREDICT_API_KEY".into(), "k".into())],
+    };
+    assert!(Config::load(&e, &stored).is_err());
+    let least = crate::notice_config(&e, &stored).unwrap();
+    assert_eq!((least.telegram_token.as_str(), least.admin_user_id, least.state_db.as_str()), ("1:kept", 42, "/var/lib/x.sqlite3"));
+    assert_eq!((least.api_key.as_str(), least.private_key.as_str(), least.rules.mode.as_str()), ("", "", "off"));
+    // Telegram's own settings wrong: no notice can go
+    e.insert("TELEGRAM_CHAT_ID".into(), "here".into());
+    assert!(crate::notice_config(&e, &stored).is_none());
+}
+
+#[test]
+fn an_alarm_waits_for_telegram_and_never_makes_way_for_other_messages() {
+    run(async {
+        let down = Rc::new(Cell::new(true));
+        let off = down.clone();
+        let fake = FakeTelegram::new(move |_| {
+            if off.get() { Err(RemoteError::new("网络错误 (TimeoutError: timed out)")) } else { Ok(br#"{"ok":true,"result":true}"#.to_vec()) }
+        });
+        let tg = Rc::new(crate::telegram::Telegram::new("111:n", &[(42, 0)], 42, false, true, "", fake.clone()));
+        tg.alarm("⛔ 一");
+        tg.send("平常的一条");
+        let texts = |tg: &crate::telegram::Telegram| tg.queue.borrow().iter().map(|m| m.text.clone()).collect::<Vec<_>>();
+        // many messages: the oldest ordinary ones make way, never the alarm
+        for k in 0..300 {
+            tg.send(&format!("第 {k} 条"));
+        }
+        let waiting = texts(&tg);
+        assert_eq!((waiting.len(), waiting[0].as_str(), waiting[1].as_str()), (crate::telegram::QUEUE_MOST, "⛔ 一", "第 101 条"));
+        tg.queue.borrow_mut().clear();
+        // Telegram not to be reached: the alarm goes back to the head after its round, the other message is given up
+        tg.stopping.set(); // (no waiting between the rounds here)
+        tg.alarm("⛔ 二");
+        tg.send("平常的一条");
+        tokio::time::timeout(std::time::Duration::from_secs(60), tg.send_one()).await.unwrap();
+        assert_eq!(texts(&tg), ["⛔ 二", "平常的一条"]);
+        assert_eq!((tg.failed.get(), tg.queue.borrow()[0].tries), (1, 1));
+        down.set(false);
+        tg.drain(5.0).await;
+        assert!(tg.queue.borrow().is_empty());
+        assert_eq!((tg.sent.get(), tg.failed.get()), (2, 1));
+        assert_eq!(fake.last("sendMessage")["text"], "平常的一条");
+        // refused for good (a wrong chat): not tried for ever
+        let fake = FakeTelegram::new(|_| Err(RemoteError::new("HTTP 400: Bad Request: chat not found")));
+        let tg = Rc::new(crate::telegram::Telegram::new("111:n", &[(42, 0)], 42, false, true, "", fake));
+        tg.alarm("⛔ 三");
+        tg.send_one().await;
+        assert!(tg.queue.borrow().is_empty() && tg.failed.get() == 1);
+    });
+}
+
+#[test]
+fn every_setting_the_service_reads_is_a_known_name() {
+    // the names in the sources, as they are read: get(e, "…"), bounded(e, "…"), url("…"), env.get("…")
+    let mut read = std::collections::BTreeSet::new();
+    for text in [include_str!("config.rs"), include_str!("main.rs"), include_str!("console.rs"), include_str!("clock.rs")] {
+        // (the tests' own literals below a source's code: not read by the service)
+        let text = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        for opening in ["(e, \"", "(&e, \"", "url(\"", "env.get(\"", "e.get(\"", "file.get(\""] {
+            for rest in text.split(opening).skip(1) {
+                let name = rest.split('"').next().unwrap();
+                if name.contains('_') && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+                    read.insert(name.to_string());
+                }
+            }
+        }
+    }
+    assert!(read.len() > 40, "{read:?}");
+    let missing: Vec<&String> = read.iter().filter(|n| !crate::console::known(n)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    // every one the page can set, and every one the example file shows
+    assert!(crate::console::groups().iter().flat_map(|(_, fs)| fs).all(|f| crate::console::known(f.key)));
+    for line in include_str!("../ruletaker.env.example").lines() {
+        let line = line.trim_start_matches(['#', ' ']);
+        let name = line.split('=').next().unwrap_or("");
+        if line.contains('=') && name.contains('_') && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+            assert!(crate::console::known(name), "{name}");
+        }
+    }
+    // a slip of the pen: refused with the name it was meant to be, if one is near
+    use crate::console::{known, nearest, unknown_text};
+    assert!(!known("RULE_GOLD_SHARE") && !known("PRESEND_MS") && !known(""));
+    assert_eq!(nearest("RULE_GOLD_SHARE"), Some("RULE_GOLD_SHARES"));
+    assert_eq!(nearest("RULE_OIL_SHUT_FROM"), Some("RULE_OIL_SHUT_FROM_S"));
+    assert_eq!(nearest("rule_presend_ms"), Some("RULE_PRESEND_MS"));
+    assert_eq!(nearest("RULE_PRESND_MS"), Some("RULE_PRESEND_MS"));
+    assert_eq!(nearest("HOME"), None);
+    assert_eq!(nearest("SOMETHING_ELSE_ALTOGETHER"), None);
+    assert_eq!(unknown_text("RULE_GOLD_SHARE"), "没有 RULE_GOLD_SHARE 这个设置（是不是 RULE_GOLD_SHARES？）");
+    assert!(unknown_text("HOME").contains("ruletaker.env.example"));
+}
+
+#[test]
+fn a_settings_file_s_value_another_one_stands_over_is_named() {
+    let dir = std::env::temp_dir().join(format!("ruletaker-settings-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ruletaker.env");
+    let db = dir.join("state.sqlite3").to_string_lossy().to_string();
+    std::fs::write(
+        &file,
+        "RULE_TAKER=on\nRULE_GOLD_SHARES=100 # 每场\nRULE_OIL_SHARES=100\nRULE_GOLD_SHARE=30\nRULE_PRESEND_MS=50\nHOSTNAME=x\nMY_OWN=1\n",
+    )
+    .unwrap();
+    let file = file.to_string_lossy().to_string();
+    let env = env_of(&[("STATE_DB", &db), ("RULE_WS_FROM_THE_PROCESS", "1")]);
+    let ask = |words: &[&str]| crate::settings_command(Some(&file), &env, &words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+    // no database yet: only the slip of the pen in the file is told — not what the process environment adds, nor names that
+    // are none of this service's
+    let (code, text) = ask(&[]);
+    assert_eq!(code, 0);
+    assert_eq!(text, "⚠️ 没有 RULE_GOLD_SHARE 这个设置（是不是 RULE_GOLD_SHARES？）：写了也不起作用\n");
+    assert_eq!(ask(&["RULE_GOLD_SHARES"]), (0, String::new()));
+    // saved by the bot since: named with both values, and how to have the file's
+    {
+        let mut s = Store::open(&db).unwrap();
+        s.put(crate::console::SAVED, &json!({"RULE_GOLD_SHARES": "300", "RULE_OIL_SHARES": "100", "RULE_PRESEND_MS": "40"}));
+        s.put("control:mode", &json!("paper"));
+        assert!(s.flush(10.0));
+    }
+    let (code, text) = ask(&[]);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!((code, lines.len()), (0, 4), "{text}");
+    assert!(lines[1].contains("RULE_TAKER：设置文件写的是 on，实际是 paper") && lines[1].contains("/mode on"), "{text}");
+    assert_eq!(
+        lines[2],
+        "⚠️ 每场最多买多少份（RULE_GOLD_SHARES）：设置文件的值是 100，实际用的是 300（机器人或网页存过，它优先）；要用文件的值，给机器人发 /reset RULE_GOLD_SHARES"
+    );
+    assert!(lines[3].contains("（RULE_PRESEND_MS）：设置文件的值是 50，实际用的是 40"), "{text}");
+    // one setting asked of (rt.sh set): 3 when its value is not the one in force, 0 when it is — the same value saved too
+    let (code, text) = ask(&["rule_gold_shares"]);
+    assert_eq!((code, text.lines().count()), (3, 1), "{text}");
+    assert_eq!(ask(&["RULE_OIL_SHARES"]), (0, String::new()));
+    assert_eq!(ask(&["RULE_GOLD_OPEN_CENTS"]), (0, String::new()));
+    assert_eq!(ask(&["RULE_TAKER"]).0, 3);
+    // no such setting: 4, with the one it was meant to be
+    let (code, text) = ask(&["RULE_GOLD_SHARE"]);
+    assert_eq!((code, text.as_str()), (4, "❌ 没有 RULE_GOLD_SHARE 这个设置（是不是 RULE_GOLD_SHARES？）\n"));
+    // a mode saved below a file that has since gone lower still: the file's is in force
+    std::fs::write(&file, "RULE_TAKER=off\n").unwrap();
+    assert_eq!(ask(&["RULE_TAKER"]), (0, String::new()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_setting_s_receipt_says_what_was_before_and_what_zero_means() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[("RULE_GOLD_SHARES", "300"), ("RULE_MAX_DAY_USD", "500")]);
+        assert_eq!(control::command(&r.me, "/set", "RULE_GOLD_SHARES 100").await, "✅ 已保存：每场最多买多少份＝100（原来 300）");
+        assert_eq!(control::command(&r.me, "/set", "RULE_GOLD_SHARES 100").await, "✅ 已保存：每场最多买多少份＝100");
+        let said = control::command(&r.me, "/set", "RULE_MAX_DAY_USD 0").await;
+        assert!(said.ends_with("＝0（不限）（原来 500）"), "{said}");
+        let said = control::command(&r.me, "/set", "RULE_GOLD_SHUT_1745_CENTS 0\nRULE_PRESEND_OVER_SHARES 50").await;
+        let lines: Vec<&str> = said.lines().collect();
+        assert!(lines[1].ends_with("第 4 场（纽约 17:45）＝0（开场前不买）（原来 （空））"), "{said}");
+        assert!(lines[2].ends_with("一场最多超买多少份＝50（原来 （空））"), "{said}");
+    });
+}
+
+#[test]
+fn the_verdict_is_judged_with_the_least_order_and_the_day_s_caps_are_missed_aloud() {
+    run(async {
+        let live = [("RULE_TAKER", "on"), ("PREDICT_PRIVATE_KEY", KEY), ("RULE_GOLD_SHARES", "10")];
+        let r = rig(start() - 3_600_000, &live);
+        flow::turn(&r.me).await;
+        let t = r.me.borrow();
+        assert_eq!((t.block(0.0, None), t.least_block()), (String::new(), String::new()));
+        // neither cap set: said by the status and the self-check
+        assert!(t.uncapped().contains("RULE_MAX_DAILY_LOSS_USD"));
+        assert!(t.status().contains("⚠️ 日亏损停机线和每天花费上限都没设"), "{}", t.status());
+        drop(t);
+        let said = control::self_check(&r.me).await;
+        assert!(said.contains("⚠️ 日亏损停机线和每天花费上限都没设") && said.contains("结论：✅ 可以真实吃单"), "{said}");
+        // half a dollar left: nothing Predict takes could be bought with it
+        let kept = r.me.borrow().usdt;
+        r.me.borrow_mut().usdt = Some(500_000_000_000_000_000);
+        {
+            let t = r.me.borrow();
+            assert_eq!(t.block(0.0, None), "");
+            assert!(t.least_block().contains("USDT 余额 $0.50 不足本单 $1.00"), "{}", t.least_block());
+            assert!(t.status().contains("⏸ 现在不下单：USDT 余额 $0.50"), "{}", t.status());
+            assert!(t.mode_text().contains("现在不下单"));
+        }
+        r.me.borrow_mut().usdt = kept;
+        // the day's cap spent but for less than an order
+        let mut settings = r.me.borrow().settings.clone();
+        settings.max_day_usd = 5.0;
+        r.me.borrow_mut().settings = settings;
+        assert_eq!((r.me.borrow().least_block(), r.me.borrow().uncapped()), (String::new(), String::new()));
+        let at = r.me.borrow().now();
+        let rec = crate::obj! {
+            "slug" => "xau-updown-15m-1", "mode" => "on", "rule" => "gold_shut", "start_ms" => start(), "end_ms" => start() + 900_000,
+            "orders" => json!([{"hash": "0x1", "at": at, "shares": 9.0, "limit": 0.5, "filled": 9.0, "state": "final", "cost": 4.5}])
+        };
+        r.me.borrow_mut().save(rec);
+        let t = r.me.borrow();
+        assert_eq!(t.block(0.0, None), "");
+        assert!(t.least_block().contains("今天已花 $4.50，每天上限 $5（RULE_MAX_DAY_USD）"), "{}", t.least_block());
+        drop(t);
+        let said = control::self_check(&r.me).await;
+        assert!(said.contains("结论：⏸ 检查都通过，但现在一张单都不会下：今天已花"), "{said}");
     });
 }

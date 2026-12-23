@@ -54,6 +54,16 @@ pub fn daily_break(start_ms: i64) -> bool {
     weekday <= 3 && hour == 17 && minute % 15 == 0
 }
 
+/// The longest a stretch CME is shut may be and still be its daily one-hour break (ms).
+const HOUR_BREAK_MS: i64 = 65 * 60_000;
+
+/// Whether the stretch CME is shut in at ``at_ms`` is its daily one-hour break — not a holiday's, shut since that day's noon or
+/// through the next session: the break rules' numbers are the ordinary evenings' (gold since 2026-05, Binance's index: Up in 86
+/// of 96 windows on the evenings beside a holiday's, 5 of 12 on the holidays' own). True where CME is not shut.
+pub fn hour_break(at_ms: i64) -> bool {
+    market_shuts("cme", at_ms, at_ms + 60_000).iter().all(|s| s.1 - s.0 <= HOUR_BREAK_MS)
+}
+
 /// The first quarter hour after CME's daily break: 18:00 New York, Monday to Thursday, the stretch shut before it the one-hour
 /// break itself — not the weekend's nor a holiday's.
 pub fn daily_reopen(start_ms: i64) -> bool {
@@ -63,7 +73,7 @@ pub fn daily_reopen(start_ms: i64) -> bool {
     }
     let ending: Vec<(i64, i64)> =
         market_shuts("cme", start_ms - 60_000, start_ms).into_iter().filter(|s| s.1 == start_ms).collect();
-    !ending.is_empty() && ending[0].1 - ending[0].0 <= 65 * 60_000
+    !ending.is_empty() && ending[0].1 - ending[0].0 <= HOUR_BREAK_MS
 }
 
 /// The quarter hour from hour:minute New York, Monday to Friday, CME open through it.
@@ -86,6 +96,11 @@ pub enum Matcher {
 }
 
 impl Matcher {
+    /// Whether a window that matches() is one to trade: of the break's quarters only an ordinary evening's (hour_break()).
+    pub fn trades(self, start_ms: i64) -> bool {
+        !matches!(self, Matcher::DailyBreak | Matcher::BreakAfterFirst) || hour_break(start_ms)
+    }
+
     pub fn matches(self, start_ms: i64) -> bool {
         match self {
             Matcher::DailyBreak => daily_break(start_ms),
@@ -531,18 +546,52 @@ pub fn rule_of(key: &str) -> Option<&'static Rule> {
     RULES.iter().find(|r| r.key == key)
 }
 
-/// The starts of the rule's windows in [from_ms, to_ms).
+/// The starts of the rule's windows in [from_ms, to_ms) — a holiday evening's left out (holiday_windows()).
 pub fn windows(rule: &Rule, from_ms: i64, to_ms: i64) -> Vec<i64> {
+    starts_where(rule, from_ms, to_ms, |start| rule.matcher.trades(start))
+}
+
+/// The starts windows() leaves out: the rule's windows of a holiday evening, in [from_ms, to_ms).
+pub fn holiday_windows(rule: &Rule, from_ms: i64, to_ms: i64) -> Vec<i64> {
+    starts_where(rule, from_ms, to_ms, |start| !rule.matcher.trades(start))
+}
+
+fn starts_where(rule: &Rule, from_ms: i64, to_ms: i64, keep: impl Fn(i64) -> bool) -> Vec<i64> {
     let card = rule.spec();
     let mut out = vec![];
     let mut start = card.first_start(from_ms);
     while start < to_ms {
-        if rule.matches(start) {
+        if rule.matches(start) && keep(start) {
             out.push(start);
         }
         start = card.next_start(start);
     }
     out
+}
+
+/// The holiday evenings with a window in [from_ms, to_ms) that the rules in use leave out: (its hour's start, the rules).
+pub fn holiday_evenings(settings: &RuleSettings, from_ms: i64, to_ms: i64) -> Vec<(i64, Vec<&'static str>)> {
+    const HOUR: i64 = 3_600_000;
+    let mut out: Vec<(i64, Vec<&'static str>)> = vec![];
+    for rule in RULES.iter().filter(|r| live_rule(settings, r) || live_price_of(settings, r) != 0) {
+        for start in holiday_windows(rule, from_ms, to_ms) {
+            // (the break's hour begins on a whole one)
+            let hour = start.div_euclid(HOUR) * HOUR;
+            match out.iter_mut().find(|e| e.0 == hour) {
+                Some(e) if e.1.contains(&rule.name) => {}
+                Some(e) => e.1.push(rule.name),
+                None => out.push((hour, vec![rule.name])),
+            }
+        }
+    }
+    out.sort_by_key(|e| e.0);
+    out
+}
+
+/// holiday_evenings() in words: "12-25 06:00–07:00（黄金休市 4 档、原油休市 4 档）" each; "" for none.
+pub fn holiday_text(evenings: &[(i64, Vec<&'static str>)]) -> String {
+    let one = |(at, names): &(i64, Vec<&str>)| format!("{}–{}（{}）", bj(*at, true), bj(*at + 3_600_000, false), names.join("、"));
+    evenings.iter().map(one).collect::<Vec<_>>().join("；")
 }
 
 /// Whether a rule buys before its windows by the settings: its market switched on and a price set — for one of its windows at
@@ -1639,5 +1688,55 @@ mod tests {
         let thanks = Date::ymd(2026, 11, 26);
         assert!(windows(open, et_wall_ms(thanks, 0, 0), et_wall_ms(thanks.add(1), 0, 0)).is_empty());
         assert!(fee_share(0.58, 200) > 0.0);
+    }
+
+    /// A holiday's evening — CME shut since noon, or through the next session — has no window of the break's rules; its key still
+    /// names its rule (a record of one bought before), and every ordinary evening keeps its four.
+    #[test]
+    fn a_holiday_evening_is_left_out_of_the_break_s_windows() {
+        let day_of = |d: Date| (et_wall_ms(d, 0, 0), et_wall_ms(d.add(1), 0, 0));
+        let keys = ["gold_shut", "oil_shut", "gold_hedge"];
+        let quarters = |key: &str| if key == "gold_hedge" { 3 } else { 4 };
+        // Christmas Eve (an early halt, the next day without a session), Thanksgiving, New Year's Eve, Presidents' Day (a
+        // Monday); Maundy Thursday (no session the day after) — and an ordinary evening beside each
+        for (y, m, d, beside) in
+            [(2026, 12, 24, -1), (2026, 11, 26, -1), (2026, 12, 31, -1), (2027, 2, 15, 1), (2027, 3, 25, -1)]
+        {
+            let day = Date::ymd(y, m, d);
+            for key in keys {
+                let rule = rule_of(key).unwrap();
+                let (from, to) = day_of(day);
+                assert!(windows(rule, from, to).is_empty(), "{key} {day:?}");
+                let left_out = holiday_windows(rule, from, to);
+                assert_eq!(left_out.len(), quarters(key), "{key} {day:?}");
+                assert!(left_out.iter().all(|t| !hour_break(*t) && rule.matches(*t)));
+                assert_eq!(rule_for_key(&track_key(rule, left_out[0])).map(|r| r.key), Some(key));
+                let (from, to) = day_of(day.add(beside));
+                assert_eq!(windows(rule, from, to).len(), quarters(key), "{key} the evening beside {day:?}");
+                assert!(holiday_windows(rule, from, to).is_empty());
+            }
+        }
+        // the other rules' windows have a calendar of their own: none left out here
+        for rule in RULES.iter().filter(|r| !keys.contains(&r.key)) {
+            let (from, to) = (et_wall_ms(Date::ymd(2026, 12, 20), 0, 0), et_wall_ms(Date::ymd(2027, 1, 5), 0, 0));
+            assert!(holiday_windows(rule, from, to).is_empty(), "{}", rule.key);
+        }
+        // in words, for the rules in use only: gold's and oil's evening on one line, each evening one
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let on = RuleSettings::parse(&env(&[("RULE_TAKER", "on"), ("RULE_OIL_SHUT_CENTS", "53")]), None).unwrap();
+        let (from, to) = (et_wall_ms(Date::ymd(2026, 12, 23), 0, 0), et_wall_ms(Date::ymd(2026, 12, 25), 0, 0));
+        let said = |s: &RuleSettings, from: i64, to: i64| holiday_text(&holiday_evenings(s, from, to));
+        assert_eq!(said(&on, from, to), "12-25 06:00–07:00（黄金休市 4 档、原油休市 4 档）");
+        // (the evening named whole however little of it the stretch asked of reaches)
+        let six = et_wall_ms(Date::ymd(2026, 12, 24), 17, 0);
+        assert_eq!(said(&on, from, six + 1), "12-25 06:00–07:00（黄金休市 4 档、原油休市 4 档）");
+        assert_eq!(holiday_evenings(&on, six + 40 * 60_000, to), vec![(six, vec!["黄金休市 4 档", "原油休市 4 档"])]);
+        assert_eq!(
+            said(&on, from, et_wall_ms(Date::ymd(2027, 1, 1), 0, 0)),
+            "12-25 06:00–07:00（黄金休市 4 档、原油休市 4 档）；01-01 06:00–07:00（黄金休市 4 档、原油休市 4 档）"
+        );
+        assert_eq!(said(&on, from, et_wall_ms(Date::ymd(2026, 12, 24), 0, 0)), "");
+        let off = RuleSettings::parse(&env(&[("RULE_TAKER", "on"), ("RULE_GOLD", "off"), ("RULE_OIL", "off")]), None).unwrap();
+        assert_eq!(said(&off, from, to), "");
     }
 }

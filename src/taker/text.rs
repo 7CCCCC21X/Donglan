@@ -412,17 +412,30 @@ impl Taker {
             lines.push(format!("⚠ {trouble}"));
         }
         if s.mode == "on" {
-            let why = self.block(0.0, None);
+            let why = self.least_block();
             if !why.is_empty() {
                 lines.push(format!("⏸ 现在不下单：{why}"));
+            }
+            let open = self.uncapped();
+            if !open.is_empty() {
+                lines.push(format!("⚠️ {open}"));
             }
         }
         lines.push(self.account_line());
         if s.mode != "off" {
             lines.push(self.fast_line(now));
+            let pace = self.presend_pace_text();
+            if !pace.is_empty() {
+                lines.push(format!("⚠️ {pace}"));
+            }
             let plan = self.first_plan(now);
             if !plan.is_empty() {
                 lines.push(plan);
+            }
+            // (the break windows of a holiday evening in the next two days: left out — rules::windows)
+            let holiday = crate::rules::holiday_text(&crate::rules::holiday_evenings(s, now, now + 2 * DAY_MS));
+            if !holiday.is_empty() {
+                lines.push(format!("📅 CME 节假日的晚上，不买：{holiday}"));
             }
             lines.push(self.speed_text());
             let speed = self.speed_line(now);
@@ -732,7 +745,7 @@ impl Taker {
         windows.sort_by_key(|x| x.0);
         json!({
             "version": super::control::version(), "mode": self.settings.mode, "env_mode": self.env_mode, "paused": self.paused,
-            "blocked": if self.settings.mode == "on" { self.block(0.0, None) } else { String::new() }, "ready": self.ready(),
+            "blocked": if self.settings.mode == "on" { self.least_block() } else { String::new() }, "ready": self.ready(),
             "region": self.region, "usdt": self.usd(None).map(jf), "stream_connected": self.stream.connected(), "fast": self.fast,
             // (the day's orders are among the recent records alone; the day's P&L as the loss stop holds it)
             "records": self.recs.len(), "today_spent": jf(spent_on(self.recent_refs(), &day_of(now), &self.settings.mode)),

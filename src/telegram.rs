@@ -25,6 +25,9 @@ pub const CONFIRM_S: i64 = 60;
 pub const STRANGER_GAP_S: f64 = 10.0;
 /// the distinct users not the admin kept count of (since the start), for the self-check
 pub const STRANGERS_KEPT: usize = 16;
+/// The messages waiting at the most, and how long an alarm Telegram did not take waits for its next round (s)
+pub const QUEUE_MOST: usize = 200;
+pub const ALARM_RETRY_S: f64 = 15.0;
 pub const COMMANDS: [(&str, &str); 12] = [
     ("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘、回放）"),
     ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值，一条消息可写几行）"),
@@ -43,7 +46,17 @@ pub const COMMANDS: [(&str, &str); 12] = [
 pub type Handler = Rc<dyn Fn(String, String) -> LocalBoxFuture<'static, String>>;
 pub type Chat = (i64, i64);
 /// A message waiting to go: the chat, the text, the bot's token, its buttons.
-pub type Outgoing = (Chat, String, String, Option<Value>);
+#[derive(Clone, Debug)]
+pub struct Outgoing {
+    pub chat: Chat,
+    pub text: String,
+    /// the bot it goes through
+    pub token: String,
+    pub markup: Option<Value>,
+    /// kept until Telegram takes it (Telegram::alarm), and how many rounds it failed so far
+    pub alarm: bool,
+    pub tries: u64,
+}
 /// The control page's settings (console::view): the groups and their fields, each with its value, presets and help.
 pub type SettingsView = Rc<dyn Fn() -> Value>;
 
@@ -202,7 +215,7 @@ pub struct Telegram {
     pub failed: Cell<u64>,
     pub error: RefCell<String>,
     offset: Cell<i64>,
-    stopping: Event,
+    pub stopping: Event,
     pub transport: Rc<dyn Transport>,
     pub base: String,
     /// The commands' bot as Telegram names it (getMe), once it answered.
@@ -295,19 +308,29 @@ impl Telegram {
 
     /// Queued for the chats (the configured ones by default), through ``token``'s bot (the notifications' by default).
     pub fn send_to(&self, text: &str, chats: Option<&[Chat]>, token: &str) {
+        self.enqueue(text, chats, token, false);
+    }
+
+    fn enqueue(&self, text: &str, chats: Option<&[Chat]>, token: &str, alarm: bool) {
         let token_used = if token.is_empty() { self.token.as_str() } else { token };
         let chats = chats.unwrap_or(&self.chats);
         if text.is_empty() || token_used.is_empty() || chats.is_empty() || (token.is_empty() && !self.enabled) {
             return;
         }
-        let mut queue = self.queue.borrow_mut();
         for chat in chats {
             for part in chunks(text, LIMIT) {
-                queue.push_back((*chat, part, token_used.to_string(), None));
-                while queue.len() > 200 {
-                    queue.pop_front();
-                }
+                self.push(Outgoing { chat: *chat, text: part, token: token_used.to_string(), markup: None, alarm, tries: 0 });
             }
+        }
+    }
+
+    /// One more message to go out. Past QUEUE_MOST the oldest that is no alarm makes way — an alarm only for another one.
+    fn push(&self, message: Outgoing) {
+        let mut queue = self.queue.borrow_mut();
+        queue.push_back(message);
+        while queue.len() > QUEUE_MOST {
+            let at = queue.iter().position(|m| !m.alarm).unwrap_or(0);
+            queue.remove(at);
         }
         drop(queue);
         self.wake.set();
@@ -315,6 +338,12 @@ impl Telegram {
 
     pub fn send(&self, text: &str) {
         self.send_to(text, None, "");
+    }
+
+    /// send(), a message that must arrive: kept at the queue's head until Telegram takes it (send_one), however long it is
+    /// not to be reached — nothing of it is lost but by the service ending.
+    pub fn alarm(&self, text: &str) {
+        self.enqueue(text, None, "", true);
     }
 
     /// An answer to a command: back through the bot the command came to.
@@ -328,13 +357,7 @@ impl Telegram {
         if self.cmd_token.is_empty() {
             return;
         }
-        let mut queue = self.queue.borrow_mut();
-        queue.push_back((chat, card.0, self.cmd_token.clone(), Some(card.1)));
-        while queue.len() > 200 {
-            queue.pop_front();
-        }
-        drop(queue);
-        self.wake.set();
+        self.push(Outgoing { chat, text: card.0, token: self.cmd_token.clone(), markup: Some(card.1), alarm: false, tries: 0 });
     }
 
     /// The menu: what is in force now, and a button for each thing the admin does most.
@@ -536,15 +559,18 @@ impl Telegram {
         }
     }
 
-    async fn send_one(&self) {
-        let Some(((chat, thread), text, token, markup)) = self.queue.borrow_mut().pop_front() else { return };
-        let mut payload = json!({"chat_id": chat, "text": text, "disable_web_page_preview": true});
+    pub async fn send_one(&self) {
+        let Some(mut message) = self.queue.borrow_mut().pop_front() else { return };
+        let (chat, thread) = message.chat;
+        let token = message.token.clone();
+        let mut payload = json!({"chat_id": chat, "text": message.text, "disable_web_page_preview": true});
         if thread != 0 {
             payload["message_thread_id"] = json!(thread);
         }
-        if let Some(markup) = markup {
-            payload["reply_markup"] = markup;
+        if let Some(markup) = &message.markup {
+            payload["reply_markup"] = markup.clone();
         }
+        let mut refused = false;
         for attempt in 0..3u64 {
             match self.call("sendMessage", payload.clone(), 15.0, &token).await {
                 Ok(_) => {
@@ -555,11 +581,25 @@ impl Telegram {
                     *self.error.borrow_mut() = clean_error(&error);
                     let wait = if error.retry_after > 0 { error.retry_after } else { 1 + attempt * 2 };
                     if error.msg.contains("HTTP 4") && !error.msg.contains("429") {
+                        refused = true;
                         break; // (refused for good: a wrong chat, a bot not in the group)
                     }
                     sleep(wait.min(30) as f64).await;
                 }
             }
+        }
+        if message.alarm && !refused {
+            // (Telegram not to be reached: an alarm waits at the head for the next try, ALARM_RETRY_S on — counted failed once)
+            message.tries += 1;
+            if message.tries == 1 {
+                self.failed.set(self.failed.get() + 1);
+                crate::warn!("Telegram 警报没发出去，会一直重试：{}", self.error.borrow());
+            }
+            self.queue.borrow_mut().push_front(message);
+            if !self.stopping.is_set() {
+                let _ = self.stopping.wait_for(ALARM_RETRY_S).await;
+            }
+            return;
         }
         self.failed.set(self.failed.get() + 1);
         crate::warn!("Telegram 消息没发出去：{}", self.error.borrow());

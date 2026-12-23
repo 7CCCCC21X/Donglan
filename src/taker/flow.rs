@@ -710,6 +710,18 @@ impl Taker {
                 });
             }
         }
+        // a holiday evening ahead: its break windows are left out (rules::windows), said once — each minute looked for
+        if self.settings.mode != "off" && now >= self.holiday_next_ms {
+            self.holiday_next_ms = now + 60_000;
+            let ahead = crate::rules::holiday_evenings(&self.settings, now, now + HORIZON_MS);
+            if let Some(last) = ahead.last().map(|e| e.0).filter(|at| *at > self.holiday_told) {
+                self.holiday_told = last;
+                self.notify(&format!(
+                    "📅 规则吃单：{} 是 CME 节假日的晚上，这几场不买（那时市场早已停盘，平常晚上的规律用不上）",
+                    crate::rules::holiday_text(&ahead)
+                ));
+            }
+        }
         let mut want: IndexMap<String, (&'static str, i64)> = IndexMap::new();
         if self.settings.mode != "off" {
             for rule in RULES.iter() {

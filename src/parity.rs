@@ -3,7 +3,7 @@
 #![cfg(test)]
 use crate::cards::{XAU, window_title_text};
 use crate::clock::cme_shuts;
-use crate::rules::{RULES, windows};
+use crate::rules::{RULES, holiday_windows, windows};
 use serde_json::Value;
 
 pub fn vectors(name: &str) -> Value {
@@ -15,10 +15,22 @@ pub fn vectors(name: &str) -> Value {
 fn windows_match_python() {
     let v = vectors("windows.json");
     let (from, to) = (v["from"].as_i64().unwrap(), v["to"].as_i64().unwrap());
+    // CME's holiday evenings of the two years, Monday to Thursday (the calendar's days: DEFAULT_CME_EARLY, DEFAULT_CME_CLOSED)
+    let holiday_evenings = (from.div_euclid(crate::util::DAY_MS)..to.div_euclid(crate::util::DAY_MS))
+        .map(|d| crate::clock::et_wall_ms(crate::util::Date(d), 17, 0))
+        .filter(|t| crate::rules::daily_break(*t) && !crate::rules::hour_break(*t))
+        .count();
     // (a momentum rule is this version's alone: the frozen Python version has none — its windows are checked on their own)
     for rule in RULES.iter().filter(|r| !r.momentum && !r.stock()) {
         let want: Vec<i64> = v["windows"][rule.key].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
-        assert_eq!(windows(rule, from, to), want, "{}", rule.key);
+        // (the holiday evenings' of the break rules: this version leaves them out — the rest is the same, window by window)
+        let left_out = holiday_windows(rule, from, to);
+        let mut all = windows(rule, from, to);
+        all.extend(&left_out);
+        all.sort();
+        assert_eq!(all, want, "{}", rule.key);
+        let evenings = if rule.key.ends_with("_shut") { 4 * holiday_evenings } else { 0 };
+        assert_eq!(left_out.len(), evenings, "{}", rule.key);
     }
     let shuts: Vec<(i64, i64)> =
         v["shuts"].as_array().unwrap().iter().map(|p| (p[0].as_i64().unwrap(), p[1].as_i64().unwrap())).collect();

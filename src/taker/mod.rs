@@ -211,6 +211,9 @@ pub const PRESEND_FEED_LEAD_MS: i64 = 30_000;
 pub const PRESEND_FEED_TAIL_MS: i64 = 10_000;
 pub const PRESEND_FEED_RETRY_MS: i64 = 5_000;
 pub const PRESEND_READ_MS: i64 = 10_000;
+/// How long a pre-sent order holds its shares: from its leaving to the event of its fate (0.27 to 0.30 s on the gold markets,
+/// 12-09 … 12-23) — for the pace the status names.
+pub const PRESEND_FLIGHT_MS: i64 = 280;
 /// A pre-sent order's expiry from its signing (s): it is matched or cancelled within its speed bump, never rests — an order
 /// lost to sight is given up GIVE_UP_MS after it, not hours on at the window's start (Predict's least: PREDICT_EXPIRY_MIN_S)
 pub const PRESEND_EXPIRY_S: i64 = 300;
@@ -528,6 +531,9 @@ pub struct Taker {
     /// its running out was last told
     pub cal_last: Option<crate::util::Date>,
     pub cal_told: String,
+    /// The last holiday evening told of (plan(): its hour's start), and when they are looked for next
+    pub holiday_told: i64,
+    pub holiday_next_ms: i64,
 }
 
 pub struct Parts {
@@ -758,6 +764,8 @@ impl Taker {
             checking: false,
             cal_last: crate::clock::calendar().last_day(),
             cal_told: String::new(),
+            holiday_told: 0,
+            holiday_next_ms: 0,
         };
         let mut held = vec![];
         if !damaged.is_empty() {
@@ -940,11 +948,11 @@ impl Taker {
         }
     }
 
-    /// A problem the operator must see: pushed whatever RULE_NOTIFY says.
+    /// A problem the operator must see: pushed whatever RULE_NOTIFY says, and kept until Telegram takes it.
     pub fn alarm(&self, text: &str) {
         crate::warn!("{text}");
         if let Some(t) = &self.telegram {
-            t.send(text);
+            t.alarm(text);
         }
     }
 
@@ -1271,6 +1279,34 @@ impl Taker {
         String::new()
     }
 
+    /// Why not even the least order Predict takes could go out now ("" when one could): block() with its cost, and the day's
+    /// cap — what the status, the self-check and the page say, an account with nothing left no longer called able to buy.
+    pub fn least_block(&self) -> String {
+        let least = crate::wallet::MIN_ORDER_USD;
+        let why = self.block(least, None);
+        if !why.is_empty() || self.settings.max_day_usd == 0.0 {
+            return why;
+        }
+        let spent = crate::rules::spent_on(self.recent_refs(), &day_of(self.now()), &self.settings.mode);
+        if spent + least > self.settings.max_day_usd + 0.005 {
+            return format!(
+                "今天已花 ${}，每天上限 ${}（RULE_MAX_DAY_USD）剩下的不够一张最小的单（${}）：明天再买",
+                crate::util::comma(spent, 2),
+                crate::util::g(self.settings.max_day_usd),
+                crate::util::g(least)
+            );
+        }
+        String::new()
+    }
+
+    /// Real orders with neither of the day's caps set: said where the operator looks ("" when one is, or in another mode).
+    pub fn uncapped(&self) -> String {
+        if self.settings.mode != "on" || self.loss_cap != 0.0 || self.settings.max_day_usd != 0.0 {
+            return String::new();
+        }
+        "日亏损停机线和每天花费上限都没设（0 = 不限）：连输的一天会一直买到余额用完。设一条：/set RULE_MAX_DAILY_LOSS_USD 数字".into()
+    }
+
     /// Days the CME holiday calendar still covers from ``now`` (0 once its last listed day is over); None without one.
     pub fn calendar_left(&self, now: i64) -> Option<i64> {
         self.cal_last.map(|last| (last.0 + 1 - now.div_euclid(DAY_MS)).max(0))
@@ -1380,7 +1416,7 @@ impl Taker {
     }
 
     pub fn mode_text(&self) -> String {
-        let why = if self.settings.mode == "on" { self.block(0.0, None) } else { String::new() };
+        let why = if self.settings.mode == "on" { self.least_block() } else { String::new() };
         format!(
             "{}{}",
             mode_name(&self.settings.mode),

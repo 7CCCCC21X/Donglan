@@ -36,6 +36,53 @@ pub struct Store {
     pub unreadable: Vec<(String, String)>,
 }
 
+/// The one service on a state database: an exclusive lock on ``<path>.lock``, held until it is dropped — the kernel lets go of
+/// it with the process, however that ends, so none is ever left behind. Two services on one state would each send the
+/// windows' orders, and the second to start would set the first one's journal aside.
+pub struct Lock {
+    _file: Option<std::fs::File>,
+}
+
+/// Lock for the state database ``path`` (none is needed for one in memory); Ok(None) while another service holds it.
+pub fn lock(path: &str) -> Result<Option<Lock>, String> {
+    if path == ":memory:" {
+        return Ok(Some(Lock { _file: None }));
+    }
+    if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("数据库目录建不了：{e}"))?;
+    }
+    let name = format!("{path}.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&name)
+        .map_err(|e| format!("锁文件 {name} 打不开：{e}"))?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain flock(2) on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(Lock { _file: Some(file) }));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(format!("锁文件 {name} 锁不了：{e}")) }
+}
+
+/// One row of a state database a service may be writing to, read beside it (the command line's: nothing is written) — None:
+/// no such row, or no database yet.
+pub fn peek(path: &str, key: &str) -> Result<Option<Value>, String> {
+    if !std::path::Path::new(path).is_file() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.busy_timeout(Duration::from_secs(5)).map(|()| c))
+        .map_err(|e| format!("数据库打不开：{e}"))?;
+    match conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| row.get::<_, String>(0)) {
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| format!("数据库里的 {key} 读不出来：{e}")),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(format!("数据库读不了：{e}")),
+    }
+}
+
 fn connect(path: &str) -> rusqlite::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(30))?;

@@ -15,9 +15,7 @@ pub const TEST_SECONDS: i64 = 600;
 pub const TEST_LOOKUPS: usize = 4;
 pub const TEST_LOOKUP_S: f64 = 1.5;
 
-pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
+pub use crate::util::version;
 
 pub async fn control(me: &Me, what: &str, arg: &str) -> String {
     match what {
@@ -169,14 +167,17 @@ async fn set_command(me: &Me, args: &str) -> String {
     // (several: each on a line of its own, in the message's order, as it was checked — its group beside it: gold's and oil's
     // shares are both 每场最多买多少份)
     let groups = console::groups();
+    let before = {
+        let t = me.borrow();
+        console::current(&t.settings, t.loss_cap)
+    };
     let shown: Vec<String> = console::clean(&values)
         .map(|clean| {
             pairs
                 .iter()
                 .map(|(k, _)| {
-                    let v = clean.get(k).map(String::as_str).filter(|v| !v.is_empty()).unwrap_or("（空）");
                     let group = groups.iter().find(|(_, fs)| fs.iter().any(|f| f.key == k.as_str())).map(|(g, _)| *g).unwrap_or("");
-                    format!("· {group}：{}＝{v}", console::label(k))
+                    format!("· {group}：{}", console::receipt(k, clean.get(k).map(String::as_str).unwrap_or(""), before.get(k)))
                 })
                 .collect()
         })
@@ -524,6 +525,10 @@ pub async fn self_check(me: &Me) -> String {
     let live = s.mode == "on";
     if live && !allowed {
         r.no("LIVE_TRADING_ALLOWED 不是 on：真实吃单模式也不会下单");
+    }
+    let open = me.borrow().uncapped();
+    if !open.is_empty() {
+        r.warn(open);
     }
     {
         let t = me.borrow();
@@ -1017,8 +1022,12 @@ pub async fn self_check(me: &Me) -> String {
             r.lines.push(format!("  {} {text}", bj(*at, true)));
         }
     }
+    // (judged with the least order Predict takes: an account with nothing left, or the day's cap reached, buys nothing)
+    let why = if s.mode == "on" { t.least_block() } else { String::new() };
     if r.bad > 0 {
         r.lines.push("结论：❌ 先解决上面 ❌ 的几项".into());
+    } else if !why.is_empty() && paused.is_empty() {
+        r.lines.push(format!("结论：⏸ 检查都通过，但现在一张单都不会下：{why}"));
     } else if s.mode == "on" {
         r.lines.push(format!("结论：✅ 可以真实吃单{}", if paused.is_empty() { "" } else { "（但现在暂停着）" }));
     } else {
@@ -1536,16 +1545,14 @@ pub async fn save_settings(me: &Me, values: &serde_json::Map<String, Value>) -> 
             Err(e) => return SaveResult::Refused(e),
         };
         let as_json: serde_json::Map<String, Value> = saved.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let before = console::current(&t.settings, t.loss_cap);
         t.saved_settings = saved;
         t.loss_cap = cap;
         t.store.put(console::SAVED, &Value::Object(as_json));
         t.configure(settings);
         t.hold_loss_stop();
-        values
-            .iter()
-            .map(|(k, v)| format!("{}＝{}", console::label(k), if v.is_empty() { "（空）" } else { v }))
-            .collect::<Vec<_>>()
-            .join("、")
+        // (each with what 0 means where it is not plain, and what was in force before)
+        values.iter().map(|(k, v)| console::receipt(k, v, before.get(k))).collect::<Vec<_>>().join("、")
     };
     let late = on_disk(me, "设置", "回到改之前的值").await;
     if !late.is_empty() {
@@ -1719,7 +1726,7 @@ impl Taker {
             "version": version(), "now_ms": now, "region": self.region, "mode": s.mode, "env_mode": self.env_mode,
             "modes": {"off": mode_name("off"), "paper": mode_name("paper"), "on": mode_name("on")},
             "paused": self.paused, "loss_stop": self.loss_stop_why(),
-            "blocked": if s.mode == "on" { self.block(0.0, None) } else { String::new() }, "ready": self.ready(),
+            "blocked": if s.mode == "on" { self.least_block() } else { String::new() }, "ready": self.ready(),
             "not_ready": if s.mode == "on" && !self.ready() { self.not_ready_why() } else { String::new() },
             "trading_allowed": self.config.trading_allowed,
             "account": {
@@ -1741,7 +1748,7 @@ impl Taker {
             "presend": if self.presend_every().is_some() {
                 let p = &self.settings.presend;
                 json!({"every_ms": jf(p.ms), "from_s": jf(p.from_s), "until_s": jf(p.until_s), "part": p.part,
-                       "shares": p.shares, "tail_s": jf(p.tail_s), "tail_ms": jf(p.tail_ms), "tail_shares": p.tail_shares,
+                       "shares": p.shares, "over": p.over, "tail_s": jf(p.tail_s), "tail_ms": jf(p.tail_ms), "tail_shares": p.tail_shares,
                        "sent": self.presends,
                        "matched": self.presend_matched, "waits": self.presend_waits, "held": self.presend_held,
                        "feed": self.presend_feed.as_ref().map(|f| if f.ok() { "ok".to_string() } else { f.state.borrow().clone() })})

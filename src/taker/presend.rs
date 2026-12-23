@@ -9,15 +9,15 @@
 //! Never more than the rule's shares: each buys RULE_PRESEND_PART's part of them, and one goes out only while the window's
 //! orders not known done — the pre-sent ones on their way among them, counted whole — and its fills leave room for it:
 //! those on their way may all fill at once. With RULE_PRESEND_SHARES each buys that many instead (never more than the
-//! rule's shares) and RULE_PRESEND_PART of them are on their way at once — the operator's choice: one order takes a whole
-//! offer as it shows, the window then coming to as much as RULE_PRESEND_PART of them if that many meet one large offer; the
-//! pre-sending stops once the window's fills reach its shares, and the window's own order keeps to them (look counts every
-//! order on its way). Each is written down (the journal, the record) before it leaves, as a rule order is; its fate comes
-//! from the wallet's events (none subscribed: none goes out). Not taken (nothing on offer): it is dropped from the record,
-//! counted there, and a journal line says so (a restart does not look for it). Matched: the window's pre-sending ends, and
-//! the order is followed as any other (its fills, their price). No event of it PRESEND_READ_MS on: read by its hash. Once
-//! an offer at the rule's price shows, the window's own order (look) takes the rest, counting the pre-sent orders still on
-//! their way as bought.
+//! rule's shares) and up to RULE_PRESEND_PART of them are on their way at once — the operator's choice: one order takes a
+//! whole offer as it shows, the window then coming to more than its shares when several meet one large offer (12-23 07:00:
+//! 686.8 for 300) — by RULE_PRESEND_OVER_SHARES at the most, as many again when that is not set; the pre-sending stops at
+//! the first match, and the window's own order keeps to the rule's shares (look counts every order on its way). Each is
+//! written down (the journal, the record) before it leaves, as a rule order is; its fate comes from the wallet's events
+//! (none subscribed: none goes out). Not taken (nothing on offer): it is dropped from the record, counted there, and a
+//! journal line says so (a restart does not look for it). Matched: the window's pre-sending ends, and the order is followed
+//! as any other (its fills, their price). No event of it PRESEND_READ_MS on: read by its hash. Once an offer at the rule's
+//! price shows, the window's own order (look) takes the rest, counting the pre-sent orders still on their way as bought.
 use super::look::{Placed, Sending, answered_duplicate, expiry_for, sent_or_not};
 use super::*;
 use crate::predict::{outcome_for_side, parse_market, wei_units};
@@ -140,10 +140,39 @@ impl Taker {
 
     /// What a window's orders not known done (counted whole) and its fills may come to with one more pre-sent order of ``slice``
     /// out: the rule's ``shares`` — with RULE_PRESEND_SHARES, RULE_PRESEND_PART orders of ``slice`` (all of them meeting one
-    /// large offer: the most a window buys then).
+    /// large offer), and never RULE_PRESEND_OVER_SHARES past the rule's shares (not set: as many again).
     pub fn presend_ceiling(&self, shares: i64, slice: Decimal) -> Decimal {
         let p = &self.settings.presend;
-        if p.shares > 0 { slice * Decimal::from(p.part.max(1)) } else { Decimal::from(shares) }
+        if p.shares <= 0 {
+            return Decimal::from(shares);
+        }
+        let most = shares.saturating_add(p.over.unwrap_or(shares));
+        (slice * Decimal::from(p.part.max(1))).min(Decimal::from(most))
+    }
+
+    /// The most a window of ``shares`` may come to, its pre-sent orders all meeting one large offer (presend_ceiling()), or by
+    /// its own order.
+    fn presend_most(&self, shares: i64) -> i64 {
+        let slice = Decimal::from(self.settings.presend.shares.min(shares));
+        shares.max(dec_f64(self.presend_ceiling(shares, slice)) as i64)
+    }
+
+    /// The dense pre-sent orders' real pace: how many of a window's may be on their way at once — by RULE_PRESEND_PART, the
+    /// ceiling and the money left (clamp()) —, and the ms between two that leaves, each holding its shares PRESEND_FLIGHT_MS
+    /// until its fate is known. By the first of the rules that pre-send now; None without one.
+    pub fn presend_pace(&self, now: i64) -> Option<(i64, i64)> {
+        let every = (self.presend_every()? * 1000.0).round() as i64;
+        let makers = |r: &&Rule| !r.follow && !r.momentum && !r.stock() && crate::rules::live_rule(&self.settings, r);
+        let rule = crate::rules::RULES.iter().filter(makers).find(|r| self.mode_of(r) == "on")?;
+        let limit = Decimal::from(self.settings.top_price(rule.key)) / Decimal::from(100);
+        let shares = self.settings.shares_for(rule);
+        let slice = self.presend_slice(shares, limit);
+        if slice <= Decimal::ZERO {
+            return None;
+        }
+        let room = self.presend_ceiling(shares, slice).min(self.clamp(Decimal::from(1_000_000), limit, now));
+        let out = (dec_f64((room / slice).floor()) as i64).min(self.settings.presend.part.max(1));
+        Some((out, if out > 0 { every.max(PRESEND_FLIGHT_MS / out) } else { 0 }))
     }
 
     /// The salt of a window's ``n``-th pre-sent order made at ``now``: its own (the window's own order's comes from its count
@@ -164,9 +193,29 @@ impl Taker {
         let p = &self.settings.presend;
         let (part, own) = (p.part, p.shares);
         let each = if own > 0 {
+            // (each market's most: the rule's shares and what the pre-sent orders may add, RULE_PRESEND_OVER_SHARES at the most)
+            let s = &self.settings;
+            let most: Vec<(&str, i64)> = ["gold", "oil"]
+                .into_iter()
+                .filter(|m| s.on(m))
+                .map(|m| (crate::rules::market_name(m), self.presend_most(s.shares_of(m))))
+                .collect();
+            let said = match most.as_slice() {
+                [(_, a), (_, b)] if a != b => most.iter().map(|(n, m)| format!("{n} {m} 份")).collect::<Vec<_>>().join("、"),
+                _ => format!("{} 份", most.first().map(|m| m.1).unwrap_or(own)),
+            };
+            // (named where it is what holds them: RULE_PRESEND_PART orders would come to more)
+            let held = ["gold", "oil"].into_iter().filter(|m| s.on(m)).map(|m| s.shares_of(m)).any(|n| {
+                own.min(n) * part > n.saturating_add(p.over.unwrap_or(n))
+            });
+            let over = match p.over {
+                _ if !held => String::new(),
+                None => "，RULE_PRESEND_OVER_SHARES 没设＝最多到每场份数的 2 倍".to_string(),
+                Some(0) => "，RULE_PRESEND_OVER_SHARES=0＝不超过每场份数".to_string(),
+                Some(n) => format!("，RULE_PRESEND_OVER_SHARES={n}＝最多比每场份数多 {n} 份"),
+            };
             format!(
-                "每张 {own} 份（不超过每场份数）、同一时间最多 {part} 张在路上：几张同时碰上一笔大卖单时，一场最多可能买到 {} 份",
-                own * part
+                "每张 {own} 份（不超过每场份数）、同一时间最多 {part} 张在路上：几张同时碰上一笔大卖单时，一场最多可能买到 {said}{over}"
             )
         } else {
             format!("每张买规则份数的 1/{part}")
@@ -193,6 +242,19 @@ impl Taker {
             text += &format!("；暂停：{}", self.presend_held);
         }
         text
+    }
+
+    /// The pace the settings and the money leave the pre-sent orders, said when it is well short of the one set ("" when not).
+    pub fn presend_pace_text(&self) -> String {
+        let (Some(every), "on") = (self.presend_every(), self.settings.mode.as_str()) else { return String::new() };
+        match self.presend_pace(self.now()) {
+            Some((0, _)) => "预发单：余额或额度不够发一张，把每张份数（RULE_PRESEND_SHARES）改小".into(),
+            Some((out, gap)) if gap as f64 > every * 1300.0 => format!(
+                "预发单：按现在的份数和余额，同一时间只能有 {out} 张在路上，实际约每 {gap} ms 一张（设的是 {} ms）。想发得密，把每张份数（RULE_PRESEND_SHARES）改小",
+                g(every * 1000.0)
+            ),
+            _ => String::new(),
+        }
     }
 
     /// No more pre-sent orders for window ``slug``: an offer at its price seen, one of them matched — or ``why`` (said on the
@@ -444,7 +506,14 @@ impl Taker {
         let why = if dec_f64(slice * limit) < 1.0 {
             "这一场的份数太少，一张预发单不到 1 美元（Predict 不收）".to_string()
         } else if slice > room {
-            if own {
+            if own && ceiling < dense * Decimal::from(self.settings.presend.part.max(1)) {
+                // (RULE_PRESEND_OVER_SHARES is what holds it back)
+                format!(
+                    "在路上的预发单已到一场的上限（{} 份：每场 {shares} 份，最多再多 {} 份），等它们的结果",
+                    ceiling.normalize(),
+                    (ceiling - Decimal::from(shares)).normalize()
+                )
+            } else if own {
                 format!("在路上的预发单已到上限（{} 张 × {} 份），等它们的结果", self.settings.presend.part, dense.normalize())
             } else {
                 "再发一张就超过规则份数，等在途的单的结果".to_string()
