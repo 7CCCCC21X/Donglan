@@ -150,10 +150,33 @@ impl Taker {
         (slice * Decimal::from(p.part.max(1))).min(Decimal::from(most))
     }
 
-    /// The dense pre-sent orders' real pace: how many of a window's may be on their way at once — by RULE_PRESEND_PART, the
-    /// ceiling and the money left (clamp()) —, and the ms between two that leaves, each holding its shares PRESEND_FLIGHT_MS
-    /// until its fate is known. By the first of the rules that pre-send now; None without one.
-    pub fn presend_pace(&self, now: i64) -> Option<(i64, i64)> {
+    /// The money the next moment's pre-sent orders may take, and which of the limits it is by (as clamp() counts them): the
+    /// balance, what the loss line has left, what the day's cap has left — a moment past midnight has its own day's whole
+    /// line and cap. Infinite, and "" for the limit, with none known.
+    fn presend_money(&self, now: i64) -> (f64, &'static str) {
+        let s = &self.settings;
+        let (_, end) = self.presend_span();
+        let moment = |w: &W| Some(self.moment(&*w.try_borrow().ok()?)).filter(|at| *at != 0 && at + end > now);
+        let today = day_of(now);
+        let another = self.track.values().filter_map(moment).min().is_some_and(|at| day_of(at) != today);
+        let line = if another {
+            Some(self.loss_cap).filter(|cap| *cap != 0.0).map(|cap| cap - self.open_risk(None))
+        } else {
+            self.risk_left(None)
+        };
+        let spent = if another { 0.0 } else { self.spent_today(now, &s.mode) };
+        let cap = Some(s.max_day_usd).filter(|cap| *cap != 0.0).map(|cap| cap - spent);
+        [(self.usd(None), "余额"), (line, "停机线剩下的钱"), (cap, "每天上限剩下的钱")]
+            .into_iter()
+            .filter_map(|(usd, why)| Some((usd?.max(0.0), why)))
+            .fold((f64::INFINITY, ""), |least, one| if one.0 < least.0 { one } else { least })
+    }
+
+    /// The dense pre-sent orders' real pace at the next moment: how many of a window's may be on their way at once — by
+    /// RULE_PRESEND_PART, the ceiling and the money left (presend_money()) —, the ms between two that leaves, each holding its
+    /// shares PRESEND_FLIGHT_MS until its fate is known, and which money it is by ("": the ceiling). By the first of the rules
+    /// that pre-send now; None without one.
+    pub fn presend_pace(&self, now: i64) -> Option<(i64, i64, &'static str)> {
         let every = (self.presend_every()? * 1000.0).round() as i64;
         let makers = |r: &&Rule| !r.follow && !r.momentum && !r.stock() && crate::rules::live_rule(&self.settings, r);
         let rule = crate::rules::RULES.iter().filter(makers).find(|r| self.mode_of(r) == "on")?;
@@ -169,9 +192,12 @@ impl Taker {
             Some(crate::predict::most_a_share(b.market.as_ref()?, limit, self.config.fee_bps))
         };
         let each = self.track.values().find_map(each).unwrap_or(limit);
-        let room = self.presend_ceiling(shares, slice).min(self.clamp(Decimal::from(1_000_000), each, now));
+        let ceiling = self.presend_ceiling(shares, slice);
+        let (usd, short) = self.presend_money(now);
+        let money = if usd.is_finite() && each > Decimal::ZERO { (crate::rules::f64_dec(usd) / each).floor() } else { ceiling };
+        let (room, why) = if money < ceiling { (money, short) } else { (ceiling, "") };
         let out = (dec_f64((room / slice).floor()) as i64).min(self.settings.presend.part.max(1));
-        Some((out, if out > 0 { every.max(PRESEND_FLIGHT_MS / out) } else { 0 }))
+        Some((out, if out > 0 { every.max(PRESEND_FLIGHT_MS / out) } else { 0 }, why))
     }
 
     /// The salt of a window's ``n``-th pre-sent order made at ``now``: its own (the window's own order's comes from its count
@@ -243,13 +269,15 @@ impl Taker {
         text
     }
 
-    /// The pace the settings and the money leave the pre-sent orders, said when it is well short of the one set ("" when not).
+    /// The pace the settings and the money leave the pre-sent orders at the next moment, and what holds it: said when it is
+    /// well short of the one set ("" when not).
     pub fn presend_pace_text(&self) -> String {
         let (Some(every), "on") = (self.presend_every(), self.settings.mode.as_str()) else { return String::new() };
         match self.presend_pace(self.now()) {
-            Some((0, _)) => "预发单：余额或额度不够发一张，把每张份数（RULE_PRESEND_SHARES）改小".into(),
-            Some((out, gap)) if gap as f64 > every * 1300.0 => format!(
-                "预发单：按现在的份数和余额，同一时间只能有 {out} 张在路上，实际约每 {gap} ms 一张（设的是 {} ms）。想发得密，把每张份数（RULE_PRESEND_SHARES）改小",
+            Some((0, _, why)) => format!("预发单：{why}不够发一张，把每张份数（RULE_PRESEND_SHARES）改小"),
+            Some((out, gap, why)) if gap as f64 > every * 1300.0 => format!(
+                "预发单：按{}，同一时间只能有 {out} 张在路上，实际约每 {gap} ms 一张（设的是 {} ms）。想发得密，把每张份数（RULE_PRESEND_SHARES）改小",
+                if why.is_empty() { "每场份数和超买上限" } else { why },
                 g(every * 1000.0)
             ),
             _ => String::new(),

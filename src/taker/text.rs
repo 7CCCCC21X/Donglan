@@ -243,7 +243,8 @@ impl Taker {
                 self.api.keys.len()
             ));
         }
-        let read_mid = median(&mut reads.clone());
+        // (how near Predict is: by the fastest read — a large list's takes long wherever it is asked for)
+        let nearest = reads.iter().copied().fold(f64::INFINITY, f64::min);
         if !reads.is_empty() {
             parts.push(format!("读一次 {}", spread(&mut reads)));
         }
@@ -253,8 +254,8 @@ impl Taker {
         if reads.is_empty() && writes.is_empty() && connect.is_empty() {
             return "网络：还没有请求".into();
         }
-        let hint = if read_mid.is_some_and(|m| m >= 60.0) {
-            "｜一次读取超过 60 ms：这个区域离 Predict 的服务器不近，可以用 ruletaker latency 在别的区域量一下"
+        let hint = if nearest.is_finite() && nearest >= 60.0 {
+            "｜最快的一次读取也超过 60 ms：这个区域离 Predict 的服务器不近，可以用 ruletaker latency 在别的区域量一下"
         } else {
             ""
         };

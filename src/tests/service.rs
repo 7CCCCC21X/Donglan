@@ -334,6 +334,76 @@ fn a_settings_file_that_cannot_be_read_stops_the_start_and_never_reads_as_empty(
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// -- what the status says of the pace and the network --
+
+/// The pre-sent orders' pace in the status: for the next moment — one past midnight has its own day's whole loss line and cap,
+/// whatever today left —, and said by what holds it: the balance, the line, the cap, or the window's own ceiling.
+#[test]
+fn the_pre_sent_orders_pace_is_said_for_the_next_moment_and_by_what_holds_it() {
+    run(async {
+        let base = [
+            ("RULE_LEAD_MINUTES", "300"),
+            ("RULE_GOLD_SHARES", "150"),
+            ("RULE_PRESEND_MS", "40"),
+            ("RULE_PRESEND_PART", "10"),
+            ("RULE_PRESEND_SHARES", "50"),
+        ];
+        // the first moment is 11-19 01:00: hours before midnight, or on its day
+        let (evening, night) = (start() - 9 * 3_600_000 - 20 * 60_000, start() - 5 * 3_600_000 - 10 * 60_000);
+        let said = async |at: i64, more: &[(&'static str, &'static str)], usdt: u128, lost: f64| {
+            let mut pairs = base.to_vec();
+            pairs.extend_from_slice(more);
+            let r = rig(at, &pairs);
+            turn(&r).await;
+            let mut t = r.me.borrow_mut();
+            // (the balance read since that order was filled: what it took is off it)
+            (t.usdt, t.balance_asked_ms) = (Some(usdt * crate::wallet::WEI), at);
+            let rec = json!({"slug": "a", "rule": "gold_shut", "mode": "on", "start_ms": start() - DAY_MS, "end_ms": start() - DAY_MS + 900_000,
+                "pnl": -lost, "settled_day": day_of(at), "orders": [{"hash": "0x1", "state": "final", "shares": 400.0, "filled": 400.0,
+                "limit": 0.58, "at": at - 40 * 60_000, "id": "z"}]});
+            t.recs.insert("a:on".into(), rec.as_object().cloned().unwrap());
+            t.presend_pace_text()
+        };
+        let line = [("RULE_MAX_DAILY_LOSS_USD", "400")];
+        // $168.63 left of today's line: no matter to tomorrow's moment (six at once, 46 ms) …
+        assert_eq!(said(evening, &line, 5_000, 231.37).await, "");
+        // … and on the moment's own day five at once
+        assert_eq!(
+            said(night, &line, 5_000, 231.37).await,
+            "预发单：按停机线剩下的钱，同一时间只能有 5 张在路上，实际约每 56 ms 一张（设的是 40 ms）。想发得密，把每张份数（RULE_PRESEND_SHARES）改小"
+        );
+        assert_eq!(said(night, &line, 5_000, 0.0).await, "");
+        // (at 12:50 the next one is today's, 13:15 for the 18:15 window — those past midnight come after it)
+        assert!(said(start() - 17 * 3_600_000 - 10 * 60_000, &line, 5_000, 231.37).await.starts_with("预发单：按停机线剩下的钱，"));
+        // the day's cap, spent today alone; the balance, on either day
+        let cap = [("RULE_MAX_DAY_USD", "400")];
+        assert_eq!(said(evening, &cap, 5_000, 0.0).await, "");
+        assert!(said(night, &cap, 5_000, 0.0).await.starts_with("预发单：按每天上限剩下的钱，同一时间只能有 5 张在路上"));
+        for at in [evening, night] {
+            assert!(said(at, &[], 120, 0.0).await.starts_with("预发单：按余额，同一时间只能有 4 张在路上"));
+            assert_eq!(said(at, &[], 10, 0.0).await, "预发单：余额不够发一张，把每张份数（RULE_PRESEND_SHARES）改小");
+        }
+        // the ceiling itself, money enough
+        let tight = [("RULE_PRESEND_OVER_SHARES", "0")];
+        assert!(said(night, &tight, 5_000, 0.0).await.starts_with("预发单：按每场份数和超买上限，同一时间只能有 3 张在路上"));
+    });
+}
+
+/// "This region is far from Predict" goes by the fastest read: a large list takes long wherever it is asked for.
+#[test]
+fn the_network_line_judges_the_region_by_the_fastest_read() {
+    let r = rig(start() - 3_600_000, &[]);
+    let line = |reads: &[f64]| {
+        *r.me.borrow().api.trips.borrow_mut() = reads.iter().map(|ms| ("GET".to_string(), *ms)).collect();
+        r.me.borrow().net_line()
+    };
+    let far = "这个区域离 Predict 的服务器不近";
+    let near = line(&[13.0, 91.0, 120.0]);
+    assert!(near.contains("读一次 中位 91 ms（最快 13）") && !near.contains(far), "{near}");
+    assert!(line(&[70.0, 91.0, 120.0]).contains(far));
+    assert!(!line(&[]).contains(far));
+}
+
 // -- the status's first lines --
 
 #[test]

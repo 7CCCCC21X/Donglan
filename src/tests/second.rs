@@ -245,7 +245,7 @@ fn the_sizes_leave_room_for_the_fee_on_top() {
             let r = if second { presend_second(2_000, &[]).await } else { presend_rig(2_000, &[]).await };
             r.me.borrow_mut().usdt = Some(291 * WEI / 10);
             let t = r.me.borrow();
-            assert_eq!(t.presend_pace(t.now()).map(|(n, _)| n), Some(out), "{second}");
+            assert_eq!(t.presend_pace(t.now()).map(|(n, ..)| n), Some(out), "{second}");
         }
         // and judged once more as its bytes leave: another window's order meanwhile, and the cap holds the fee as well
         let r = second_rig(&[("RULE_MAX_DAY_USD", "49.5")]).await;
