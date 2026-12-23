@@ -103,8 +103,11 @@ pub type OnChange = Rc<dyn Fn(&str) -> bool>;
 #[derive(Default)]
 pub struct ConnState {
     pub subscribed: RefCell<BTreeSet<String>>,
-    pending: RefCell<HashMap<i64, (String, String)>>,
+    /// request id -> what was asked, its market, when (monotonic): the requests not answered yet
+    pending: RefCell<HashMap<i64, (&'static str, String, f64)>>,
     request_id: Cell<i64>,
+    /// the requests answered on the connection as it is
+    answered: Cell<u64>,
     pub connected: Cell<bool>,
     pub connects: Cell<u64>,
     /// books this connection brought first (with more than one connection)
@@ -160,7 +163,12 @@ pub struct BookStream {
     pub stamps: RefCell<HashMap<String, (i64, i64)>>,
     /// markets whose book in hand a REST read brought (a push of a changed book takes it off): who saw it first
     pub rest_books: RefCell<HashSet<String>>,
-    pub lags: RefCell<VecDeque<i64>>,
+    /// how long after Predict's stamp on it a pushed book was here (ms), and when (monotonic): the last 300 changes
+    lags: RefCell<VecDeque<(f64, i64)>>,
+    /// a request was answered, on any connection since the start: Predict answers them, so one left unanswered is lost
+    answers: Cell<bool>,
+    /// ANSWER_S (the tests' shorter)
+    answer_s: Cell<f64>,
     pub conns: Vec<ConnState>,
     pub stopping: Event,
     /// the tests' stand-in for a live connection
@@ -187,6 +195,12 @@ impl BookStream {
     pub const HURRY_S: f64 = 3.0;
     pub const SYNC_S: f64 = 30.0;
     pub const PING_S: f64 = 20.0;
+    /// A subscription neither answered nor followed by a book of its market within this long (s) is lost: asked for again — on
+    /// a connection that has answered nothing at all, by opening it anew.
+    pub const ANSWER_S: f64 = 5.0;
+    /// The clocks told apart (clock_off) on this many pushed books at the least, of the last CLOCK_WITHIN_S seconds.
+    pub const CLOCK_FEW: usize = 10;
+    pub const CLOCK_WITHIN_S: f64 = 600.0;
 
     pub fn new(key: &str, connections: usize) -> BookStream {
         BookStream::with_url(key, connections, PREDICT_WS_URL)
@@ -209,6 +223,8 @@ impl BookStream {
             stamps: RefCell::new(HashMap::new()),
             rest_books: RefCell::new(HashSet::new()),
             lags: RefCell::new(VecDeque::new()),
+            answers: Cell::new(false),
+            answer_s: Cell::new(Self::ANSWER_S),
             conns: (0..connections.max(1))
                 .map(|_| ConnState { backoff: Cell::new(Self::BACKOFF.0), ..Default::default() })
                 .collect(),
@@ -257,6 +273,29 @@ impl BookStream {
             return v;
         }
         self.conns.iter().any(|c| c.connected.get())
+    }
+
+    /// The pushes' own delays, the last 300 changes (ms).
+    pub fn lags_ms(&self) -> Vec<f64> {
+        self.lags.borrow().iter().map(|(_, ms)| *ms as f64).collect()
+    }
+
+    /// How far this machine's clock is ahead of Predict's (ms; under zero: behind), as the books pushed in the last
+    /// CLOCK_WITHIN_S seconds tell: Predict stamps each as it changes and it is here some tens of milliseconds later, so the
+    /// middle one's delay is the clocks' difference and that little more. None on fewer than CLOCK_FEW of them. (Every push
+    /// late reads the same as a clock ahead.)
+    pub fn clock_off(&self) -> Option<i64> {
+        let from = mono() - Self::CLOCK_WITHIN_S;
+        let mut late: Vec<f64> = self.lags.borrow().iter().filter(|(at, _)| *at >= from).map(|(_, ms)| *ms as f64).collect();
+        if late.len() < Self::CLOCK_FEW {
+            return None;
+        }
+        crate::util::median(&mut late).map(|m| m as i64)
+    }
+
+    #[cfg(test)]
+    pub fn push_lag(&self, at: f64, ms: i64) {
+        self.lags.borrow_mut().push_back((at, ms));
     }
 
     pub fn error(&self) -> String {
@@ -400,8 +439,12 @@ impl BookStream {
         // when this frame came, and what it says of itself — Predict's own time of the book (0: none stated, or one no
         // clock could have given), its version: read once, for the book's keeping and for the recording
         let wall = now_ms();
-        let stamp = data.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
-        let stamp = if stamp > 0.0 && stamp <= (wall + 60_000) as f64 { stamp as i64 } else { 0 };
+        let stated = data.get("updateTimestampMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let stamp = if stated > 0.0 && stated <= (wall + 60_000) as f64 { stated as i64 } else { 0 };
+        if stamp == 0 && stated > 0.0 && stated <= (wall + 86_400_000) as f64 {
+            // (no stamp to order books by, but it tells of a clock here that is minutes behind: clock_off)
+            push_cap(&mut self.lags.borrow_mut(), (mono(), wall - stated as i64), 300);
+        }
         let version = data.get("version").filter(|v| v.is_number()).map(|v| v.as_f64().unwrap_or(0.0));
         let sight = Sight { src: WS[n.min(WS.len() - 1)], seen: wall, stamp, version: version.map(|v| v as i64), asked: None };
         let bit = 1u8 << n.min(7);
@@ -477,7 +520,7 @@ impl BookStream {
                 self.stamps.borrow_mut().insert(mid.to_string(), (stamp, wall));
                 self.rest_books.borrow_mut().remove(mid);
                 if stamp != 0 && had {
-                    push_cap(&mut self.lags.borrow_mut(), wall - stamp, 300);
+                    push_cap(&mut self.lags.borrow_mut(), (mono(), wall - stamp), 300);
                 }
                 self.changed.borrow_mut().insert(mid.to_string());
                 self.arrivals.set(self.arrivals.get() + 1);
@@ -706,6 +749,7 @@ impl BookStream {
         c.connects.set(c.connects.get() + 1);
         c.subscribed.borrow_mut().clear();
         c.pending.borrow_mut().clear();
+        c.answered.set(0);
         let bit = 1u8 << n.min(7);
         for hand in self.here.borrow_mut().values_mut() {
             hand.1 &= !bit;
@@ -741,11 +785,36 @@ impl BookStream {
         Ok(())
     }
 
-    async fn request(&self, n: usize, ws: &mut Ws, method: &str, mid: &str) -> Result<(), String> {
+    /// Connection ``n``'s subscription that has waited longest for its answer: when it is given up (monotonic) and its request's
+    /// id; None while none waits — or Predict has answered no request yet, on any connection.
+    fn unanswered(&self, n: usize) -> Option<(f64, i64)> {
+        let pending = self.conns[n].pending.borrow();
+        if pending.is_empty() || !self.answers.get() {
+            return None;
+        }
+        let oldest = pending.iter().filter(|(_, p)| p.0 == "subscribe").min_by(|a, b| a.1.2.total_cmp(&b.1.2));
+        oldest.map(|(id, p)| (p.2 + self.answer_s.get(), *id))
+    }
+
+    /// The subscription of request ``id`` lost (unanswered): Err on a connection that has answered nothing — it is deaf, and
+    /// serves no market: opened anew —; else asked for again, taken off first in case it does stand (a second one of a
+    /// market may be refused). The other markets of the connection are not disturbed.
+    async fn ask_again(&self, n: usize, ws: &mut Ws, id: i64) -> Result<(), String> {
+        let c = &self.conns[n];
+        let Some((_, mid, _)) = c.pending.borrow_mut().remove(&id) else { return Ok(()) };
+        if c.answered.get() == 0 {
+            return Err(format!("订阅 {} 秒没有应答", crate::util::g(self.answer_s.get())));
+        }
+        crate::warn!("Predict 推送连接 {n}：市场 {mid} 的订阅 {} 秒没有应答，重新订阅", crate::util::g(self.answer_s.get()));
+        self.request(n, ws, "unsubscribe", &mid).await?;
+        self.request(n, ws, "subscribe", &mid).await
+    }
+
+    async fn request(&self, n: usize, ws: &mut Ws, method: &'static str, mid: &str) -> Result<(), String> {
         let c = &self.conns[n];
         let id = c.request_id.get() + 1;
         c.request_id.set(id);
-        c.pending.borrow_mut().insert(id, (method.to_string(), mid.to_string()));
+        c.pending.borrow_mut().insert(id, (method, mid.to_string(), mono()));
         let text = json!({"method": method, "requestId": id, "params": [format!("{TOPIC}{mid}")]}).to_string();
         ws.send_text(&text).await.map_err(|e| clean_error(&e))
     }
@@ -770,10 +839,20 @@ impl BookStream {
                 break String::new();
             }
             let now = mono();
+            let mut answer = f64::INFINITY;
+            if let Some((due, id)) = self.unanswered(n) {
+                if now >= due {
+                    if let Err(e) = self.ask_again(n, &mut ws, id).await {
+                        break e;
+                    }
+                    continue;
+                }
+                answer = due - now;
+            }
             let silent = last_message + Self::SILENT_S - now;
             let next_sync = last_sync + Self::SYNC_S - now;
             let next_ping = pong_due.unwrap_or(ping_at) - now;
-            let wait = silent.min(next_sync).min(next_ping).max(0.0);
+            let wait = silent.min(next_sync).min(next_ping).min(answer).max(0.0);
             // (the read may be given up when another branch wins: nothing read is lost — crate::ws)
             let got = tokio::select! {
                 frame = ws.recv() => Got::Frame(frame),
@@ -854,6 +933,10 @@ impl BookStream {
                 let topic = obj.get("topic").and_then(Value::as_str).unwrap_or("");
                 if let Some(mid) = topic.strip_prefix(TOPIC) {
                     let subscribed = c.subscribed.borrow().contains(mid);
+                    if !c.pending.borrow().is_empty() {
+                        // (its books come: the subscription stands, whatever became of its answer)
+                        c.pending.borrow_mut().retain(|_, p| p.0 != "subscribe" || p.1 != mid);
+                    }
                     if subscribed {
                         self.take_from(n, mid, obj.get("data").unwrap_or(&Value::Null));
                     }
@@ -871,8 +954,10 @@ impl BookStream {
                 }
                 let id = obj.get("requestId").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
                 if let Some(id) = id {
+                    self.answers.set(true);
+                    c.answered.set(c.answered.get() + 1);
                     let found = c.pending.borrow_mut().remove(&id);
-                    if let Some((method, mid)) = found {
+                    if let Some((method, mid, _)) = found {
                         let success = obj.get("success");
                         let failed = matches!(success, Some(Value::Bool(false)))
                             || (matches!(success, None | Some(Value::Null))
@@ -1175,6 +1260,133 @@ mod tests {
             s.stop();
             task.await.unwrap();
         });
+    }
+
+    /// A subscription Predict never answers, no book of its market coming: on a connection that answers others it is asked for
+    /// again — taken off first —, the connection and its other markets undisturbed; on one that has answered nothing the
+    /// connection is opened anew. While Predict has answered nothing at all since the start, nothing is made of it.
+    #[test]
+    fn a_subscription_left_unanswered_is_asked_for_again_or_the_connection_opened_anew() {
+        use crate::ws::tests::{frame, read_request, written};
+        use tokio::io::AsyncWriteExt;
+        // (a server that hears each request — (connection, method, market) — and answers with a book those ``answers`` says)
+        async fn serve(answers: impl Fn(usize, usize, &str) -> bool + 'static) -> (u16, Rc<RefCell<Vec<(usize, String, String)>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let heard = Rc::new(RefCell::new(vec![]));
+            let (kept, answers) = (heard.clone(), Rc::new(answers));
+            tokio::task::spawn_local(async move {
+                let mut conn = 0;
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    conn += 1;
+                    let (n, kept, answers) = (conn, kept.clone(), answers.clone());
+                    tokio::task::spawn_local(async move {
+                        let asked = read_request(&mut tcp).await;
+                        let key = asked.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap_or("").to_string();
+                        let head = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                            crate::ws::accept_of(&key)
+                        );
+                        tcp.write_all(head.as_bytes()).await.unwrap();
+                        loop {
+                            let frames = written(&mut tcp, 1).await;
+                            if frames.is_empty() {
+                                return;
+                            }
+                            for (_, op, data) in frames {
+                                let Ok(ask) = serde_json::from_slice::<Value>(&data) else { continue };
+                                if op != 0x1 {
+                                    continue;
+                                }
+                                let topic = ask["params"][0].as_str().unwrap().to_string();
+                                let mid = topic.strip_prefix(TOPIC).unwrap().to_string();
+                                let method = ask["method"].as_str().unwrap().to_string();
+                                kept.borrow_mut().push((n, method.clone(), mid.clone()));
+                                let times = kept.borrow().iter().filter(|h| **h == (n, method.clone(), mid.clone())).count();
+                                if !answers(n, times, &mid) {
+                                    continue;
+                                }
+                                let reply = json!({"type": "R", "requestId": ask["requestId"], "success": true}).to_string();
+                                tcp.write_all(&frame(true, false, 0x1, reply.as_bytes())).await.unwrap();
+                                if method == "subscribe" {
+                                    let book = json!({"type": "M", "topic": topic, "data": {"version": 1, "updateTimestampMs": now_ms(),
+                                                      "asks": [[0.55, 10]], "bids": [[0.45, 5]]}});
+                                    tcp.write_all(&frame(true, false, 0x1, book.to_string().as_bytes())).await.unwrap();
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (port, heard)
+        }
+        let watch = |port: u16| {
+            let s = Rc::new(BookStream::with_url("k", 1, &format!("ws://127.0.0.1:{port}/ws")));
+            s.answer_s.set(0.2);
+            s.hurry.set(true);
+            s.want(&BTreeSet::from(["m1".to_string(), "m2".to_string()]));
+            let task = tokio::task::spawn_local(s.clone().run());
+            (s, task)
+        };
+        let row = |n: usize, method: &str, mid: &str| (n, method.to_string(), mid.to_string());
+        crate::tests::run(async {
+            // m2's first request goes unanswered, m1's is answered
+            let (port, heard) = serve(|_, times, mid| mid == "m1" || times > 1).await;
+            let (s, task) = watch(port);
+            let both = || s.books.borrow().len() == 2;
+            assert!(within(3.0, both).await, "{:?}", heard.borrow());
+            let asked = heard.borrow().clone();
+            assert_eq!(asked, [row(1, "subscribe", "m1"), row(1, "subscribe", "m2"), row(1, "unsubscribe", "m2"), row(1, "subscribe", "m2")]);
+            assert_eq!((s.conns[0].connects.get(), s.conns[0].error.borrow().as_str()), (1, ""));
+            // nothing left waiting: not asked again
+            crate::sync::sleep(0.5).await;
+            assert_eq!(heard.borrow().len(), 4);
+            s.stop();
+            task.await.unwrap();
+            // the first connection answers nothing — Predict has answered before: opened anew at once
+            let (port, heard) = serve(|conn, _, _| conn > 1).await;
+            let (s, task) = watch(port);
+            s.answers.set(true);
+            let began = mono();
+            assert!(within(BookStream::HURRY_S + 2.0, || s.books.borrow().len() == 2).await, "{:?}", heard.borrow());
+            assert_eq!(s.conns[0].connects.get(), 2, "{:?} after {:.2} s", heard.borrow(), mono() - began);
+            assert!(!heard.borrow().iter().any(|h| h.1 == "unsubscribe"));
+            assert_eq!(*s.conns[0].error.borrow(), "订阅 0.2 秒没有应答");
+            s.stop();
+            task.await.unwrap();
+            // no request ever answered: nothing to measure a lost one by — left as it is
+            let (port, heard) = serve(|_, _, _| false).await;
+            let (s, task) = watch(port);
+            crate::sync::sleep(0.7).await;
+            assert_eq!((heard.borrow().len(), s.conns[0].connects.get()), (2, 1));
+            s.stop();
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn the_clocks_are_told_apart_by_the_middle_push() {
+        let s = BookStream::new("k", 1);
+        s.want(&BTreeSet::from(["m1".to_string()]));
+        let now = mono();
+        let lags = |ms: &[i64], at: f64| ms.iter().for_each(|x| s.push_lag(at, *x));
+        lags(&[40; 9], now);
+        assert_eq!(s.clock_off(), None, "too few");
+        lags(&[2_500], now);
+        assert_eq!(s.clock_off(), Some(40), "one late push is no clock");
+        lags(&[-1_300; 30], now);
+        assert_eq!(s.clock_off(), Some(-1_300));
+        // only the last minutes' count
+        s.lags.borrow_mut().clear();
+        lags(&[-1_300; 30], now - BookStream::CLOCK_WITHIN_S - 1.0);
+        assert_eq!(s.clock_off(), None);
+        // a clock here minutes behind: Predict's stamps look impossible — no order of the books by them, but told
+        for i in 0..12i64 {
+            let ahead = now_ms() + 300_000;
+            s.take("m1", &json!({"version": i, "updateTimestampMs": ahead, "asks": [[0.5, 10 + i]], "bids": []}));
+        }
+        assert!(s.clock_off().is_some_and(|off| (-301_000..=-299_000).contains(&off)), "{:?}", s.clock_off());
+        assert_eq!(s.stamp("m1").map(|x| x.0), Some(0));
     }
 
     /// A connection's loop that falls over (a bug in what a push sets off) is started again, and counted.

@@ -152,9 +152,8 @@ pub const VERIFY_AGAIN_S: f64 = 1.0;
 pub const LIVE_START_MS: i64 = 3_000;
 pub const LIVE_FULL_MS: i64 = 60_000;
 pub const LIVE_STOP_MS: i64 = 15_000;
-/// A follow rule (原油休市 4 档 on Binance's premium) buys only on an index and a mark price this fresh (ms) …
-pub const FOLLOW_STALE_MS: i64 = 5_000;
-/// … the two of one moment (their own times this close, ms) …
+/// A follow rule (原油休市 4 档 on Binance's premium) buys only on an index and a mark price that are fresh (index::STALE_MS),
+/// the two of one moment (their own times this close, ms) …
 pub const FOLLOW_PAIR_MS: i64 = 3_000;
 /// … and an index that moved within this (ms): in CME's break it creeps on every second; one standing still (as it did before
 /// 2026-05-11) says nothing of where the window settles.
@@ -267,6 +266,15 @@ pub const READY_RETRY_MS: i64 = 60_000;
 pub const STRIKE_EVERY_MS: i64 = 5_000;
 pub const STRIKE_FOR_MS: i64 = 180_000;
 pub const WARM_CONN_S: f64 = 2.0;
+/// Connections kept ready for the orders that go out one on another's heels: from WARM_AHEAD_MS before the first of them
+/// (an order's POST takes a connection 3 s fresh at the most) WARM_CONNS for a window's pre-sending, one for each US stock
+/// window about to be bought, WARM_CONNS_MOST at the most.
+pub const WARM_AHEAD_MS: i64 = 2_000;
+pub const WARM_CONNS: usize = 4;
+pub const WARM_CONNS_MOST: usize = 8;
+/// A market seen open for matching is asked its status again once that was so long ago (ms), its window's makers' moment or
+/// start near (flow::warm): one Predict halted meanwhile would refuse every order.
+pub const STATUS_OLD_MS: i64 = 20 * 60_000;
 pub const SIGN_CACHE: usize = 64;
 
 pub fn mode_rank(mode: &str) -> i32 {
@@ -534,6 +542,8 @@ pub struct Taker {
     /// the failures that last (watch.rs), by name, and when they were last looked for
     pub troubles: IndexMap<&'static str, watch::Trouble>,
     pub troubles_ms: i64,
+    /// the last turn's moment on this machine's clock (ms) and on the one that only goes on (s): mind_clock
+    pub clock_seen: (i64, f64),
     /// the push and index connections' loops that ended by themselves (BookStream::ended, IndexFeed::ended), those said
     pub ended_seen: u64,
     /// a /peers comparison under way (one at a time: each is pages of match events)
@@ -782,6 +792,7 @@ impl Taker {
             backup_error: String::new(),
             troubles: IndexMap::new(),
             troubles_ms: 0,
+            clock_seen: (0, 0.0),
             ended_seen: 0,
             comparing: false,
             checking: false,

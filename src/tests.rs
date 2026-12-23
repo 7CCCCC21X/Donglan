@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 mod confirm;
 mod ledger;
+mod timing;
 
 pub const KEY: &str = "0x4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c";
 pub const TOKEN_UP: &str = "1111111111111111111111";
@@ -76,8 +77,9 @@ pub struct FakePredict {
     pub market_delay: Cell<f64>,
     /// … and to answer the requests whose path begins so
     pub slow: RefCell<Vec<(&'static str, f64)>>,
-    /// connections asked to be kept ready (PredictApi::prewarm)
+    /// connections asked to be kept ready (PredictApi::prewarm): how often, how many the last time
     pub prewarms: Cell<usize>,
+    pub prewarmed: Cell<usize>,
     /// GET /orders/{hash}, one answer each in turn: "" as it stands, "empty" a 200 with no order in it, "timeout" lost, "hang"
     /// not answered for half a minute
     pub order_reads: RefCell<std::collections::VecDeque<&'static str>>,
@@ -519,9 +521,10 @@ impl FakePredict {
 }
 
 impl Transport for FakePredict {
-    fn prewarm<'a>(&'a self, _base: &'a str, _within: f64) -> LocalBoxFuture<'a, Res<bool>> {
+    fn prewarm<'a>(&'a self, _base: &'a str, _within: f64, count: usize) -> LocalBoxFuture<'a, Res<usize>> {
         self.prewarms.set(self.prewarms.get() + 1);
-        Box::pin(async { Ok(true) })
+        self.prewarmed.set(count);
+        Box::pin(async move { Ok(count) })
     }
 
     fn request(&self, req: Req) -> LocalBoxFuture<'_, Res<Vec<u8>>> {
@@ -5919,10 +5922,11 @@ fn pre_sent_orders_wait_for_no_slot_and_hold_none_of_the_others() {
         assert!(read.is_ok_and(|got| got.is_ok()), "a read behind none of them");
         r.sends().await;
         assert_eq!(rec_orders(&r).iter().filter(|(pre, state, _)| *pre && state == "open").count(), 12);
-        // the other orders keep to the slots they had: six at once, the seventh waits its turn — never the pre-sent orders' twenty
+        // the windows' own orders have slots of their own too (a dozen US stock windows send at one moment): ORDER_PARALLEL at
+        // once, the next one waits its turn — never on the pre-sent orders' twenty, nor on the reads' six
         let body = Rc::new(r.api.created.borrow()[0].clone());
         let landed = r.created().len();
-        let tasks: Vec<_> = (0..8)
+        let tasks: Vec<_> = (0..PredictApi::ORDER_PARALLEL + 2)
             .map(|_| {
                 let (api, body) = (api.clone(), body.clone());
                 tokio::task::spawn_local(async move {
@@ -5931,11 +5935,13 @@ fn pre_sent_orders_wait_for_no_slot_and_hold_none_of_the_others() {
             })
             .collect();
         crate::sync::sleep(0.03).await;
-        assert_eq!(r.created().len() - landed, PredictApi::PARALLEL);
+        assert_eq!(r.created().len() - landed, PredictApi::ORDER_PARALLEL);
+        let read = tokio::time::timeout(std::time::Duration::from_millis(100), api.orderbook(MID)).await;
+        assert!(read.is_ok_and(|got| got.is_ok()), "a read behind none of them");
         for task in tasks {
             let _ = task.await;
         }
-        assert_eq!(r.created().len() - landed, 8);
+        assert_eq!(r.created().len() - landed, PredictApi::ORDER_PARALLEL + 2);
     });
 }
 
@@ -9761,8 +9767,8 @@ fn one_trial_at_a_time_and_a_burst_s_orders_are_out_together() {
                 // (its answer came after the last of them was handed over: none waited for another's)
                 assert!(o.i("sent") + o.i("ms") > sent[9], "{k}: {o}");
             }
-            // six requests at a time: the last four waited for one of the first to come back, and say so
-            assert!(orders[..6].iter().all(|o| o.i("queued") < 10) && orders[6..].iter().all(|o| o.i("queued") >= 10), "{orders:?}");
+            // (the orders' own slots, more than the ten: none waited for another to come back)
+            assert!(orders.iter().all(|o| o.i("queued") < 10), "{orders:?}");
         }
         assert!(text.contains("新建连接 10 次") && text.contains("新建连接 10 ms"), "{text}");
     });
@@ -10628,13 +10634,7 @@ fn before_its_start_the_hedge_buys_down_once_the_quarter_before_is_down() {
         let rec = r.me.borrow().record(&hedge_key(), Some("on")).cloned().expect("the hedge's own record");
         assert_eq!((rec.s("side"), rec.t("hedge"), rec.i("index_set"), rec.s("rule")), ("down".to_string(), true, 2, "gold_hedge".to_string()));
         assert!(r.me.borrow().record(&slug_of(hstart()), Some("on")).is_none_or(|rec| crate::rules::orders(rec).next().is_none()));
-        // one push, both windows: Up at 55¢ for the break rule's, Down for this one's (its 50 shares held: no more)
-        r.push(HEDGE_MID, next_book(&[("0.55", "100")], &[("0.46", "100")]));
-        let created = r.created();
-        assert_eq!(created.len(), 2, "{}", hedge_word(&r));
-        assert_eq!(created[1]["data"]["order"]["tokenId"], TOKEN_UP);
         // its race: no makers' ladder, each order timed from the start
-        r.sends().await;
         let rows = crate::rules::races(&r.me.borrow().recs, "on", 0);
         let row = rows.iter().find(|x| x.s("rule") == "gold_hedge").expect("the hedge's race");
         let text = crate::rules::race_text(row);
@@ -10707,7 +10707,13 @@ fn a_hedge_window_settles_on_its_own_record() {
     run(async {
         let (r, feed) = hedge_rig(hstart() - 30_000, &[]).await;
         hedge_index(&r, &feed, "3000", None, "2999.7");
-        r.push(HEDGE_MID, next_book(&[("0.55", "100")], &[("0.46", "100")]));
+        // (the hedge's order over, its shares bought: only then the break rule's, on the other side)
+        r.api.fill_on_create.set(50.0);
+        r.push(HEDGE_MID, next_book(&[("0.70", "100")], &[("0.46", "100")]));
+        r.sends().await;
+        r.advance(taker::FILL_READ_MS);
+        orders::follow(&r.me).await;
+        r.push(HEDGE_MID, next_book(&[("0.55", "100")], &[("0.30", "100")]));
         assert_eq!(r.created().len(), 2);
         r.sends().await;
         // both filled at their prices; settled Down: the hedge won, the break rule's Up lost — each record its own

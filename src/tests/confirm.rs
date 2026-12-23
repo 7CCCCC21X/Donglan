@@ -63,6 +63,13 @@ fn what_lets_more_be_risked_is_said_and_what_tightens_is_not() {
         (&[("RULE_STOCK", "on")], &[("RULE_STOCK", "on"), ("RULE_STOCK_SHARES", "50")], "美股每场：25 → 50 份"),
         (&[("RULE_STOCK", "on")], &[("RULE_STOCK", "on"), ("RULE_STOCK_D_BPS", "5")], "美股 D 的门槛降低：7.5 → 5 基点"),
         (
+            &[("RULE_STOCK", "on"), ("RULE_STOCK_MOST_USD", "40")],
+            &[("RULE_STOCK", "on"), ("RULE_STOCK_MOST_USD", "80")],
+            "美股同一时刻合计：$40 → $80",
+        ),
+        (&[("RULE_STOCK", "on"), ("RULE_STOCK_MOST_USD", "40")], &[("RULE_STOCK", "on")], "美股同一时刻合计：$40 → 不限"),
+        (&[("RULE_STOCK", "on")], &[("RULE_STOCK", "on"), ("RULE_STOCK_MOST_USD", "40")], ""),
+        (
             &[("RULE_STOCK", "on"), ("RULE_STOCK_SIDES", "up")],
             &[("RULE_STOCK", "on"), ("RULE_STOCK_SIDES", "both")],
             "美股买的方向改了",

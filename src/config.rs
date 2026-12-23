@@ -433,6 +433,8 @@ pub struct Stock {
     pub symbols: Vec<&'static str>,
     pub cents: i64,
     pub shares: i64,
+    /// what the windows of one start may cost together (USDT; 0: no such cap)
+    pub most_usd: f64,
     pub d_bps: f64,
     pub s_bps: f64,
     /// both | up | down: the sides it buys (the other's signals recorded only)
@@ -448,6 +450,7 @@ impl Default for Stock {
             symbols: crate::rules::STOCK_SYMBOLS.to_vec(),
             cents: 53,
             shares: 25,
+            most_usd: 0.0,
             d_bps: 7.5,
             s_bps: 9.0,
             sides: "both".into(),
@@ -482,6 +485,7 @@ impl Stock {
         if !(1..=95).contains(&cents) || !(1..=100_000).contains(&shares) {
             return Err("RULE_STOCK_CENTS 是 1～95（¢，最高买价）；RULE_STOCK_SHARES 每场 1～100000 份".into());
         }
+        let most_usd = bounded(e, "RULE_STOCK_MOST_USD", 0.0, 0.0, 1_000_000.0, false)?;
         let d_bps = bounded(e, "RULE_STOCK_D_BPS", 7.5, 0.5, 100.0, false)?;
         let s_bps = bounded(e, "RULE_STOCK_S_BPS", 9.0, 0.0, 100.0, false)?;
         let sides = get(e, "RULE_STOCK_SIDES", "both").trim().to_lowercase();
@@ -490,7 +494,7 @@ impl Stock {
         }
         // (after S, read 7.8 s before the start; before the last moment an order goes out, 6 s before it)
         let at_ms = bounded(e, "RULE_STOCK_AT_MS", 6_640.0, 6_100.0, 7_700.0, true)? as i64;
-        Ok(Stock { mode, symbols, cents, shares, d_bps, s_bps, sides, at_ms })
+        Ok(Stock { mode, symbols, cents, shares, most_usd, d_bps, s_bps, sides, at_ms })
     }
     /// Whether ``sym`` (any case) is one of its symbols.
     pub fn has(&self, sym: &str) -> bool {

@@ -27,6 +27,8 @@ pub const STOCK_S_AT_MS: i64 = 8_000;
 pub const STOCK_S_ASK_MS: i64 = 7_800;
 /// 美股这条规则最晚的发单时刻：开场前这么久（其他规则是 STOP_MS 15 秒）。
 pub const STOCK_STOP_MS: i64 = 6_000;
+/// 那一次看盘口，读失败了隔这么久（秒）再读，直到上面那个时刻。
+pub const STOCK_AGAIN_S: f64 = 0.03;
 /// 美股场次提前这么久才跟上：找市场、订阅盘口。
 pub const STOCK_PLAN_MS: i64 = 4 * 60_000;
 /// 找最后一笔成交时依次看的时段（开场前 8 秒往前）：先窄后宽，一页最多 1000 笔。
@@ -337,7 +339,7 @@ impl Taker {
         let mut lines = vec![];
         let all = st.symbols.len() == crate::rules::STOCK_SYMBOLS.len();
         lines.push(format!(
-            "美股 15 分钟：{}｜{}｜{}｜≤{}¢ 整笔 {} 份｜D ≥{}、S ≥{} 基点（开场前 60 秒的 D，开场前 8 秒的 S）｜开场前 {} 秒看一次盘口",
+            "美股 15 分钟：{}｜{}｜{}｜≤{}¢ 整笔 {} 份{}｜D ≥{}、S ≥{} 基点（开场前 60 秒的 D，开场前 8 秒的 S）｜开场前 {} 秒看一次盘口",
             if st.mode == "paper" {
                 "只记录（RULE_STOCK=paper）"
             } else if self.settings.mode == "paper" {
@@ -353,6 +355,7 @@ impl Taker {
             },
             st.cents,
             st.shares,
+            if st.most_usd > 0.0 { format!("，同一时刻合计最多 ${}", g(st.most_usd)) } else { String::new() },
             g(st.d_bps),
             g(st.s_bps),
             g(st.at_ms as f64 / 1000.0)

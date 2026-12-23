@@ -43,7 +43,7 @@ impl Taker {
         };
         if self.fast {
             let listed = self.track.values().filter(|w| w.borrow().market.is_some()).count();
-            let mut lags: Vec<f64> = self.stream.lags.borrow().iter().map(|x| *x as f64).collect();
+            let mut lags = self.stream.lags_ms();
             let mut trips: Vec<f64> = self.verify_ms.iter().map(|x| *x as f64).collect();
             let (lag, trip) = (median(&mut lags), median(&mut trips));
             let in_course = self.track.values().any(|w| self.phase(&w.borrow(), now) == "live" || self.follow_ahead(&w.borrow(), now));

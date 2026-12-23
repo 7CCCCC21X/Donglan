@@ -960,7 +960,7 @@ pub async fn self_check(me: &Me) -> String {
     let t = me.borrow();
     if !t.by_market.is_empty() {
         if t.stream.connected() && t.stream.alive() {
-            let mut lags: Vec<f64> = t.stream.lags.borrow().iter().map(|x| *x as f64).collect();
+            let mut lags = t.stream.lags_ms();
             let lag = median(&mut lags);
             let (agreed, opened, _, _) = t.stream.compression();
             r.ok(format!(
@@ -969,6 +969,9 @@ pub async fn self_check(me: &Me) -> String {
                 lag.map(|l| format!("，推送延迟中位 {l:.0} ms")).unwrap_or_default(),
                 if opened > 0 && agreed == opened { "，压缩已协商（permessage-deflate）" } else { "" }
             ));
+            if let Some(off) = t.clock_word() {
+                r.warn(format!("时钟：{off}。到点发单、到点停都按这台机器的时间算；在这台虚拟机上运行 chronyc tracking 看对时"));
+            }
         } else {
             let error = t.stream.error();
             r.either(
@@ -1946,7 +1949,7 @@ impl Taker {
             .collect();
         let wait = s.fast_in(now);
         let floor = self.loss_floor();
-        let mut stream_lags: Vec<f64> = self.stream.lags.borrow().iter().map(|x| *x as f64).collect();
+        let mut stream_lags = self.stream.lags_ms();
         let packed_conns = self.stream.compression();
         let mut connect: Vec<f64> = net.connect.iter().copied().collect();
         let lag_max = lags.iter().copied().reduce(f64::max).map(|m| jf(round_to(m, 1))).unwrap_or(Value::Null);

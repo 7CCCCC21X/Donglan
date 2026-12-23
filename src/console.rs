@@ -507,6 +507,15 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "1～100000：整笔买这么多，盘口不够就这一场不买。研究建议先 25 份，对照 112 份",
                 ),
                 f(
+                    "RULE_STOCK_MOST_USD",
+                    "美股：同一时刻合计最多花",
+                    "number",
+                    json!(["0", "40", "80"]),
+                    "$",
+                    "",
+                    "0 = 不设。12 只在同一时刻开场，信号常常一起出、一起对或一起错：都买时 25 份 × 53¢ × 12 只约 $159。到了上限，后面几只这一场不买",
+                ),
+                f(
                     "RULE_STOCK_SIDES",
                     "美股：买哪边",
                     "choice",
@@ -789,6 +798,11 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
             if now.shares > was.shares {
                 say(format!("美股每场：{} → {} 份", was.shares, now.shares));
             }
+            if was.most_usd > 0.0 && now.most_usd <= 0.0 {
+                say(format!("美股同一时刻合计：${} → 不限", g(was.most_usd)));
+            } else if was.most_usd > 0.0 && now.most_usd > was.most_usd {
+                say(format!("美股同一时刻合计：${} → ${}", g(was.most_usd), g(now.most_usd)));
+            }
             let more: Vec<&str> = now.symbols.iter().filter(|s| !was.symbols.contains(s)).copied().collect();
             if !more.is_empty() {
                 say(format!("美股多做：{}", more.join("、")));
@@ -880,6 +894,7 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     );
     out.insert("RULE_STOCK_CENTS".into(), st.cents.to_string());
     out.insert("RULE_STOCK_SHARES".into(), st.shares.to_string());
+    out.insert("RULE_STOCK_MOST_USD".into(), num(st.most_usd));
     out.insert("RULE_STOCK_SIDES".into(), st.sides.clone());
     out.insert("RULE_STOCK_D_BPS".into(), num(st.d_bps));
     out.insert("RULE_STOCK_S_BPS".into(), num(st.s_bps));

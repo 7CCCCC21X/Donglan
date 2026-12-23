@@ -17,12 +17,21 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub const CANDLE_GRACE_MS: i64 = 1_500;
-pub const TRADE_STALE_SHARE: f64 = 0.02;
-pub const TRADE_STALE_MIN_MS: f64 = 5_000.0;
+/// An index older than this is not traded on (ms), whatever is left of the window: one bound for every rule that judges by it.
+pub const STALE_MS: i64 = 5_000;
 pub const REST_EVERY_S: f64 = 1.0;
 /// Binance's REST asked nothing more for this long at the least after a 429 or a 418 (s; longer when its Retry-After says
 /// so): read on every second while limited, it bans the address (418) for minutes to days.
 pub const LIMITED_WAIT_S: f64 = 60.0;
+
+/// Who a REST read of Binance's is for: each holds off by itself after a 429 (IndexFeed::read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum For {
+    /// gold and oil: the index, the start lines, the premium
+    Cards,
+    /// the US stock rule: the minutes and the last trades of a dozen symbols at once
+    Stock,
+}
 pub const PUSH_LATE_MS: i64 = 2_500;
 /// The pushes down while a window needs the index: tried again within this long (s), not after the whole of their backoff.
 pub const HURRY_S: f64 = 3.0;
@@ -57,8 +66,8 @@ pub struct IndexFeed {
     pub error: RefCell<String>,
     pub pushes: Cell<u64>,
     pub reads: Cell<u64>,
-    /// no REST request to Binance before this (mono s): limited (429) or banned (418), the wait it asked for
-    pub held_until: Cell<f64>,
+    /// no REST request to Binance before these (mono s; [For::Cards, For::Stock]): limited (429) or banned (418)
+    pub held_until: [Cell<f64>; 2],
     pub stopping: Event,
 }
 
@@ -87,7 +96,7 @@ impl IndexFeed {
             error: RefCell::new(String::new()),
             pushes: Cell::new(0),
             reads: Cell::new(0),
-            held_until: Cell::new(0.0),
+            held_until: [Cell::new(0.0), Cell::new(0.0)],
             stopping: Event::new(),
         }
     }
@@ -114,21 +123,11 @@ impl IndexFeed {
         self.prices.borrow().get(&symbol.to_uppercase()).copied()
     }
 
-    /// Why the index in hand is too old to trade on ("" while it is not).
-    pub fn price_problem(&self, symbol: &str, end_ms: i64, now_ms: i64) -> String {
-        let left = (end_ms - now_ms) as f64;
-        let limit = TRADE_STALE_MIN_MS.max(TRADE_STALE_SHARE * left);
-        let priced = *self.priced_ms.borrow().get(&symbol.to_uppercase()).unwrap_or(&0);
-        let age = (now_ms - priced) as f64;
-        if age <= limit {
-            return String::new();
-        }
-        format!(
-            "指数 {} 秒未更新，超过离结束 {:.1} 分钟时的上限 {} 秒",
-            (age / 1000.0).ceil() as i64,
-            left.max(0.0) / 60_000.0,
-            crate::util::g((limit / 100.0 + 1e-6).floor() / 10.0)
-        )
+    /// How old the index in hand is at ``now_ms`` when that is too old to trade on (STALE_MS), whole seconds; None while it is
+    /// not.
+    pub fn stale_s(&self, symbol: &str, now_ms: i64) -> Option<i64> {
+        let age = now_ms - *self.priced_ms.borrow().get(&symbol.to_uppercase()).unwrap_or(&0);
+        (age > STALE_MS).then_some((age + 999) / 1000)
     }
 
     /// The mark price held and its own time (ms).
@@ -195,7 +194,15 @@ impl IndexFeed {
     }
 
     pub async fn get(&self, path: &str, params: Vec<(String, String)>) -> Res<Value> {
-        let left = self.held_until.get() - mono();
+        self.read(For::Cards, path, params).await
+    }
+
+    /// One read of Binance's REST for ``who``. A 429 holds off the reads of the one that met it for LIMITED_WAIT_S at the
+    /// least; the other's only for as long as Binance asked — with nothing asked, till the clock's minute is over, by which its
+    /// weight is counted: the stock rule's burst of reads never costs gold and oil their index for longer than it must. A 418
+    /// (the address banned) holds off every read.
+    async fn read(&self, who: For, path: &str, params: Vec<(String, String)>) -> Res<Value> {
+        let left = self.held_until[who as usize].get() - mono();
         if left > 0.0 {
             return Err(RemoteError::new(format!("币安限流中，{} 秒后再读", left.ceil() as i64)));
         }
@@ -209,9 +216,18 @@ impl IndexFeed {
         };
         if let Err(error) = &answer {
             if matches!(error.status(), 429 | 418) {
-                // (the wait Binance asked for, a minute at the least: every REST read — the price, the candles — holds off)
-                let wait = (error.retry_after as f64).max(LIMITED_WAIT_S);
-                self.held_until.set(self.held_until.get().max(mono() + wait));
+                let asked = error.retry_after as f64;
+                let own = asked.max(LIMITED_WAIT_S);
+                let other = if error.status() == 418 {
+                    own
+                } else if asked > 0.0 {
+                    asked
+                } else {
+                    (60_000 - now_ms().rem_euclid(60_000)) as f64 / 1000.0 + 1.0
+                };
+                for (i, held) in self.held_until.iter().enumerate() {
+                    held.set(held.get().max(mono() + if i == who as usize { own } else { other }));
+                }
             }
         }
         answer
@@ -252,8 +268,8 @@ impl IndexFeed {
                 ("limit".to_string(), "200".to_string()),
             ]
         };
-        let perp = self.get("klines", span("symbol")).await?;
-        let index = self.get("indexPriceKlines", span("pair")).await?;
+        let perp = self.read(For::Stock, "klines", span("symbol")).await?;
+        let index = self.read(For::Stock, "indexPriceKlines", span("pair")).await?;
         let closes = |rows: &Value| -> BTreeMap<i64, f64> {
             let mut out = BTreeMap::new();
             for row in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
@@ -285,7 +301,7 @@ impl IndexFeed {
                     ("endTime".to_string(), at_ms.to_string()),
                     ("limit".to_string(), PAGE.to_string()),
                 ];
-                let rows = self.get("aggTrades", params).await?;
+                let rows = self.read(For::Stock, "aggTrades", params).await?;
                 let rows = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
                 for r in rows {
                     let (Some(at), Some(id)) = (r.get("T").map(as_i64), r.get("a").map(as_i64)) else { continue };
@@ -539,8 +555,11 @@ mod tests {
         assert_eq!(f.price("XAUUSDT"), Some(Decimal::from_str("4012.5").unwrap()));
         assert_eq!(f.pushes.get(), 1);
         assert!(!f.push_index("XAUUSDT", Decimal::from_str("4013").unwrap(), now - 1, now)); // older
-        assert_eq!(f.price_problem("XAUUSDT", now + 600_000, now), "");
-        assert!(f.price_problem("XAUUSDT", now + 60_000, now + 30_000).starts_with("指数 30 秒未更新"));
+        // (its age by its own time: STALE_MS at the most, whatever is left of the window)
+        assert_eq!(f.stale_s("XAUUSDT", now + STALE_MS), None);
+        assert_eq!(f.stale_s("XAUUSDT", now + STALE_MS + 1), Some(6));
+        assert_eq!(f.stale_s("XAUUSDT", now + 30_000), Some(30));
+        assert!(f.stale_s("CLUSDT", now).is_some(), "none held is as old as can be");
     }
 
     /// The pushes down while a window needs the index: tried again within HURRY_S — with none, after the whole of the wait.
@@ -610,10 +629,12 @@ mod tests {
     }
 
     #[test]
-    fn binance_limiting_holds_every_rest_read_off_for_the_wait_it_asks() {
+    fn binance_limiting_holds_rest_reads_off_for_the_wait_it_asks() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let f = IndexFeed::new(&["xauusdt"], "https://fapi.binance.test", "wss://fstream.binance.test/market");
+            let left = |who: For| f.held_until[who as usize].get() - mono();
+            let free = || f.held_until.iter().for_each(|h| h.set(0.0));
             let asked = Rc::new(Cell::new(0));
             let seen = asked.clone();
             let getter: Getter = Rc::new(move |_, _| {
@@ -630,20 +651,39 @@ mod tests {
             }
             assert!(f.read_candle("XAUUSDT", 1_795_039_140_000).await.is_err());
             assert_eq!(asked.get(), 1);
-            assert!(f.held_until.get() - mono() > LIMITED_WAIT_S - 1.0);
-            // a ban (418) asks longer: held for as long
-            f.held_until.set(0.0);
+            assert!(left(For::Cards) > LIMITED_WAIT_S - 1.0);
+            // the stock rule's reads: for the 7 s asked, no longer
+            assert!((6.0..7.1).contains(&left(For::Stock)), "{}", left(For::Stock));
+            // met by the stock rule's read, the other way round: gold and oil read again after the 7 s
+            free();
+            assert!(f.basis_bars("AAPLUSDT", 0, 60_000).await.is_err());
+            assert_eq!(asked.get(), 2);
+            assert!(left(For::Stock) > LIMITED_WAIT_S - 1.0);
+            assert!((6.0..7.1).contains(&left(For::Cards)), "{}", left(For::Cards));
+            assert!(f.last_trade("AAPLUSDT", 1_000, &[1_000]).await.unwrap_err().msg.starts_with("币安限流中"));
+            assert_eq!(asked.get(), 2);
+            // no wait stated: the others' till the clock's minute is over, by which Binance counts
+            free();
+            let getter: Getter =
+                Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::new("HTTP 429: Too many requests")) }));
+            *f.getter.borrow_mut() = Some(getter);
+            assert!(f.last_trade("AAPLUSDT", 1_000, &[1_000]).await.is_err());
+            assert!(left(For::Stock) > LIMITED_WAIT_S - 1.0);
+            let turn = (60_000 - now_ms().rem_euclid(60_000)) as f64 / 1000.0 + 1.0;
+            assert!((left(For::Cards) - turn).abs() < 0.5 || turn > 60.5, "{} {turn}", left(For::Cards));
+            // a ban (418) asks longer: every read held for as long
+            free();
             let getter: Getter =
                 Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::retry("HTTP 418: banned", 600)) }));
             *f.getter.borrow_mut() = Some(getter);
             assert!(f.read_price("XAUUSDT").await.is_err());
-            assert!(f.held_until.get() - mono() > 599.0);
+            assert!(left(For::Cards) > 599.0 && left(For::Stock) > 599.0);
             // anything else (a 503): no hold
-            f.held_until.set(0.0);
+            free();
             let getter: Getter = Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::new("HTTP 503: down")) }));
             *f.getter.borrow_mut() = Some(getter);
             assert!(f.read_price("XAUUSDT").await.is_err());
-            assert_eq!(f.held_until.get(), 0.0);
+            assert!(f.held_until.iter().all(|h| h.get() == 0.0));
         });
     }
 

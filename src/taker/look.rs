@@ -710,7 +710,19 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
     let (bids, asks, from_push, read_stamp) = match pushed {
         Some((b, a)) => (b, a, true, 0),
         None => {
-            let (b, a, stamp) = api.orderbook_stamped(&mid).await?;
+            let (b, a, stamp) = if rule.stock() {
+                let start = w.borrow().start;
+                let read = stock_book(me, &api, &mid, start).await;
+                match read {
+                    Ok(book) => book,
+                    Err(why) => {
+                        stock_missed(me, slug, w, format!("盘口没读到（{why}），这一场不买"), None);
+                        return Ok(());
+                    }
+                }
+            } else {
+                api.orderbook_stamped(&mid).await?
+            };
             match stream.held(&mid) {
                 Some(got) if got.2 > asked => {
                     stream.changed.borrow_mut().remove(&mid);
@@ -834,6 +846,10 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 b.word = format!("这一场已有 {} 张单在途，等它们的结果", out.len());
                 return Ok(());
             }
+            if t.other_side_out(slug) {
+                b.word = OTHER_SIDE_OUT.into();
+                return Ok(());
+            }
             let claimed = f64_dec(rec.map(claims).unwrap_or(0.0));
             let fresh = there - claimed;
             if fresh < Decimal::ONE {
@@ -859,8 +875,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 take = take.min(afford);
             }
         }
-        if t.settings.max_day_usd != 0.0 {
-            let left = t.settings.max_day_usd - t.spent_today(now, t.mode_of(rule));
+        // (real orders': what a rule only records is a sample of its windows, cut short by no cap)
+        if t.settings.max_day_usd != 0.0 && t.mode_of(rule) == "on" {
+            let left = t.settings.max_day_usd - t.spent_today(now, "on");
             take = take.min(f64_dec(left.max(0.0)) / limit);
             if left < 1.0 {
                 b.word = format!(
@@ -888,28 +905,19 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if rule.stock() && take < room.floor() {
             // (a US stock window buys its shares whole or not at all: the book short of them at its price — or the money, the
             // day's cap, the loss line —, its one look ends here)
-            let why = format!(
-                "盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够 {} 份整笔（或余额、额度不够），这一场不买",
-                word_of(b.side()),
-                dg(there),
-                room.floor()
-            );
-            if let Some(st) = b.stock.as_mut() {
-                st.insert("why".into(), json!(why));
-                st.insert("depth".into(), jf(dec_f64(there)));
-            }
-            b.word = why;
-            let snapshot = (slug.to_string(), b.stock.clone());
+            let why = if there < room {
+                format!(
+                    "盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够 {} 份整笔，这一场不买",
+                    word_of(b.side()),
+                    dg(there),
+                    room.floor()
+                )
+            } else {
+                format!("余额或额度只够 {take} 份，不够 {} 份整笔，这一场不买", room.floor())
+            };
             drop(b);
             drop(t);
-            if let Some(st) = snapshot.1 {
-                let mut t = me.borrow_mut();
-                let key = t.key_of(&snapshot.0, None);
-                if let Some(rec) = t.recs.get_mut(&key) {
-                    rec.insert("stock".into(), Value::Object(st));
-                }
-                t.save_key(&key);
-            }
+            stock_missed(me, slug, w, why, (there < room).then_some(there));
             return Ok(());
         }
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
@@ -935,6 +943,91 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         return Ok(());
     }
     place(me, slug, w, rule, &levels, take, limit, course).await
+}
+
+/// A US stock window's book read for its one look: a read that failed is tried again, a book pushed meanwhile taken, until the
+/// window's last moment (STOCK_STOP_MS before its ``start``); why there is none by then.
+async fn stock_book(me: &Me, api: &Rc<PredictApi>, mid: &str, start: i64) -> Result<(Vec<Level>, Vec<Level>, i64), String> {
+    let mut why = String::new();
+    loop {
+        let left = start - super::stock::STOCK_STOP_MS - me.borrow().now();
+        if left <= 0 {
+            return Err(if why.is_empty() { "最后几百毫秒里没读完".into() } else { why });
+        }
+        let limit = std::time::Duration::from_millis(left as u64);
+        match tokio::time::timeout(limit, api.orderbook_stamped(mid)).await {
+            Ok(Ok(book)) => return Ok(book),
+            Ok(Err(error)) => why = clean(&error),
+            Err(_) => return Err("开场前 6 秒还没读回来".into()),
+        }
+        crate::sync::sleep(super::stock::STOCK_AGAIN_S).await;
+        let pushed = me.borrow().stream.book(mid);
+        if let Some((bids, asks)) = pushed {
+            return Ok(((*bids).clone(), (*asks).clone(), 0));
+        }
+    }
+}
+
+/// A US stock window's one look ended with nothing bought: ``why``, in its word and on its record (``there``: the shares its
+/// book had at the rule's price, too few).
+fn stock_missed(me: &Me, slug: &str, w: &W, why: String, there: Option<Decimal>) {
+    let mut t = me.borrow_mut();
+    let state = {
+        let mut b = w.borrow_mut();
+        b.word = why.clone();
+        let st = b.stock.get_or_insert_with(Obj::new);
+        st.insert("why".into(), json!(why));
+        if let Some(there) = there {
+            st.insert("depth".into(), jf(dec_f64(there)));
+        }
+        st.clone()
+    };
+    let key = t.key_of(slug, None);
+    if let Some(rec) = t.recs.get_mut(&key) {
+        rec.insert("stock".into(), Value::Object(state));
+        t.save_key(&key);
+    }
+}
+
+/// The word of a window held back by Taker::other_side_out().
+const OTHER_SIDE_OUT: &str = "同一场反方向的单还没有结果或没撤完，等它撤掉再买（不和自己的单成交）";
+
+impl Taker {
+    /// Whether the other window on ``key``'s market (黄金休市跌后买跌 beside 黄金休市 4 档: two sides, each followed under its
+    /// own key) has an order that may rest on the book: buying this side would meet it — Predict trades nobody with
+    /// themselves, it drops the taker's order. (Withdrawn a second and a half after it went; a pre-sent one never rests.)
+    pub fn other_side_out(&self, key: &str) -> bool {
+        let slug = crate::rules::market_slug(key);
+        let other = if slug == key { format!("{key}{}", crate::rules::HEDGE_SUFFIX) } else { slug.to_string() };
+        self.recs.get(&rid(&other, "on")).is_some_and(|rec| open_orders(rec).iter().any(|o| !o.t("presend")))
+    }
+
+    /// Why a US stock order of ``usd`` may not go out beside those of the windows starting with its own ("" when it may):
+    /// RULE_STOCK_MOST_USD, what a start's US stock windows may cost together.
+    pub fn stock_over(&self, start: i64, usd: f64) -> String {
+        let most = self.settings.stock.most_usd;
+        if most <= 0.0 {
+            return String::new();
+        }
+        let recs = self.track.iter().filter(|(_, w)| {
+            w.try_borrow().map_or_else(|_| false, |b| b.rule().stock() && b.start == start)
+        });
+        let out: f64 = recs.filter_map(|(slug, _)| self.recs.get(&rid(slug, "on"))).flat_map(crate::rules::orders).map(spent).sum();
+        if out + usd <= most + 0.005 {
+            return String::new();
+        }
+        format!(
+            "同一时刻开场的美股已经买了 ${}，再买 ${} 会超过合计上限 ${}（RULE_STOCK_MOST_USD），这一场不买",
+            comma(out, 2),
+            comma(usd, 2),
+            g(most)
+        )
+    }
+}
+
+/// What an order cost, or may yet: the fills once it is over, the whole of it before that.
+fn spent(o: &Obj) -> f64 {
+    if crate::rules::is_final(o.state()) { o.f("filled") * crate::rules::order_avg(o) } else { o.f("shares") * o.f("limit") }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1013,7 +1106,26 @@ pub async fn place(
         let (bought, count) = t.recs.get(&key).map(|r| (held(r), own_count(r))).unwrap_or((0.0, 0));
         let room = Decimal::from(t.settings.shares_for(rule)) - f64_dec(bought);
         let take = t.clamp(take.min(room), limit, now);
+        if rule.stock() {
+            // (whole or not at all, by the records as they stand now — the batch's other windows' orders among them —, and
+            // within what the batch may cost)
+            let why = if take < room.floor() {
+                format!("余额或额度只够 {take} 份，不够 {} 份整笔，这一场不买", room.floor())
+            } else {
+                t.stock_over(b.start, dec_f64(take * limit))
+            };
+            if !why.is_empty() {
+                drop(b);
+                drop(held_t);
+                stock_missed(me, slug, w, why, None);
+                return Ok(());
+            }
+        }
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
+            return Ok(());
+        }
+        if t.other_side_out(slug) {
+            b.word = OTHER_SIDE_OUT.into();
             return Ok(());
         }
         let why = t.block(dec_f64(take * limit), None);

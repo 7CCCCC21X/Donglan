@@ -82,9 +82,9 @@ pub struct Req {
 
 pub trait Transport {
     fn request(&self, req: Req) -> LocalBoxFuture<'_, Res<Vec<u8>>>;
-    /// A fresh connection to ``base`` kept ready (http::prewarm): Ok(true) when one was opened now. The stand-ins keep none.
-    fn prewarm<'a>(&'a self, _base: &'a str, _within: f64) -> LocalBoxFuture<'a, Res<bool>> {
-        Box::pin(async { Ok(false) })
+    /// ``count`` fresh connections to ``base`` kept ready (http::prewarm): how many were opened now. The stand-ins keep none.
+    fn prewarm<'a>(&'a self, _base: &'a str, _within: f64, _count: usize) -> LocalBoxFuture<'a, Res<usize>> {
+        Box::pin(async { Ok(0) })
     }
 }
 
@@ -107,8 +107,8 @@ impl Transport for Live {
         })
     }
 
-    fn prewarm<'a>(&'a self, base: &'a str, within: f64) -> LocalBoxFuture<'a, Res<bool>> {
-        Box::pin(async move { crate::http::http().prewarm(base, within).await })
+    fn prewarm<'a>(&'a self, base: &'a str, within: f64, count: usize) -> LocalBoxFuture<'a, Res<usize>> {
+        Box::pin(async move { crate::http::http().prewarm(base, within, count).await })
     }
 }
 
@@ -291,6 +291,7 @@ pub struct Created {
 /// The withdrawal of orders by their ids: the one request that goes out even while every key cools — and one not answered
 /// within REMOVE_TIMEOUT s is given up, to be asked again (asking twice does no harm; a rest left on the book does).
 const REMOVE_PATH: &str = "/orders/remove";
+const ORDERS_PATH: &str = "/orders";
 pub const REMOVE_TIMEOUT: f64 = 4.0;
 
 pub struct PredictApi {
@@ -322,6 +323,7 @@ pub struct PredictApi {
     auth_lock: Mutex<()>,
     gate: Semaphore,
     read_gate: Semaphore,
+    order_gate: Semaphore,
     presend_gate: Semaphore,
     pub calls: Cell<u64>,
     pub limited: RefCell<VecDeque<f64>>,
@@ -337,11 +339,15 @@ pub struct PredictApi {
 }
 
 impl PredictApi {
+    /// The reads' slots (READ_PARALLEL of the ordinary ones, the others kept for those that hurry).
     pub const PARALLEL: usize = 6;
     pub const READ_PARALLEL: usize = 4;
+    /// The orders' and their withdrawals' own slots: a dozen US stock windows send at one moment, half a second before their
+    /// last one — six at a time, the second half would wait for the first's answers; and no withdrawal waits for a read.
+    pub const ORDER_PARALLEL: usize = 16;
     /// The pre-sent orders' own slots (create_presend), as many as may be on their way at once (RULE_PRESEND_PART at the
     /// most): with Predict slow to answer — 0.3 to 1.2 s a POST in the windows of 12-15 and 12-16 — they neither wait for one
-    /// another nor hold a slot of the PARALLEL the window's own order, a cancel or a read goes through.
+    /// another nor hold a slot the window's own order, a withdrawal or a read goes through.
     pub const PRESEND_PARALLEL: usize = crate::config::PRESEND_PART_MAX as usize;
     pub const BACKOFF_SECONDS: f64 = 20.0;
     /// The longest one answer may keep a key still (s), whatever its Retry-After says: asked again then, and told again to wait
@@ -370,6 +376,7 @@ impl PredictApi {
             auth_lock: Mutex::new(()),
             gate: Semaphore::new(Self::PARALLEL),
             read_gate: Semaphore::new(Self::READ_PARALLEL),
+            order_gate: Semaphore::new(Self::ORDER_PARALLEL),
             presend_gate: Semaphore::new(Self::PRESEND_PARALLEL),
             calls: Cell::new(0),
             limited: RefCell::new(VecDeque::new()),
@@ -510,8 +517,8 @@ impl PredictApi {
         RemoteError::retry(format!("Predict 接口限流冷却中（{n} 秒后重试）"), n)
     }
 
-    /// One request: the key's token, a slot (a read takes one of the reads' slots first; a pre-sent order — its trace says
-    /// so — one of the pre-sent orders' own), then the request. ``gate``: an order's check, judged inside the slot right
+    /// One request: the key's token, a slot (a read takes one of the reads' slots first; an order or a withdrawal one of the
+    /// orders' own; a pre-sent order — its trace says so — one of the pre-sent orders'), then the request. ``gate``: an order's check, judged inside the slot right
     /// before the bytes go out (and again once a new connection is up). An explicit success=false is a refusal.
     pub async fn call(
         &self,
@@ -549,6 +556,9 @@ impl PredictApi {
         self.calls.set(self.calls.get() + 1);
         let (raw, began) = if trace.as_ref().is_some_and(|t| t.presend.get()) {
             let _slot = self.presend_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
+            self.send(path, payload, timeout, gate, trace).await?
+        } else if method == "POST" && matches!(path, ORDERS_PATH | REMOVE_PATH) {
+            let _slot = self.order_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
             self.send(path, payload, timeout, gate, trace).await?
         } else if priority {
             let _slot = self.gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
@@ -768,10 +778,10 @@ impl PredictApi {
         self.sign_in().await.map(|_| ())
     }
 
-    /// A just-opened connection to Predict parked for the next order, when none was used within ``within`` seconds (no request
-    /// over it: nothing of the key's budget).
-    pub async fn prewarm(&self, within: f64) -> Res<bool> {
-        self.transport.prewarm(&self.base, within).await
+    /// ``count`` connections to Predict parked for the next orders, those used within ``within`` seconds counted (no request over
+    /// them: nothing of the key's budget): how many were opened now.
+    pub async fn prewarm(&self, within: f64, count: usize) -> Res<usize> {
+        self.transport.prewarm(&self.base, within, count).await
     }
 
     /// Signed in ahead: renewed once the token has less than AUTH_RENEW_S left (the readiness loop and the warm-up before a
@@ -869,7 +879,7 @@ impl PredictApi {
         }
         let trace = Rc::new(crate::http::Trace::default());
         trace.presend.set(presend);
-        let answer = self.authed_traced("POST", "/orders", Some(body), ORDER_TIMEOUT, true, gate, Some(trace.clone())).await?;
+        let answer = self.authed_traced("POST", ORDERS_PATH, Some(body), ORDER_TIMEOUT, true, gate, Some(trace.clone())).await?;
         let shown = || brief_error(&serde_json::to_string(&answer).unwrap_or_default(), 120);
         let Some(data) = answer.get("data").and_then(Value::as_object) else {
             return Err(RemoteError::new(format!("下单应答没有可读的内容（订单可能已被接受，按哈希核对）：{}", shown())));

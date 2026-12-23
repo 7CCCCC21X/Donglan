@@ -69,9 +69,8 @@ impl Taker {
         };
         let before = crate::rules::dec_f64(before);
         let Some(price) = feed.price(symbol).filter(|p| *p > Decimal::ZERO) else { return "还没有币安实时指数".into() };
-        let priced = *feed.priced_ms.borrow().get(symbol).unwrap_or(&0);
-        if now - priced > FOLLOW_STALE_MS {
-            return format!("币安指数 {} 秒没更新，不买", (now - priced + 999) / 1000);
+        if let Some(s) = feed.stale_s(symbol, now) {
+            return format!("币安指数 {s} 秒没更新，不买");
         }
         let price = crate::rules::dec_f64(price);
         if now < w.start {
@@ -135,6 +134,14 @@ impl Taker {
 
     pub fn over(&self, w: &Win, now: i64) -> bool {
         self.over_at(w.rule(), w.start, now)
+    }
+
+    /// Whether window ``w``, its market seen open for matching, is to have its status read again: STATUS_OLD_MS since the last
+    /// read, its makers' moment or its start within NEAR_MS.
+    pub fn status_old(&self, w: &Win, now: i64) -> bool {
+        let at = self.moment(w);
+        let near = |at: i64| at != 0 && at - NEAR_MS <= now && now <= at;
+        now - w.status_ms.max(w.open_ms) >= STATUS_OLD_MS && (near(at) || near(w.start))
     }
 
     pub fn rushing(w: &Win) -> bool {
@@ -216,8 +223,10 @@ impl Taker {
         }
         for w in self.track.values() {
             let w = w.borrow();
-            let mut spans =
-                vec![(w.start - NEAR_MS, if self.live_cents(w.rule()) > 0 { w.end() - LIVE_STOP_MS } else { w.start - STOP_MS })];
+            let mut spans = vec![(
+                w.start - NEAR_MS,
+                if self.live_cents(w.rule()) > 0 { w.end() - LIVE_STOP_MS } else { w.start - stop_of(w.rule()) },
+            )];
             if w.rule().follow && live_rule(&self.settings, w.rule()) {
                 spans.push((self.follow_from(&w) - WARM_MS, w.start - STOP_MS));
             }
@@ -355,7 +364,7 @@ impl Taker {
     /// against the start plus the part of the premium it still creeps through (rules::follow_edges). A side once the expected
     /// lead reaches RULE_OIL_SHUT_BPS (in the course RULE_OIL_SHUT_LIVE_BPS) and the window has not bought the other one; none
     /// while the index or the mark is stale
-    /// (FOLLOW_STALE_MS), the two are not of one moment, or the index stands still (FOLLOW_STILL_MS: CME's break before
+    /// (index::STALE_MS), the two are not of one moment, or the index stands still (FOLLOW_STILL_MS: CME's break before
     /// 2026-05-11 — the premium then says nothing of where the window settles).
     pub fn lean(&self, slug: &str, w: &Win, now: i64) -> Lean {
         let f = &self.settings.follow;
@@ -392,7 +401,7 @@ impl Taker {
 
     /// Binance's numbers for window ``w`` now, as a rule on its premium judges them (premium_view's PremiumView), the point the
     /// index stands still at ``mid_bps``; Err((why, the premium as read when it was)) while they cannot be judged: no index or
-    /// mark price, one stale (FOLLOW_STALE_MS), the two not of one moment (FOLLOW_PAIR_MS), the index standing still
+    /// mark price, one stale (index::STALE_MS), the two not of one moment (FOLLOW_PAIR_MS), the index standing still
     /// (FOLLOW_STILL_MS: CME's break before 2026-05-08 — the premium then says nothing of where the window settles), in the
     /// course its start line not read yet.
     pub fn premium_view(&self, w: &Win, now: i64, mid_bps: f64) -> Result<PremiumView, (String, Option<f64>)> {
@@ -401,9 +410,8 @@ impl Taker {
         let Some(index) = feed.price(symbol).filter(|p| *p > Decimal::ZERO) else {
             return Err(("还没有币安实时指数".into(), None));
         };
-        let priced = *feed.priced_ms.borrow().get(symbol).unwrap_or(&0);
-        if now - priced > FOLLOW_STALE_MS {
-            return Err((format!("币安指数 {} 秒没更新，不按价差买", (now - priced + 999) / 1000), None));
+        if let Some(s) = feed.stale_s(symbol, now) {
+            return Err((format!("币安指数 {s} 秒没更新，不按价差买"), None));
         }
         let Some((mark, mark_at)) = feed.mark(symbol).filter(|m| m.0 > Decimal::ZERO) else {
             return Err(("还没有币安标记价".into(), None));
@@ -580,9 +588,8 @@ impl Taker {
             return "还没读到这一场的起点价".into();
         }
         let Some(price) = price.filter(|p| *p > Decimal::ZERO) else { return "还没有实时指数".into() };
-        let why = feed.price_problem(symbol, w.end(), now);
-        if !why.is_empty() {
-            return why;
+        if let Some(s) = feed.stale_s(symbol, now) {
+            return format!("币安指数 {s} 秒没更新，不买");
         }
         let up = rule.side == "up";
         let line = if up { *lines.iter().max().unwrap_or(&lines[0]) } else { *lines.iter().min().unwrap_or(&lines[0]) };
@@ -1266,6 +1273,7 @@ pub async fn turn(me: &Me) {
     let (order, warm) = {
         let mut t = me.borrow_mut();
         t.ticks += 1;
+        t.mind_clock();
         t.check_loss_stop("");
         let now = t.now();
         t.feed_upkeep(now);
@@ -1444,24 +1452,41 @@ async fn warm_inner(me: &Me) -> Res<()> {
         list
     };
     for (slug, w) in windows {
-        let (mid, api) = {
+        let (mid, api, seen_open) = {
             let t = me.borrow();
             let b = w.borrow();
-            if b.market.is_none() || b.open_ms != 0 || t.stop.is_set() || !t.track.contains_key(&slug) {
+            if b.market.is_none() || t.stop.is_set() || !t.track.contains_key(&slug) {
                 continue;
             }
-            (b.mid().unwrap_or_default(), t.api.clone())
+            if b.open_ms != 0 && !t.status_old(&b, t.now()) {
+                continue;
+            }
+            (b.mid().unwrap_or_default(), t.api.clone(), b.open_ms != 0)
         };
         let now = {
             let mut t = me.borrow_mut();
             t.reads += 1;
             t.now()
         };
-        let market = api.market(&mid, false).await?;
+        let market = match api.market(&mid, false).await {
+            Ok(market) => market,
+            Err(_) if seen_open => continue, // (open as far as anyone knows: the next warm-up asks again)
+            Err(error) => return Err(error),
+        };
         let mut b = w.borrow_mut();
         let open = status_open(&market);
+        let status = market.s("tradingStatus");
         b.market = Some(with_slug(market, &slug));
         b.status_ms = now;
+        if seen_open {
+            if !open && !status.is_empty() {
+                // (as a market not opened yet: asked at the rush's pace once an offer shows, bought on when it is open again)
+                (b.open_ms, b.rushed, b.rush_reads) = (0, false, 0);
+                drop(b);
+                me.borrow_mut().note(&format!("{slug}：撮合开过，现在又停了（{status}），等它再开"));
+            }
+            continue;
+        }
         if open {
             b.open_ms = now;
             b.open_wall = now_ms();
@@ -1668,11 +1693,17 @@ pub fn verify_tick(me: &Me) {
 pub fn keep_warm(me: &Me, now: i64) {
     let mid = {
         let t = me.borrow();
-        if t.settings.mode != "on" || running(&t.verifying) || t.cooling() > 0.0 {
+        if t.settings.mode != "on" || t.cooling() > 0.0 {
             return;
         }
-        let fresh = crate::http::http().pool_fresh(&t.api.host, 443);
-        if fresh.is_some_and(|f| f < WARM_CONN_S) {
+        let http = crate::http::http();
+        let many = t.conns_wanted(now);
+        if many > 1 && http.pool_ready(&t.api.host, 443, WARM_CONN_S) < many && t.block(0.0, None).is_empty() {
+            drop(t);
+            park(me, many);
+            return;
+        }
+        if running(&t.verifying) || http.pool_fresh(&t.api.host, 443).is_some_and(|f| f < WARM_CONN_S) {
             return;
         }
         if !t.block(0.0, None).is_empty() {
@@ -1703,13 +1734,35 @@ pub fn keep_warm(me: &Me, now: i64) {
     me.borrow_mut().verifying = Some(task);
 }
 
+impl Taker {
+    /// How many connections the orders about to go out one on another's heels want ready (WARM_CONNS, WARM_CONNS_MOST); 0 —
+    /// none are due within WARM_AHEAD_MS.
+    pub fn conns_wanted(&self, now: i64) -> usize {
+        let soon = |at: i64| at - WARM_AHEAD_MS <= now && now < at;
+        let (mut presend, mut stock) = (false, 0);
+        for w in self.track.values() {
+            let b = w.borrow();
+            let rule = b.rule();
+            if b.market.is_none() || b.open_ms == 0 || self.mode_of(rule) != "on" {
+                continue;
+            }
+            if rule.stock() {
+                let d = b.stock.as_ref().and_then(|st| st.get("d")).and_then(Value::as_f64);
+                let near = soon(b.start - self.settings.stock.at_ms);
+                stock += usize::from(near && d.is_some_and(|d| d.abs() >= self.settings.stock.d_bps));
+            } else if self.presend_every().is_some() && !b.presend_over && live_rule_at(&self.settings, rule, b.start) {
+                let at = self.moment(&b);
+                presend |= at != 0 && soon(at + self.presend_span().0);
+            }
+        }
+        stock.max(if presend { WARM_CONNS } else { 0 }).min(WARM_CONNS_MOST)
+    }
+}
+
 /// A just-opened connection to Predict parked for an order (PredictApi::prewarm), while a window may buy at any moment.
 fn prewarm(me: &Me, now: i64) {
-    let api = {
+    {
         let t = me.borrow();
-        if running(&t.prewarming) {
-            return;
-        }
         let buyable = t.track.iter().any(|(slug, w)| {
             let b = w.borrow();
             let phase = t.phase(&b, now);
@@ -1723,12 +1776,20 @@ fn prewarm(me: &Me, now: i64) {
         if !buyable {
             return;
         }
-        t.api.clone()
-    };
-    let task = spawn(async move {
-        let _ = api.prewarm(WARM_CONN_S).await; // (no connection to be had now: the order makes its own, as before)
-    });
-    me.borrow_mut().prewarming = Some(task);
+    }
+    park(me, 1);
+}
+
+/// ``count`` connections to Predict parked for orders, one such task at a time.
+fn park(me: &Me, count: usize) {
+    let mut t = me.borrow_mut();
+    if running(&t.prewarming) {
+        return;
+    }
+    let api = t.api.clone();
+    t.prewarming = Some(spawn(async move {
+        let _ = api.prewarm(WARM_CONN_S, count).await; // (none to be had now: the orders make their own, as before)
+    }));
 }
 
 pub async fn verify_status(me: Me, slug: String, w: W) {

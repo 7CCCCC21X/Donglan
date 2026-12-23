@@ -9,11 +9,12 @@
 //! them; a POST is never redirected).
 use crate::util::{RemoteError, Res, clean_error, http_error_text, mono};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -139,12 +140,75 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
+// --- the addresses --------------------------------------------------------------------------------------------------------
+/// A host's addresses are asked for again once they are this old (s) — beside the connection that found them so, which uses
+/// the ones in hand — …
+const DNS_FRESH_S: f64 = 60.0;
+/// … and used for this long at the most (s) while no new ones are to be had: a name server down for a while keeps no
+/// connection from being opened.
+const DNS_KEEP_S: f64 = 3_600.0;
+
+struct Known {
+    addrs: Vec<SocketAddr>,
+    at: f64,
+    /// asked for again, the answer not here yet
+    asking: bool,
+}
+
+static DNS: Mutex<BTreeMap<(String, u16), Known>> = Mutex::new(BTreeMap::new());
+
+fn known() -> std::sync::MutexGuard<'static, BTreeMap<(String, u16), Known>> {
+    DNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn look_up(host: String, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let found: io::Result<Vec<SocketAddr>> = tokio::net::lookup_host((host.as_str(), port)).await.map(Iterator::collect);
+    let mut held = known();
+    let key = (host, port);
+    match found {
+        Ok(addrs) if !addrs.is_empty() => {
+            held.insert(key, Known { addrs: addrs.clone(), at: mono(), asking: false });
+            Ok(addrs)
+        }
+        other => {
+            if let Some(k) = held.get_mut(&key) {
+                k.asking = false; // (asked again by the next connection; the ones in hand kept)
+            }
+            Err(other.err().unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address")))
+        }
+    }
+}
+
+/// host:port's addresses: those in hand (true), or looked up now.
+async fn addresses(host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
+    let held = {
+        let mut held = known();
+        held.get_mut(&(host.to_string(), port)).filter(|k| mono() - k.at <= DNS_KEEP_S).map(|k| {
+            let due = mono() - k.at > DNS_FRESH_S && !k.asking;
+            k.asking |= due;
+            (k.addrs.clone(), due)
+        })
+    };
+    let Some((addrs, due)) = held else { return Ok((look_up(host.to_string(), port).await?, false)) };
+    if due {
+        tokio::spawn(look_up(host.to_string(), port));
+    }
+    Ok((addrs, true))
+}
+
 /// A TCP (+ TLS) connection to host:port, TCP_NODELAY set; and how long the handshakes took (ms).
 pub async fn connect(https: bool, host: &str, port: u16, timeout: Duration, tls: &TlsConnector) -> io::Result<(Stream, f64)> {
     let began = mono();
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
+    let tcp = tokio::time::timeout(timeout, async {
+        let (addrs, kept) = addresses(host, port).await?;
+        match TcpStream::connect(&addrs[..]).await {
+            // (the addresses in hand no longer answer: looked up anew, once)
+            Err(_) if kept => TcpStream::connect(&look_up(host.to_string(), port).await?[..]).await,
+            other => other,
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
     tcp.set_nodelay(true)?;
     if !https {
         return Ok((Stream::Plain(tcp), (mono() - began) * 1000.0));
@@ -592,25 +656,43 @@ impl Http {
         rows.push((conn, mono()));
     }
 
-    /// A connection to ``base``'s host opened now and parked in the pool unused, when none there was used (or opened) within
-    /// ``within`` seconds: an order — whose POST takes only a connection that fresh (KEEPALIVE_POST_IDLE) — then waits for no
-    /// TCP + TLS handshake of its own. No request goes over it: nothing of the key's budget is spent. The pooled ones past
-    /// KEEPALIVE_POST_IDLE are let go (the fresh one serves the reads as well). Ok(false): one that fresh was there already.
-    pub async fn prewarm(&self, base: &str, within: f64) -> Res<bool> {
+    /// ``count`` connections to ``base``'s host kept ready: those missing — of the pooled ones used (or opened) within
+    /// ``within`` seconds — opened now, side by side, and parked unused. An order, whose POST takes only a connection that
+    /// fresh (KEEPALIVE_POST_IDLE), then waits for no TCP + TLS handshake of its own. No request goes over them: nothing of
+    /// the key's budget is spent. The pooled ones past KEEPALIVE_POST_IDLE are let go (the fresh ones serve the reads as
+    /// well). How many were opened; an error when none of those missing could be.
+    pub async fn prewarm(&self, base: &str, within: f64, count: usize) -> Res<usize> {
         let url = Url::parse(base)?;
-        if self.pool_fresh(&url.host, url.port).is_some_and(|f| f < within) {
-            return Ok(false);
-        }
-        let conn = self.open(&url, Duration::from_secs_f64(PREWARM_TIMEOUT_S)).await.map_err(|e| net_error(&e))?;
+        let missing = count.saturating_sub(self.pool_ready(&url.host, url.port, within));
+        let timeout = Duration::from_secs_f64(PREWARM_TIMEOUT_S);
+        let opened = futures_util::future::join_all((0..missing).map(|_| self.open(&url, timeout))).await;
         let key = (url.host.clone(), url.port, url.https);
-        {
-            let now = mono();
-            if let Some(rows) = self.pool.borrow_mut().get_mut(&key) {
-                rows.retain(|(_, last)| now - *last <= KEEPALIVE_POST_IDLE);
+        let (mut parked, mut failed) = (0, None);
+        for conn in opened {
+            match conn {
+                Ok(conn) => {
+                    if parked == 0 {
+                        let now = mono();
+                        if let Some(rows) = self.pool.borrow_mut().get_mut(&key) {
+                            rows.retain(|(_, last)| now - *last <= KEEPALIVE_POST_IDLE);
+                        }
+                    }
+                    self.put(key.clone(), conn);
+                    parked += 1;
+                }
+                Err(e) => failed = Some(net_error(&e)),
             }
         }
-        self.put(key, conn);
-        Ok(true)
+        match failed {
+            Some(error) if parked == 0 => Err(error),
+            _ => Ok(parked),
+        }
+    }
+
+    /// The pooled connections to host:port last used (or opened) within ``within`` seconds: how many.
+    pub fn pool_ready(&self, host: &str, port: u16, within: f64) -> usize {
+        let (pool, now) = (self.pool.borrow(), mono());
+        pool.iter().filter(|(k, _)| k.0 == host && k.1 == port).flat_map(|(_, rows)| rows).filter(|(_, last)| now - last < within).count()
     }
 
     /// Seconds since the most recently used pooled connection to host:port was last used; None when there is none.
@@ -1157,13 +1239,80 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
             let (port, log) = serve(answers, 0).await;
             let h = Http::new();
             let base = format!("http://127.0.0.1:{port}");
-            assert!(h.prewarm(&base, 2.0).await.unwrap()); // opened and parked: no request over it
-            assert!(!h.prewarm(&base, 2.0).await.unwrap()); // one that fresh there already
+            assert_eq!(h.prewarm(&base, 2.0, 1).await.unwrap(), 1); // opened and parked: no request over it
+            assert_eq!(h.prewarm(&base, 2.0, 1).await.unwrap(), 0); // one that fresh there already
             assert!(log.borrow().is_empty());
             assert_eq!(h.request(&format!("{base}/echo"), Some(b"{\"x\":1}"), 5.0, &[]).await.unwrap(), b"POST{\"x\":1}");
             let stats = h.stats.borrow();
             assert_eq!((stats.new, stats.reused), (1, 1), "{stats:?}"); // the POST took the parked one
             assert_eq!(*log.borrow(), vec!["1 POST /echo".to_string()]);
+        });
+    }
+
+    #[test]
+    fn several_connections_are_kept_ready_for_orders_on_one_another_s_heels() {
+        run(async {
+            let (port, log) = serve(answers, 0).await;
+            let h = Http::new();
+            let base = format!("http://127.0.0.1:{port}");
+            assert_eq!(h.prewarm(&base, 2.0, 1).await.unwrap(), 1);
+            assert_eq!(h.prewarm(&base, 2.0, 4).await.unwrap(), 3, "those missing alone");
+            assert_eq!((h.pool_ready("127.0.0.1", port, 2.0), h.pool_ready("127.0.0.1", port + 1, 2.0)), (4, 0));
+            assert!(log.borrow().is_empty());
+            let url = format!("{base}/echo");
+            let orders = futures_util::future::join_all((0..4).map(|_| h.request(&url, Some(b"{}"), 5.0, &[]))).await;
+            assert!(orders.iter().all(Res::is_ok));
+            {
+                let stats = h.stats.borrow();
+                assert_eq!((stats.new, stats.reused), (4, 4), "{stats:?}"); // none of the four waited for a handshake
+            }
+            // none to be had (nobody listens there): an error, nothing parked
+            let nobody = { TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port() };
+            assert!(h.prewarm(&format!("http://127.0.0.1:{nobody}"), 2.0, 3).await.is_err());
+            assert_eq!(h.pool_ready("127.0.0.1", nobody, 2.0), 0);
+        });
+    }
+
+    /// The addresses of a host are kept: used while they are asked for again, for as long as none are to be had, and looked
+    /// up anew at once when they no longer answer.
+    #[test]
+    fn a_host_s_addresses_are_kept_and_asked_for_again_beside_the_connections() {
+        run(async {
+            let (port, _) = serve(answers, 0).await;
+            let key = ("localhost".to_string(), port);
+            let good: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let put = |addrs: Vec<SocketAddr>, age: f64| {
+                known().insert(key.clone(), Known { addrs, at: mono() - age, asking: false });
+            };
+            let held = || known().get(&key).map(|k| (k.addrs.clone(), mono() - k.at, k.asking));
+            let h = Http::new();
+            let url = format!("http://localhost:{port}/echo");
+            // none in hand: looked up, and kept
+            known().remove(&key);
+            h.request(&url, Some(b"1"), 5.0, &[]).await.unwrap();
+            assert!(held().is_some_and(|(addrs, age, _)| addrs.contains(&good) && age < 5.0));
+            // in hand and fresh: used as they are
+            put(vec![good], 1.0);
+            assert_eq!(addresses("localhost", port).await.unwrap(), (vec![good], true));
+            assert!(held().is_some_and(|(_, age, asking)| age >= 1.0 && !asking));
+            // a minute old: used all the same, asked for again meanwhile
+            put(vec![good], DNS_FRESH_S + 1.0);
+            assert_eq!(addresses("localhost", port).await.unwrap(), (vec![good], true));
+            assert!(held().is_some_and(|(_, _, asking)| asking));
+            let began = mono();
+            while held().is_some_and(|(_, age, _)| age > DNS_FRESH_S) && mono() - began < 5.0 {
+                crate::sync::sleep(0.01).await;
+            }
+            assert!(held().is_some_and(|(_, age, asking)| age < 5.0 && !asking), "{:?}", held());
+            // too old to be used: looked up before the connection
+            put(vec!["127.0.0.1:9".parse().unwrap()], DNS_KEEP_S + 1.0);
+            assert!(addresses("localhost", port).await.unwrap().0.contains(&good));
+            // gone from where they were: looked up anew, the request answered
+            let nobody = { TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap() };
+            put(vec![nobody], 1.0);
+            let fresh = Http::new();
+            assert_eq!(fresh.request(&url, Some(b"2"), 5.0, &[]).await.unwrap(), b"POST2");
+            assert!(held().is_some_and(|(addrs, _, _)| addrs.contains(&good)));
         });
     }
 

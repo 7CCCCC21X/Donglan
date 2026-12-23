@@ -16,6 +16,9 @@ pub const TROUBLE_AGAIN_MS: i64 = 30 * 60_000;
 pub const TROUBLE_OVER_MS: i64 = 60_000;
 /// A balance this old, with its reads failing, is a trouble (ms).
 pub const BALANCE_OLD_MS: i64 = 10 * 60_000;
+/// This machine's clock and Predict's this far apart (ms) is a trouble: every moment here — the makers', a window's stop — is
+/// this machine's. The same step back between two turns is a clock set back (mind_clock).
+pub const CLOCK_OFF_MS: i64 = 1_000;
 /// The state database's daily copy: made at the first quiet moment — no window near for BACKUP_QUIET_MS — from BACKUP_HOUR
 /// (Beijing) on, tried again BACKUP_AGAIN_MS after one that failed, BACKUP_KEEP days kept.
 pub const BACKUP_HOUR: u32 = 8;
@@ -62,6 +65,9 @@ impl Taker {
             let why = if why.is_empty() { String::new() } else { format!("（{why}）") };
             out.push(("盘口推送", format!("Predict 推送连不上{why}，只剩 REST 读盘口，会比别人慢")));
         }
+        if let Some(off) = self.clock_word() {
+            out.push(("时钟", format!("{off}。到点发单、到点停都按这台机器的时间算")));
+        }
         if let Some(index) = self.index.as_ref().filter(|i| self.index_wanted() && !i.connected.get()) {
             let why = index.error.borrow().clone();
             let why = if why.is_empty() { String::new() } else { format!("（{why}）") };
@@ -96,6 +102,62 @@ impl Taker {
             ));
         }
         out
+    }
+
+    /// This machine's clock CLOCK_OFF_MS or more from Predict's, in words (BookStream::clock_off); None while it is not.
+    pub fn clock_word(&self) -> Option<String> {
+        let off = self.stream.clock_off().filter(|off| off.abs() >= CLOCK_OFF_MS)?;
+        let s = off.abs() as f64 / 1000.0;
+        Some(if off > 0 {
+            format!("这台机器的时间比 Predict 快 {s:.1} 秒，或者推送都晚到这么久")
+        } else {
+            format!("这台机器的时间比 Predict 慢 {s:.1} 秒")
+        })
+    }
+
+    /// The wall clock set back since the last turn by CLOCK_OFF_MS or more (against the clock that only goes on): what was to
+    /// be done "so long after the last time" is due now — the orders being followed (a rest on the book to be withdrawn), the
+    /// plan, the readiness, the balance, the windows' own reads —, not once the clock is again where it was.
+    pub fn mind_clock(&mut self) {
+        let (wall, steady) = (self.now(), mono());
+        let (was_wall, was_steady) = std::mem::replace(&mut self.clock_seen, (wall, steady));
+        let back = ((steady - was_steady) * 1000.0) as i64 - (wall - was_wall);
+        if was_wall == 0 || wall >= was_wall || back < CLOCK_OFF_MS {
+            return;
+        }
+        crate::warn!("规则吃单：这台机器的时间往回调了 {:.1} 秒，排着的事现在就做", back as f64 / 1000.0);
+        self.note(&format!("这台机器的时间往回调了 {:.1} 秒", back as f64 / 1000.0));
+        for at in [
+            &mut self.planned_ms,
+            &mut self.warm_ms,
+            &mut self.ready_ms,
+            &mut self.balance_ms,
+            &mut self.balance_retry_ms,
+            &mut self.holiday_next_ms,
+        ] {
+            if *at > wall {
+                *at = 0;
+            }
+        }
+        for w in self.track.values() {
+            if let Ok(mut b) = w.try_borrow_mut() {
+                let b = &mut *b;
+                for at in [&mut b.look_ms, &mut b.probe_ms, &mut b.status_ms] {
+                    if *at > wall {
+                        *at = 0;
+                    }
+                }
+            }
+        }
+        let keys: Vec<String> = self.recs.open().into_iter().map(|(key, _)| key.clone()).collect();
+        for key in keys {
+            let orders = self.recs.get_mut(&key).and_then(|r| r.get_mut("orders")).and_then(Value::as_array_mut);
+            for o in orders.into_iter().flatten().filter_map(Value::as_object_mut) {
+                if o.i("next_ms") > wall {
+                    o.insert("next_ms".into(), json!(wall));
+                }
+            }
+        }
     }
 
     /// The lasting failures looked for every TROUBLES_EVERY_MS: told, told again, told over (see above).
