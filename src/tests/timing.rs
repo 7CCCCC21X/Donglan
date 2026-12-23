@@ -207,15 +207,29 @@ fn before_the_pre_sent_orders_and_a_batch_of_stocks_connections_enough_are_kept_
         assert_eq!(r.me.borrow().conns_wanted(r.clock.get()), 0);
     });
     run(async {
-        // the stocks: one for each window whose D may still give a signal, just before their one moment
-        let r = stock_batch(&["AVGO", "TSM", "NVDA"], &[]).await;
-        for (sym, d) in [("AVGO", 9.0), ("TSM", -8.0), ("NVDA", 2.0)] {
-            let w = window(&r, &stock_key(sym));
-            w.borrow_mut().stock.get_or_insert_with(Obj::new).insert("d".into(), json!(d));
-        }
-        for (before, want) in [(6_640 + taker::WARM_AHEAD_MS + 1, 0), (6_640 + taker::WARM_AHEAD_MS, 2), (6_641, 2), (6_640, 0)] {
-            r.clock.set(start() - before);
-            assert_eq!(r.me.borrow().conns_wanted(r.clock.get()), want, "{before} ms before");
+        // the stocks: one for each window that may still have a signal, just before their one moment — by the first judge those
+        // whose D reached its threshold, by the gap's those half-way to theirs a minute before (8 basis points here)
+        for (judge, enough, short) in [("ds", 7.5, 7.4), ("gap", 4.0, 3.9)] {
+            let r = stock_batch(&["AVGO", "TSM", "NVDA"], &[("RULE_STOCK_JUDGE", judge)]).await;
+            for (sym, d) in [("AVGO", enough), ("TSM", -enough), ("NVDA", short)] {
+                let w = window(&r, &stock_key(sym));
+                let mut b = w.borrow_mut();
+                let st = b.stock.get_or_insert_with(Obj::new);
+                st.insert("d".into(), json!(d));
+                st.insert("vol".into(), json!(16.0));
+            }
+            for (before, want) in [(6_640 + taker::WARM_AHEAD_MS + 1, 0), (6_640 + taker::WARM_AHEAD_MS, 2), (6_641, 2), (6_640, 0)] {
+                r.clock.set(start() - before);
+                assert_eq!(r.me.borrow().conns_wanted(r.clock.get()), want, "{judge}, {before} ms before");
+            }
+            // the signals in: those with a side alone
+            for sym in ["AVGO", "TSM", "NVDA"] {
+                let w = window(&r, &stock_key(sym));
+                w.borrow_mut().stock.as_mut().unwrap().insert("s_asked".into(), json!(true));
+            }
+            window(&r, &stock_key("NVDA")).borrow_mut().chosen = "down";
+            r.clock.set(start() - 6_700);
+            assert_eq!(r.me.borrow().conns_wanted(r.clock.get()), 1, "{judge}");
         }
     });
 }

@@ -1157,9 +1157,10 @@ pub async fn self_check(me: &Me) -> String {
         let tracked = t.stock_windows();
         let found = tracked.iter().filter(|(_, w)| w.borrow().market.is_some()).count();
         let mut text = format!(
-            "美股：{}，{} 只；现在跟着 {} 场，已找到市场 {found} 场",
+            "美股：{}，{} 只，{}；现在跟着 {} 场，已找到市场 {found} 场",
             if st.mode == "paper" || s.mode == "paper" { "只记录" } else { "真买" },
             st.symbols.len(),
+            st.hours_text(),
             tracked.len()
         );
         let mut fine = true;
@@ -1167,7 +1168,7 @@ pub async fn self_check(me: &Me) -> String {
             Some(last) => {
                 let rows: Vec<&Obj> = last.arr("rows").iter().filter_map(Value::as_object).collect();
                 let failed: Vec<&&Obj> = rows.iter().filter(|r| !r.t("d")).collect();
-                text += &format!("；上一批 {}：{} 只算出了 D", bj(last.i("start"), true), rows.len() - failed.len());
+                text += &format!("；上一批 {}：{} 只读到了币安 K 线", bj(last.i("start"), true), rows.len() - failed.len());
                 if let Some(first) = failed.first() {
                     fine = false;
                     text += &format!("，{} 只没有（{}）", failed.len(), first.s("why"));

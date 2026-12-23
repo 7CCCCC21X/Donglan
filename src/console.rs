@@ -504,7 +504,7 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!([["off", "不做"], ["paper", "只记录（按当时盘口记下会买多少，不下单）"], ["on", "真买"]]),
                     "",
                     "",
-                    "12 只美股和 ETF 的 15 分钟涨跌，每一场都算：开场前 60 秒取币安永续和指数 120 根 1 分钟 K 线，D = 最新一根的偏离减去 120 根的均值；开场前 8 秒再加上永续最后一笔成交相对那根收盘的变化得到 S。D ≥ 门槛且 S ≥ 门槛买涨，负的买跌，其他跳过；开场前 6.64 秒按盘口整笔买，买不满就不买。研究报告建议先只记录：12-09～12-18 的回放买涨对 60%、买跌对 51%，还没扣真实成交和手续费",
+                    "12 只美股和 ETF 的 15 分钟涨跌：币安的永续价先动、结算用的指数过十几分钟才跟上，所以开场前永续比指数高得多就买涨、低得多就买跌，中间的不买；开场前 6.64 秒按盘口整笔买，买不满就不买。币安存档 7～12 月盘前盘后的信号方向对 62%（53¢ 买要对 53.9% 才不亏），但 53¢ 以内买不买得到没有历史可查，先只记录看一两周",
                 ),
                 f(
                     "RULE_STOCK_SYMBOLS",
@@ -513,7 +513,43 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["all", "AVGO,TSM", "AVGO,TSM,NVDA,MU"]),
                     "",
                     "",
-                    "股票代码，逗号分开（all = 全部 12 只）：AMZN、AVGO、GOOGL、META、MSFT、MU、NVDA、QQQ、SNDK、SPCX、SPY、TSM。研究样本里 AVGO、TSM 买涨贡献了大部分利润",
+                    "股票代码，逗号分开（all = 全部 12 只）：AMZN、AVGO、GOOGL、META、MSFT、MU、NVDA、QQQ、SNDK、SPCX、SPY、TSM",
+                ),
+                f(
+                    "RULE_STOCK_HOURS",
+                    "美股：做哪些时段",
+                    "text",
+                    json!(["pre,post", "pre", "post", "all"]),
+                    "",
+                    "",
+                    "逗号分开：pre 盘前（纽约 04:00–09:30，北京冬令时 17:00–22:30）、regular 正盘、post 盘后（纽约 16:00–20:00，北京 05:00–09:00）、night 夜盘，all = 全部。指数跟得慢的是盘前和盘后；正盘、夜盘的命中率不稳定。纽约交易所放假那天、提前收市之后都不做",
+                ),
+                f(
+                    "RULE_STOCK_JUDGE",
+                    "美股：怎么判断",
+                    "choice",
+                    json!([["gap", "开场前 8 秒的真实缺口"], ["ds", "原来的 D / S"]]),
+                    "",
+                    "",
+                    "gap：开场前 8 秒永续最后一笔成交比那一刻的指数高（低）多少，减去平时的差，再和这只股票近 4 小时每 15 分钟一般动多少比。ds：最早那份研究的算法，不看指数在最后一分钟自己走了多少。7～12 月盘前盘后，gap 的方向对 62%，ds 对 59%",
+                ),
+                f(
+                    "RULE_STOCK_GAP",
+                    "美股：缺口要到波动的几倍",
+                    "number",
+                    json!(["0.4", "0.5", "0.6"]),
+                    "倍",
+                    "",
+                    "0.1～10（gap 判断用）：缺口 ÷ 近来 15 分钟的一般波动。调高更准、场次更少：0.4 倍每天约 50～60 场，0.5 倍约 30～45 场，0.6 倍约 20～35 场",
+                ),
+                f(
+                    "RULE_STOCK_GAP_BPS",
+                    "美股：缺口至少",
+                    "number",
+                    json!(["4", "5", "7.5"]),
+                    "基点",
+                    "",
+                    "0～100（gap 判断用）：缺口还要至少这么多基点（1 基点 = 0.01%）。不到 5 基点的信号只对约 56%",
                 ),
                 f(
                     "RULE_STOCK_CENTS",
@@ -549,7 +585,7 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!([["both", "涨跌都买"], ["up", "只买涨"], ["down", "只买跌"]]),
                     "",
                     "",
-                    "另一边的信号照样记下来（看它对不对），只是不买。研究里买涨对 60%～63%，买跌只有 51%，报告建议先验证买涨",
+                    "另一边的信号照样记下来（看它对不对），只是不买。7～12 月盘前盘后的信号，买涨对 64%、买跌对 61%，两边都能做",
                 ),
                 f(
                     "RULE_STOCK_D_BPS",
@@ -558,7 +594,7 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["7.5", "8", "10"]),
                     "基点",
                     "",
-                    "0.5～100：开场前 60 秒的偏离 D 要到这么多（买跌是负这么多）",
+                    "0.5～100（ds 判断用）：开场前 60 秒的偏离 D 要到这么多（买跌是负这么多）",
                 ),
                 f(
                     "RULE_STOCK_S_BPS",
@@ -567,7 +603,7 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["9", "10", "12"]),
                     "基点",
                     "",
-                    "0～100：开场前 8 秒的 S（D 加上之后永续的变化）要到这么多（买跌是负这么多）",
+                    "0～100（ds 判断用）：开场前 8 秒的 S（D 加上之后永续的变化）要到这么多（买跌是负这么多）",
                 ),
                 f(
                     "RULE_STOCK_AT_MS",
@@ -576,7 +612,7 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     json!(["6640", "7000", "7500"]),
                     "ms",
                     "",
-                    "6100～7700：这一刻看盘口、下单，只看一次、不追（S 在开场前 7.8 秒读，开场前 6 秒起不再发单）。研究里对方的单在开场前 6.6～6.7 秒上链",
+                    "6100～7700：这一刻看盘口、下单，只看一次、不追（信号在开场前 7.8 秒读，开场前 6 秒起不再发单）。研究里对方的单在开场前 6.6～6.7 秒上链",
                 ),
             ],
         ),
@@ -852,10 +888,24 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
             if was.sides != "both" && now.sides != was.sides {
                 say("美股买的方向改了".into());
             }
-            for (what, was, now) in [("D", was.d_bps, now.d_bps), ("S", was.s_bps, now.s_bps)] {
+            if now.hours.iter().zip(was.hours).any(|(now, was)| *now && !was) {
+                say(format!("美股多做一些时段：{} → {}", was.hours_text(), now.hours_text()));
+            }
+            // (one judge's thresholds against the same judge's: the other's mean nothing meanwhile)
+            if now.gap != was.gap {
+                say(format!("美股换了判断方式：{}", now.judge_text()));
+            }
+            let mut lower = |what: &str, was: f64, now: f64, unit: &str| {
                 if now < was {
-                    say(format!("美股 {what} 的门槛降低：{} → {} 基点", g(was), g(now)));
+                    say(format!("美股{what}的门槛降低：{} → {} {unit}", g(was), g(now)));
                 }
+            };
+            if now.gap && was.gap {
+                lower("缺口", was.gap_times, now.gap_times, "倍波动");
+                lower("缺口", was.gap_bps, now.gap_bps, "基点");
+            } else if !now.gap && !was.gap {
+                lower(" D ", was.d_bps, now.d_bps, "基点");
+                lower(" S ", was.s_bps, now.s_bps, "基点");
             }
         }
     }
@@ -942,6 +992,10 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_STOCK_SHARES".into(), st.shares.to_string());
     out.insert("RULE_STOCK_MOST_USD".into(), num(st.most_usd));
     out.insert("RULE_STOCK_SIDES".into(), st.sides.clone());
+    out.insert("RULE_STOCK_HOURS".into(), st.hours_key());
+    out.insert("RULE_STOCK_JUDGE".into(), if st.gap { "gap" } else { "ds" }.into());
+    out.insert("RULE_STOCK_GAP".into(), num(st.gap_times));
+    out.insert("RULE_STOCK_GAP_BPS".into(), num(st.gap_bps));
     out.insert("RULE_STOCK_D_BPS".into(), num(st.d_bps));
     out.insert("RULE_STOCK_S_BPS".into(), num(st.s_bps));
     out.insert("RULE_STOCK_AT_MS".into(), st.at_ms.to_string());

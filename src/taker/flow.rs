@@ -756,6 +756,7 @@ impl Taker {
                 ));
             }
         }
+        self.stock_day(now);
         let mut want: IndexMap<String, (&'static str, i64)> = IndexMap::new();
         if self.settings.mode != "off" {
             for rule in RULES.iter() {
@@ -1769,9 +1770,10 @@ impl Taker {
                 continue;
             }
             if rule.stock() {
-                let d = b.stock.as_ref().and_then(|st| st.get("d")).and_then(Value::as_f64);
+                // (those with a signal; until the signals are in, those that may have one)
+                let may = |st: &Obj| !st.t("s_asked") && super::stock::stock_may(st, &self.settings.stock);
                 let near = soon(b.start - self.settings.stock.at_ms);
-                stock += usize::from(near && d.is_some_and(|d| d.abs() >= self.settings.stock.d_bps));
+                stock += usize::from(near && (!b.chosen.is_empty() || b.stock.as_ref().is_some_and(may)));
             } else if self.presend_every().is_some() && !b.presend_over && live_rule_at(&self.settings, rule, b.start) {
                 let at = self.moment(&b);
                 presend |= at != 0 && soon(at + self.presend_span().0);

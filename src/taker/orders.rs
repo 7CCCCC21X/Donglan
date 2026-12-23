@@ -1070,7 +1070,7 @@ pub async fn settle(me: &Me) {
             "平"
         };
         let rule = rule_of(&rule_key);
-        t.notify(&format!(
+        let text = format!(
             "{} 规则吃单结算{}：{rec_name} 买{} {} 份，结果{}，{word} {}{}",
             if pnl > DUST {
                 "✅"
@@ -1095,7 +1095,13 @@ pub async fn settle(me: &Me) {
             } else {
                 ""
             }
-        ));
+        );
+        // (a US stock window recorded only: told with its day's others — Taker::stock_day)
+        if mode == "paper" && rule.is_some_and(|r| r.stock()) {
+            crate::info!("{text}");
+        } else {
+            t.notify(&text);
+        }
         if mode == "on" {
             t.check_loss_stop("");
         }

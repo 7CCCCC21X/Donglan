@@ -32,6 +32,14 @@ pub enum For {
     /// the US stock rule: the minutes and the last trades of a dozen symbols at once
     Stock,
 }
+/// The US stock rule's minutes (IndexFeed::stock_bars), oldest first.
+#[derive(Clone, Debug, Default)]
+pub struct StockBars {
+    /// (open ms, the perpetual's close, the index's close)
+    pub pairs: Vec<(i64, f64, f64)>,
+    /// (open ms, the index's close): from further back
+    pub index: Vec<(i64, f64)>,
+}
 pub const PUSH_LATE_MS: i64 = 2_500;
 /// The pushes down while a window needs the index: tried again within this long (s), not after the whole of their backoff.
 pub const HURRY_S: f64 = 3.0;
@@ -255,22 +263,22 @@ impl IndexFeed {
         }
     }
 
-    /// The US stock rule's minutes: the perpetual's and its index's 1-minute closes of the minutes opening in [from_ms, to_ms) —
-    /// (open ms, perpetual close, index close), oldest first, a minute either of them lacks left out (rules::stock_d tells it).
-    pub async fn basis_bars(&self, symbol: &str, from_ms: i64, to_ms: i64) -> Res<Vec<(i64, f64, f64)>> {
-        let span = |key: &str| {
+    /// The US stock rule's minutes: the perpetual's 1-minute closes of the minutes opening in [from_ms, to_ms), its index's of
+    /// those in [index_from_ms, to_ms). A minute Binance lacks is left out (rules::stock_d and stock_vol tell it).
+    pub async fn stock_bars(&self, symbol: &str, from_ms: i64, index_from_ms: i64, to_ms: i64) -> Res<StockBars> {
+        let span = |key: &str, from_ms: i64| {
             vec![
                 (key.to_string(), symbol.to_string()),
                 ("interval".to_string(), "1m".to_string()),
                 ("startTime".to_string(), from_ms.to_string()),
                 ("endTime".to_string(), (to_ms - 1).to_string()),
-                // (120 of them: a limit under 500 weighs 2, not 5)
-                ("limit".to_string(), "200".to_string()),
+                // (120 and 255 of them: a limit under 500 weighs 2, not 5)
+                ("limit".to_string(), "300".to_string()),
             ]
         };
-        let perp = self.read(For::Stock, "klines", span("symbol")).await?;
-        let index = self.read(For::Stock, "indexPriceKlines", span("pair")).await?;
-        let closes = |rows: &Value| -> BTreeMap<i64, f64> {
+        let perp = self.read(For::Stock, "klines", span("symbol", from_ms)).await?;
+        let index = self.read(For::Stock, "indexPriceKlines", span("pair", index_from_ms)).await?;
+        let closes = |rows: &Value, from_ms: i64| -> BTreeMap<i64, f64> {
             let mut out = BTreeMap::new();
             for row in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 let Some(a) = row.as_array().filter(|a| a.len() > 6) else { continue };
@@ -282,8 +290,21 @@ impl IndexFeed {
             }
             out
         };
-        let (perp, index) = (closes(&perp), closes(&index));
-        Ok(perp.iter().filter_map(|(open, p)| index.get(open).map(|i| (*open, *p, *i))).collect())
+        let (perp, index) = (closes(&perp, from_ms), closes(&index, index_from_ms));
+        Ok(StockBars {
+            pairs: perp.iter().filter_map(|(open, p)| index.get(open).map(|i| (*open, *p, *i))).collect(),
+            index: index.into_iter().collect(),
+        })
+    }
+
+    /// The US stock rule's index now: (its own time, its price).
+    pub async fn stock_index(&self, symbol: &str) -> Res<(i64, f64)> {
+        let data = self.read(For::Stock, "premiumIndex", vec![("symbol".to_string(), symbol.to_string())]).await?;
+        let price = data.get("indexPrice").and_then(dec_of).and_then(|p| p.to_string().parse::<f64>().ok()).filter(|p| *p > 0.0);
+        match (data.get("time").map(as_i64).filter(|at| *at > 0), price) {
+            (Some(at), Some(price)) => Ok((at, price)),
+            _ => Err(RemoteError::new(format!("币安没有返回 {symbol} 的指数价和时间"))),
+        }
     }
 
     /// The US stock rule's last trade: the perpetual's last aggregate trade at or before ``at_ms`` — looked for in the spans
@@ -656,11 +677,12 @@ mod tests {
             assert!((6.0..7.1).contains(&left(For::Stock)), "{}", left(For::Stock));
             // met by the stock rule's read, the other way round: gold and oil read again after the 7 s
             free();
-            assert!(f.basis_bars("AAPLUSDT", 0, 60_000).await.is_err());
+            assert!(f.stock_bars("AAPLUSDT", 0, 0, 60_000).await.is_err());
             assert_eq!(asked.get(), 2);
             assert!(left(For::Stock) > LIMITED_WAIT_S - 1.0);
             assert!((6.0..7.1).contains(&left(For::Cards)), "{}", left(For::Cards));
             assert!(f.last_trade("AAPLUSDT", 1_000, &[1_000]).await.unwrap_err().msg.starts_with("币安限流中"));
+            assert!(f.stock_index("AAPLUSDT").await.unwrap_err().msg.starts_with("币安限流中"));
             assert_eq!(asked.get(), 2);
             // no wait stated: the others' till the clock's minute is over, by which Binance counts
             free();

@@ -232,11 +232,33 @@ pub const STOCK_SYMBOLS: [&str; 12] = ["AMZN", "AVGO", "GOOGL", "META", "MSFT", 
 /// The stock rule's one-minute closes: the 120 minutes ending 60 s before the start.
 pub const STOCK_BARS: usize = 120;
 
+/// The gap judge's volatility (stock_vol): the index's moves over STOCK_MOVE_MIN minutes, one ending each of the last
+/// STOCK_MOVES — and the closes they are made of.
+pub const STOCK_MOVES: usize = 240;
+pub const STOCK_MOVE_MIN: usize = 15;
+pub const STOCK_INDEX_BARS: usize = STOCK_MOVES + STOCK_MOVE_MIN;
+/// The index's last closes all alike for this many minutes: it stands still (a halt), its gap says nothing. (Never so before
+/// the start in the 174 days the gap judge was tried on.)
+pub const STOCK_STILL: usize = 3;
+/// A gap this wide, an index moving this much in 15 minutes as a rule (basis points): a bad price, or a day nothing here was
+/// tried on — not traded on.
+pub const STOCK_GAP_MOST: f64 = 150.0;
+pub const STOCK_VOL_MOST: f64 = 500.0;
+
+/// What the stock rule's minutes come to (stock_d).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StockBasis {
+    /// the latest minute's basis less the mean of all (basis points), that mean, and the perpetual close the latest ended on
+    pub d: f64,
+    pub mean: f64,
+    pub close: f64,
+}
+
 /// The stock rule's D for the window starting at ``start``: the latest of 120 one-minute basis points of the perpetual's close
 /// over its index's close, less the mean of all 120 — the latest the minute ending 60 s before the start; and that minute's
 /// perpetual close (M is measured from it). ``bars``: (minute open ms, perpetual close, index close), oldest first. An error —
 /// the window skipped, the reason kept — unless they are exactly the minutes opening at start − 121 min … start − 2 min.
-pub fn stock_d(bars: &[(i64, f64, f64)], start: i64) -> Result<(f64, f64), String> {
+pub fn stock_d(bars: &[(i64, f64, f64)], start: i64) -> Result<StockBasis, String> {
     if bars.len() != STOCK_BARS {
         return Err(format!("币安给了 {} 根 1 分钟 K 线（要 {STOCK_BARS} 根）", bars.len()));
     }
@@ -251,7 +273,56 @@ pub fn stock_d(bars: &[(i64, f64, f64)], start: i64) -> Result<(f64, f64), Strin
         basis.push(1e4 * (perp / index - 1.0));
     }
     let mean = basis.iter().sum::<f64>() / STOCK_BARS as f64;
-    Ok((basis[STOCK_BARS - 1] - mean, bars[STOCK_BARS - 1].1))
+    Ok(StockBasis { d: basis[STOCK_BARS - 1] - mean, mean, close: bars[STOCK_BARS - 1].1 })
+}
+
+/// The usual size of the index's 15-minute move of late (basis points): the root mean square of its moves over 15 minutes, one
+/// ending each of the 240 minutes up to 60 s before ``start``. ``index``: (minute open ms, close), oldest first — an error
+/// unless they are exactly the minutes opening at start − 256 min … start − 2 min, or while the index stands still.
+pub fn stock_vol(index: &[(i64, f64)], start: i64) -> Result<f64, String> {
+    if index.len() != STOCK_INDEX_BARS {
+        return Err(format!("币安给了 {} 根 1 分钟指数 K 线（要 {STOCK_INDEX_BARS} 根）", index.len()));
+    }
+    for (i, (open, close)) in index.iter().enumerate() {
+        if *open != start - (STOCK_INDEX_BARS - i + 1) as i64 * 60_000 {
+            return Err("币安的 1 分钟指数 K 线和开场时间对不上（缺了某几分钟）".into());
+        }
+        if !(close.is_finite() && *close > 0.0) {
+            return Err("币安的指数 K 线价格无效".into());
+        }
+    }
+    let last = index[STOCK_INDEX_BARS - 1].1;
+    if index[STOCK_INDEX_BARS - STOCK_STILL..].iter().all(|(_, close)| *close == last) {
+        return Err(format!("币安指数最近 {STOCK_STILL} 分钟没动（可能停牌），不按价差买"));
+    }
+    let squares = index.windows(STOCK_MOVE_MIN + 1).map(|w| (1e4 * (w[STOCK_MOVE_MIN].1 / w[0].1 - 1.0)).powi(2));
+    let vol = (squares.sum::<f64>() / STOCK_MOVES as f64).sqrt();
+    if vol >= STOCK_VOL_MOST {
+        return Err(format!("币安指数近 4 小时每 15 分钟平均动 {vol:.0} 基点，太大，不按价差买"));
+    }
+    Ok(vol)
+}
+
+/// RULE_STOCK_JUDGE=gap: how far the perpetual (``last``, its last trade) stands from the ``index`` just before the start,
+/// against its usual distance (``mean``: stock_d's), in basis points.
+pub fn stock_gap(last: f64, index: f64, mean: f64) -> f64 {
+    1e4 * (last / index - 1.0) - mean
+}
+
+/// The gap it takes for a side: ``bps`` at the least, and ``times`` the index's usual 15-minute move (``vol``).
+pub fn stock_gap_least(vol: f64, bps: f64, times: f64) -> f64 {
+    bps.max(times * vol)
+}
+
+/// The gap judge's side: the perpetual that far above the index Up, that far below it Down, "" else — the index follows.
+pub fn stock_gap_side(gap: f64, least: f64) -> &'static str {
+    if gap >= least {
+        "up"
+    } else if gap <= -least {
+        "down"
+    } else {
+        ""
+    }
 }
 
 /// The stock rule's M (basis points): the perpetual's last trade at or before 8 s before the start against the close D ended on.

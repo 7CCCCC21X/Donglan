@@ -1,18 +1,27 @@
 //! 美股 15 分钟（RULE_STOCK_*）：12 只美股和 ETF 的每一场 15 分钟涨跌，各按自己的币安 USDT 永续定方向。
 //!
-//! 开场前 57 秒（那一分钟 3 秒前收完）读币安永续和指数的 120 根 1 分钟 K 线：每根“永续收盘比指数收盘高多少”（基点），
-//! D = 最新一根减去 120 根的均值（rules::stock_d）。开场前 8 秒读永续在那一刻或之前的最后一笔成交，M = 它比 D 最后那根永续收盘
-//! 涨跌多少，S = D + M。D ≥ +门槛且 S ≥ +门槛买涨，负的买跌，其他不买（rules::stock_side）。开场前 RULE_STOCK_AT_MS（6.64 秒）
-//! 看一次盘口：规则价以内整笔 RULE_STOCK_SHARES 份买得到才买（look.rs 的美股那一段），开场前 6 秒起不再发单。
+//! 场次按币安指数结算，指数跟着永续走、慢十几分钟：开场前永续比指数高（低）得多，指数开场后多半往上（下）补。
 //!
-//! 来源：两份 2026-12-19 的研究交接（LoadedTriggerExtend888 的 375 笔美股买入，12-09～12-18）——其中写给开发的“C”规则，三个
-//! 实例（12-15 18:15 AVGO、12-17 18:15 AMZN 和 AVGO）用币安存档逐位核对过。研究本身建议先只记录（RULE_STOCK=paper）。
+//! 开场前 57 秒（那一分钟 3 秒前收完）读币安的 1 分钟 K 线：永续和指数最近 120 根，每根“永续收盘比指数收盘高多少”（基点）的均值
+//! 是平时的差，D = 最新一根减去它（rules::stock_d）；指数最近 255 根算近 4 小时每 15 分钟一般动多少（rules::stock_vol）。
+//! 开场前 7.8 秒读永续在开场前 8 秒或之前的最后一笔成交，和那时的指数，定方向（RULE_STOCK_JUDGE）：
+//!   gap（默认）：缺口 = 成交价比指数高多少 − 平时的差；到 RULE_STOCK_GAP_BPS、也到波动的 RULE_STOCK_GAP 倍才买（stock_gap_side）。
+//!   ds：M = 成交价比 D 最后那根永续收盘涨跌多少，S = D + M；D、S 都到门槛才买（stock_side）。
+//! 开场前 RULE_STOCK_AT_MS（6.64 秒）看一次盘口：规则价以内整笔 RULE_STOCK_SHARES 份买得到才买（look.rs 的美股那一段），开场前
+//! 6 秒起不再发单。只做 RULE_STOCK_HOURS 的时段（默认盘前、盘后：指数跟得慢的是这两段）。
+//!
+//! 来源：ds 是两份 2026-12-19 的研究交接（LoadedTriggerExtend888 的 375 笔美股买入，12-09～12-18）里写给开发的“C”规则，三个实例
+//! （12-15 18:15 AVGO、12-17 18:15 AMZN 和 AVGO）用币安存档逐位核对过；gap 是 2026-12-23 用币安 7-01～12-21 的存档（12 只、174 天）
+//! 比出来的，见 README。两个都没有盘口历史可查：先只记录（RULE_STOCK=paper）。
 //!
 //! 场次只在开场前 STOCK_PLAN_MS 才跟上（找市场、订阅盘口），开场前 6 秒放开：一天一千多场，不像黄金那样提前一天订阅。
 //! 每场的数字记在窗口上（Win.stock），有信号的场次另建记录（买没买到都结算、都算方向对错），每一批的汇总留在 control:stock。
 
 use super::*;
-use crate::rules::{RULES, STOCK_BARS, filled, stock_d, stock_m, stock_side, word_of};
+use crate::rules::{
+    RULES, STOCK_BARS, STOCK_GAP_MOST, STOCK_INDEX_BARS, StockBasis, dec_f64, filled, stock_d, stock_gap, stock_gap_least, stock_gap_side,
+    stock_m, stock_side, stock_vol, word_of,
+};
 use crate::sync::{sleep, spawn};
 use crate::util::{DUST, bj, g, round_to};
 use std::collections::BTreeMap;
@@ -31,14 +40,42 @@ pub const STOCK_STOP_MS: i64 = 6_000;
 pub const STOCK_AGAIN_S: f64 = 0.03;
 /// 美股场次提前这么久才跟上：找市场、订阅盘口。
 pub const STOCK_PLAN_MS: i64 = 4 * 60_000;
-/// 找最后一笔成交时依次看的时段（开场前 8 秒往前）：先窄后宽，一页最多 1000 笔。
+/// 找最后一笔成交时依次看的时段（开场前 8 秒往前）：先窄后宽，一页最多 1000 笔。gap 判断只看前两段：更旧的成交和现在的指数
+/// 不是一回事（存档里盘前盘后的信号，成交都在最近两分钟内）。
 pub const STOCK_TRADE_SPANS: [i64; 3] = [10_000, 120_000, 900_000];
+pub const STOCK_GAP_SPANS: usize = 2;
 /// control:stock 留多少批（一天）。
 pub const STOCK_LOG_KEPT: usize = 96;
 
 /// The stock rule's window state's number ``k`` (Win.stock).
 fn num(st: &Obj, k: &str) -> Option<f64> {
     st.get(k).and_then(Value::as_f64)
+}
+
+/// What a signal was set on, in words: the gap and how it stands to the stock's usual move — or D and S.
+pub fn stock_numbers(st: &Obj) -> String {
+    match (num(st, "gap"), num(st, "vol")) {
+        (Some(gap), Some(vol)) if vol > 0.0 => format!("缺口 {gap:+.1} 基点、波动的 {:.2} 倍", gap.abs() / vol),
+        _ => format!("D {:+.1}、S {:+.1} 基点", st.f("d"), st.f("s")),
+    }
+}
+
+/// Whether a window whose minutes are in may have a signal yet: the gap judge's from half its threshold on — the last minute may
+/// make up the rest —, the first judge's at its own. (Connections are kept warm for those: Taker::conns_wanted.)
+pub fn stock_may(st: &Obj, stock: &crate::config::Stock) -> bool {
+    let Some(d) = num(st, "d") else { return false };
+    if !stock.gap {
+        return d.abs() >= stock.d_bps;
+    }
+    num(st, "vol").is_some_and(|vol| d.abs() >= 0.5 * stock_gap_least(vol, stock.gap_bps, stock.gap_times))
+}
+
+/// What the reads of 8 s before the start brought: the perpetual's last trade (its time, its price) — and, for the gap judge,
+/// the index then (its own time, its price).
+struct Tick {
+    at: i64,
+    price: f64,
+    index: Option<(i64, f64)>,
 }
 
 impl Taker {
@@ -104,6 +141,56 @@ impl Taker {
         self.save_key(&key);
     }
 
+    /// What a stock window's one look found on its side — the cheapest offer, the shares at the rule's price —, bought or not: on
+    /// its record, saved with what comes of the look.
+    pub fn stock_found(&mut self, slug: &str, w: &mut Win, best: Option<Decimal>, there: Decimal) {
+        let st = w.stock.get_or_insert_with(Obj::new);
+        if let Some(best) = best {
+            st.insert("ask".into(), jf(round_to(dec_f64(best) * 100.0, 2)));
+        }
+        st.insert("depth".into(), jf(dec_f64(there)));
+        let st = st.clone();
+        let key = self.key_of(slug, None);
+        if let Some(rec) = self.recs.get_mut(&key) {
+            rec.insert("stock".into(), Value::Object(st));
+        }
+    }
+
+    /// Once each trading day, in the hour New York has no windows (from 20:10): what the US stock rule's last day came to. (Its
+    /// windows recorded only send no message each: there are dozens a day.)
+    pub fn stock_day(&mut self, now: i64) {
+        const TOLD: &str = "control:stock_day";
+        let (_, hour, minute) = crate::clock::et_parts(now);
+        if self.settings.mode == "off" || self.settings.stock.mode == "off" || hour != 20 || minute < 10 {
+            return;
+        }
+        let day = day_of(now);
+        if self.store.get(TOLD) == Some(json!(day)) {
+            return;
+        }
+        self.store.put(TOLD, &json!(day));
+        let recs = self.stock_recs(|r| r.i("start_ms") >= now - DAY_MS);
+        if recs.is_empty() {
+            return;
+        }
+        let text = format!(
+            "📊 美股 15 分钟，过去一天{}：{}。更多看 /status",
+            if self.stock_paper() { "（只记录，没下单）" } else { "" },
+            stock_tally(&recs)
+        );
+        self.notify(&text);
+    }
+
+    /// Whether the US stock rule sends no order: recorded only by its own setting, or the whole taker's.
+    fn stock_paper(&self) -> bool {
+        self.settings.stock.mode == "paper" || self.settings.mode == "paper"
+    }
+
+    /// The records of the US stock windows with a signal that ``keep`` takes.
+    fn stock_recs(&self, keep: impl Fn(&Obj) -> bool) -> Vec<&Obj> {
+        self.recs.values().filter(|r| r.s("rule").starts_with("stock_") && r.obj("stock").is_some() && keep(r)).collect()
+    }
+
     /// A batch of stock windows (one start) once its signals are set: each symbol's numbers, side and why — the status's last
     /// batches (control:stock, STOCK_LOG_KEPT of them).
     pub fn stock_log_batch(&mut self, start: i64, rows: Vec<Obj>) {
@@ -137,9 +224,10 @@ pub async fn stock_loop(me: Weak<RefCell<Taker>>) {
     }
 }
 
-/// The stock windows' steps due now: D's reads (STOCK_D_AT_MS, once more at STOCK_D_RETRY_MS), the batch's S (STOCK_S_AT_MS:
-/// a trade read for those whose D reached the threshold, the others set at once), the one look of those with a side
-/// (RULE_STOCK_AT_MS before the start, before STOCK_STOP_MS).
+/// The stock windows' steps due now: the minutes' reads (STOCK_D_AT_MS, once more at STOCK_D_RETRY_MS), the batch's signals
+/// (STOCK_S_ASK_MS: the trade, and the index, read for those that may have one — the gap judge's all, the first judge's whose D
+/// reached its threshold —, the others set at once), the one look of those with a side (RULE_STOCK_AT_MS before the start,
+/// before STOCK_STOP_MS).
 pub fn stock_tick(me: &Me) {
     let mut d_jobs: Vec<(String, W, &'static str, i64)> = vec![];
     let mut s_jobs: BTreeMap<i64, Vec<(String, W, &'static str, bool)>> = BTreeMap::new();
@@ -166,7 +254,7 @@ pub fn stock_tick(me: &Me) {
             }
             if late && !st.t("s_asked") && now < start - STOCK_STOP_MS {
                 st.insert("s_asked".into(), json!(true));
-                let read = num(st, "d").is_some_and(|d| d.abs() >= stock.d_bps);
+                let read = if stock.gap { num(st, "vol").is_some() } else { num(st, "d").is_some_and(|d| d.abs() >= stock.d_bps) };
                 s_jobs.entry(start).or_default().push((slug.clone(), w.clone(), symbol, read));
             }
             let side = b.chosen;
@@ -196,27 +284,40 @@ pub fn stock_tick(me: &Me) {
     }
 }
 
-/// D of each of ``jobs`` (slug, window, Binance symbol, start): its 120 minutes read (the perpetual's and the index's closes)
-/// beside the others', D and the close it ended on on the window the moment they are in — or why not. (Each by itself: a slow
-/// symbol's read holds no other's.)
+/// D of each of ``jobs`` (slug, window, Binance symbol, start): its minutes read (the perpetual's and the index's closes) beside
+/// the others', D, the usual gap, the close it ended on and the index's usual move on the window the moment they are in — or why
+/// not. (Each by itself: a slow symbol's read holds no other's.)
 async fn stock_d_read(me: Me, jobs: Vec<(String, W, &'static str, i64)>) {
-    let feed = me.borrow().index.clone();
+    let (feed, gap) = {
+        let t = me.borrow();
+        (t.index.clone(), t.settings.stock.gap)
+    };
     let reads = jobs.into_iter().map(|(_, w, symbol, start)| {
         let feed = feed.clone();
         async move {
             let read = async {
                 let Some(feed) = feed else { return Err("没有币安行情".to_string()) };
-                let from = start - (STOCK_BARS as i64 + 1) * 60_000;
-                let bars = feed.basis_bars(symbol, from, start - 60_000).await;
-                stock_d(&bars.map_err(|e| format!("读不到币安 K 线：{}", clean_error(&e)))?, start)
+                let from = |bars: usize| start - (bars as i64 + 1) * 60_000;
+                let bars = feed.stock_bars(symbol, from(STOCK_BARS), from(STOCK_INDEX_BARS), start - 60_000).await;
+                let bars = bars.map_err(|e| format!("读不到币安 K 线：{}", clean_error(&e)))?;
+                let basis = stock_d(&bars.pairs, start)?;
+                // (the first judge does without the index's usual move)
+                match stock_vol(&bars.index, start) {
+                    Err(why) if gap => Err(why),
+                    vol => Ok((basis, vol.ok())),
+                }
             };
             let res = read.await;
             let mut b = w.borrow_mut();
             let st = b.stock.get_or_insert_with(Obj::new);
             match res {
-                Ok((d, close)) => {
+                Ok((StockBasis { d, mean, close }, vol)) => {
                     st.insert("d".into(), jf(round_to(d, 4)));
+                    st.insert("mean".into(), jf(mean));
                     st.insert("close".into(), jf(close));
+                    if let Some(vol) = vol {
+                        st.insert("vol".into(), jf(round_to(vol, 4)));
+                    }
                     st.remove("d_why");
                 }
                 Err(why) => {
@@ -228,25 +329,37 @@ async fn stock_d_read(me: Me, jobs: Vec<(String, W, &'static str, i64)>) {
     futures_util::future::join_all(reads).await;
 }
 
-/// The batch starting at ``start``'s signals: the last trade at or before 8 s before it read for those of ``jobs`` (slug,
-/// window, Binance symbol, read?) whose D reached the threshold, each one's signal set the moment its own trade is in
-/// (stock_signal) — a slow symbol holds no other's buy —; the batch on the log once all are.
+/// The batch starting at ``start``'s signals: the last trade at or before 8 s before it — and, for the gap judge, the index now,
+/// beside it — read for those of ``jobs`` (slug, window, Binance symbol, read?) that may have one, each one's signal set the
+/// moment its own reads are in (stock_signal) — a slow symbol holds no other's buy —; the batch on the log once all are.
 async fn stock_s_read(me: Me, start: i64, jobs: Vec<(String, W, &'static str, bool)>) {
-    let feed = me.borrow().index.clone();
+    let (feed, gap) = {
+        let t = me.borrow();
+        (t.index.clone(), t.settings.stock.gap)
+    };
     let cut = start - STOCK_S_AT_MS;
     let reads = jobs.into_iter().map(|(slug, w, symbol, read)| {
         let (me, feed) = (me.clone(), feed.clone());
         async move {
-            let trade = async {
+            let tick = async {
                 if !read {
                     return Ok(None);
                 }
                 let Some(feed) = feed else { return Err("没有币安行情".to_string()) };
-                let last = feed.last_trade(symbol, cut, &STOCK_TRADE_SPANS).await;
-                last.map_err(|e| format!("读不到币安成交：{}", clean_error(&e)))
+                let spans = if gap { &STOCK_TRADE_SPANS[..STOCK_GAP_SPANS] } else { &STOCK_TRADE_SPANS[..] };
+                let index = async {
+                    if !gap {
+                        return Ok(None);
+                    }
+                    feed.stock_index(symbol).await.map(Some).map_err(|e| format!("读不到币安指数：{}", clean_error(&e)))
+                };
+                let (last, index) = futures_util::future::join(feed.last_trade(symbol, cut, spans), index).await;
+                let last = last.map_err(|e| format!("读不到币安成交：{}", clean_error(&e)))?;
+                let index = index?;
+                Ok(last.map(|(at, price)| Tick { at, price, index }))
             };
-            let trade = trade.await;
-            let row = stock_signal(&mut me.borrow_mut(), &slug, &w, symbol, cut, read, trade);
+            let tick = tick.await;
+            let row = stock_signal(&mut me.borrow_mut(), &slug, &w, symbol, cut, read, tick);
             // (S come after the buy's moment — a slow read —: its look now, not at the clock's next tick)
             let due = {
                 let t = me.borrow();
@@ -263,38 +376,56 @@ async fn stock_s_read(me: Me, start: i64, jobs: Vec<(String, W, &'static str, bo
     me.borrow_mut().stock_log_batch(start, rows);
 }
 
-/// A window's S and side from its D and its ``trade`` (the last at or before ``cut``; ``read``: its D reached the threshold, so
-/// one was asked for), or why it has none; the side's record (stock_record). Its row for the batch's log.
-fn stock_signal(
-    t: &mut Taker, slug: &str, w: &W, symbol: &str, cut: i64, read: bool, trade: Result<Option<(i64, f64)>, String>,
-) -> Obj {
+/// A window's side from its minutes and its ``tick`` (what was read 8 s before the start, ``cut``; ``read``: whether anything was
+/// asked for), or why it has none; the side's record (stock_record). Its row for the batch's log. (The judge is the one the tick
+/// was read for: with an index the gap's, without one D and S.)
+fn stock_signal(t: &mut Taker, slug: &str, w: &W, symbol: &str, cut: i64, read: bool, tick: Result<Option<Tick>, String>) -> Obj {
     let stock = t.settings.stock.clone();
     let mut b = w.borrow_mut();
     let mut st = b.stock.clone().unwrap_or_default();
     let d = num(&st, "d");
     let mut side = "";
-    let why = match (d, read, trade) {
+    let mut why = match (d, read, tick) {
         (None, _, _) => st.s("d_why").to_string(),
+        (Some(_), false, _) if stock.gap => "没算出近来的波动".to_string(), // (read while the first judge was set)
         (Some(_), false, _) => format!("D 不到 ±{}", g(stock.d_bps)),
         (Some(_), true, Err(why)) => why,
-        (Some(_), true, Ok(None)) => "开场前 8 秒之前 15 分钟没有成交".to_string(),
-        (Some(d), true, Ok(Some((at, p8)))) => {
+        (Some(_), true, Ok(None)) => "开场前 8 秒往前找不到最近的成交".to_string(),
+        (Some(d), true, Ok(Some(tick))) => {
+            let p8 = tick.price;
             let m = stock_m(p8, num(&st, "close").unwrap_or(p8));
             let s = d + m;
             st.insert("p8".into(), jf(p8));
-            st.insert("p8_age".into(), json!(cut - at));
+            st.insert("p8_age".into(), json!(cut - tick.at));
             st.insert("m".into(), jf(round_to(m, 4)));
             st.insert("s".into(), jf(round_to(s, 4)));
-            side = stock_side(d, s, stock.d_bps, stock.s_bps);
-            if side.is_empty() {
-                format!("S {:+.1} 不到 ±{}", s, g(stock.s_bps))
-            } else if !stock.takes(side) {
-                format!("信号买{}，RULE_STOCK_SIDES 不买这边（只记下来看对不对）", word_of(side))
-            } else {
-                String::new()
+            match (tick.index, num(&st, "mean"), num(&st, "vol")) {
+                (Some((at, index)), Some(mean), Some(vol)) => {
+                    let gap = stock_gap(p8, index, mean);
+                    let least = stock_gap_least(vol, stock.gap_bps, stock.gap_times);
+                    st.insert("i8".into(), jf(index));
+                    st.insert("i8_age".into(), json!(cut - at));
+                    st.insert("gap".into(), jf(round_to(gap, 4)));
+                    if cut - at > crate::index::STALE_MS {
+                        format!("币安指数 {} 秒没更新，不按价差买", (cut - at) / 1000)
+                    } else if gap.abs() >= STOCK_GAP_MOST {
+                        format!("缺口 {gap:+.0} 基点，大得不正常，不买")
+                    } else {
+                        side = stock_gap_side(gap, least);
+                        if side.is_empty() { format!("缺口 {gap:+.1} 基点，不到 ±{least:.1}") } else { String::new() }
+                    }
+                }
+                (Some(_), _, _) => "没算出近来的波动".to_string(), // (the judge changed between the two reads)
+                (None, _, _) => {
+                    side = stock_side(d, s, stock.d_bps, stock.s_bps);
+                    if side.is_empty() { format!("S {s:+.1} 不到 ±{}", g(stock.s_bps)) } else { String::new() }
+                }
             }
         }
     };
+    if !side.is_empty() && !stock.takes(side) {
+        why = format!("信号买{}，RULE_STOCK_SIDES 不买这边（只记下来看对不对）", word_of(side));
+    }
     let why = if why.is_empty() && d.is_none() { "没读到 D".to_string() } else { why };
     st.insert("side".into(), json!(side));
     st.insert("why".into(), json!(why));
@@ -304,7 +435,7 @@ fn stock_signal(
     b.stock = Some(st.clone());
     let mut row = Obj::new();
     row.insert("sym".into(), json!(symbol.trim_end_matches("USDT")));
-    for k in ["d", "m", "s"] {
+    for k in ["d", "m", "s", "gap", "vol"] {
         if let Some(x) = num(&st, k) {
             row.insert(k.into(), jf(round_to(x, 2)));
         }
@@ -323,11 +454,16 @@ pub fn stock_word(st: &Obj, start: i64, now: i64, stock: &crate::config::Stock) 
         return st.s("why").to_string();
     }
     match num(st, "d") {
-        Some(d) if now < start - STOCK_S_AT_MS => {
-            format!("D {d:+.1} 基点（门槛 ±{}），开场前 8 秒读币安成交算 S", g(stock.d_bps))
-        }
+        Some(d) if now < start - STOCK_S_AT_MS => match num(st, "vol").filter(|_| stock.gap) {
+            Some(vol) => format!(
+                "开场前 60 秒缺口 {d:+.1} 基点（要到 ±{:.1}），开场前 8 秒再算一次",
+                stock_gap_least(vol, stock.gap_bps, stock.gap_times)
+            ),
+            None => format!("D {d:+.1} 基点（门槛 ±{}），开场前 8 秒读币安成交算 S", g(stock.d_bps)),
+        },
         Some(_) => "开场前 8 秒的成交读取中".into(),
-        None if st.t("d_why") => format!("D 没算出来：{}", st.s("d_why")),
+        None if st.t("d_why") => format!("没算出来：{}", st.s("d_why")),
+        None if stock.gap => format!("开场前 {} 秒读币安 K 线，开场前 8 秒算缺口", STOCK_D_AT_MS / 1000),
         None => format!("开场前 {} 秒读币安 K 线算 D，开场前 8 秒算 S", STOCK_D_AT_MS / 1000),
     }
 }
@@ -339,7 +475,7 @@ impl Taker {
         let mut lines = vec![];
         let all = st.symbols.len() == crate::rules::STOCK_SYMBOLS.len();
         lines.push(format!(
-            "美股 15 分钟：{}｜{}｜{}｜≤{}¢ 整笔 {} 份{}｜D ≥{}、S ≥{} 基点（开场前 60 秒的 D，开场前 8 秒的 S）｜开场前 {} 秒看一次盘口",
+            "美股 15 分钟：{}｜{}｜{}｜{}｜≤{}¢ 整笔 {} 份{}｜{}｜开场前 {} 秒看一次盘口",
             if st.mode == "paper" {
                 "只记录（RULE_STOCK=paper）"
             } else if self.settings.mode == "paper" {
@@ -348,6 +484,7 @@ impl Taker {
                 "真买（RULE_STOCK=on）"
             },
             if all { "全部 12 只".to_string() } else { st.symbols.join("、") },
+            st.hours_text(),
             match st.sides.as_str() {
                 "up" => "只买涨",
                 "down" => "只买跌",
@@ -356,8 +493,7 @@ impl Taker {
             st.cents,
             st.shares,
             if st.most_usd > 0.0 { format!("，同一时刻合计最多 ${}", g(st.most_usd)) } else { String::new() },
-            g(st.d_bps),
-            g(st.s_bps),
+            st.judge_text(),
             g(st.at_ms as f64 / 1000.0)
         ));
         // (the next batch: the windows followed now, or the next start on the grid)
@@ -371,7 +507,8 @@ impl Taker {
             }
             None => {
                 let rule = RULES.iter().find(|r| r.stock() && st.has(r.spec().coin));
-                if let Some(start) = rule.and_then(|r| crate::rules::windows(r, now, now + 7 * DAY_MS).first().copied()) {
+                let starts = rule.map(|r| crate::rules::windows(r, now, now + 7 * DAY_MS)).unwrap_or_default();
+                if let Some(start) = starts.into_iter().find(|start| st.open_at(*start)) {
                     lines.push(format!("· 下一批 {}（开场前 {} 分钟跟上）", bj(start, true), STOCK_PLAN_MS / 60_000));
                 }
             }
@@ -381,7 +518,7 @@ impl Taker {
             let signals: Vec<String> = rows
                 .iter()
                 .filter(|r| !r.s("side").is_empty())
-                .map(|r| format!("{} 买{}（D {:+.1}、S {:+.1}）", r.s("sym"), word_of(&r.s("side")), r.f("d"), r.f("s")))
+                .map(|r| format!("{} 买{}（{}）", r.s("sym"), word_of(&r.s("side")), stock_numbers(r)))
                 .collect();
             let failed = rows.iter().filter(|r| !r.t("d")).count();
             lines.push(format!(
@@ -393,45 +530,57 @@ impl Taker {
             ));
         }
         let today = day_of(now);
-        for (label, week) in [("今天", false), ("近 7 天", true)] {
-            let recs: Vec<&Obj> = self
-                .recs
-                .values()
-                .filter(|r| r.s("rule").starts_with("stock_") && r.obj("stock").is_some())
-                .filter(|r| if week { r.i("start_ms") >= now - 7 * DAY_MS } else { day_of(r.i("start_ms")) == today })
-                .collect();
-            if recs.is_empty() {
+        let mut last = 0;
+        for (label, days) in [("今天", 0), ("近 7 天", 7), ("近 30 天", 30)] {
+            let recs = self.stock_recs(|r| {
+                if days > 0 { r.i("start_ms") >= now - days * DAY_MS } else { day_of(r.i("start_ms")) == today }
+            });
+            // (a longer stretch only where it holds more than the shorter one)
+            if recs.is_empty() || (days == 30 && recs.len() == last) {
                 continue;
             }
-            let ups = recs.iter().filter(|r| r.s("side") == "up").count();
-            let bought: Vec<&&Obj> = recs.iter().filter(|r| filled(r) > DUST).collect();
-            let short = recs.iter().filter(|r| filled(r) <= DUST && r.obj("stock").is_some_and(|s| s.t("depth"))).count();
-            let settled: Vec<&&Obj> = recs.iter().filter(|r| ["up", "down"].contains(&r.s("result").as_str())).collect();
-            let right = settled.iter().filter(|r| r.s("result") == r.s("side")).count();
-            let mut line = format!(
-                "· {label}：信号 {} 场（涨 {ups}、跌 {}），买到 {} 场{}",
-                recs.len(),
-                recs.len() - ups,
-                bought.len(),
-                if short > 0 { format!("，盘口不够整笔 {short} 场") } else { String::new() }
-            );
-            if !settled.is_empty() {
-                let up_settled = settled.iter().filter(|r| r.s("side") == "up").count();
-                let up_right = settled.iter().filter(|r| r.s("side") == "up" && r.s("result") == "up").count();
-                line += &format!(
-                    "；已结算 {} 场，方向对 {right}（{:.0}%；买涨 {up_right}/{up_settled}，买跌 {}/{}）",
-                    settled.len(),
-                    100.0 * right as f64 / settled.len() as f64,
-                    right - up_right,
-                    settled.len() - up_settled
-                );
-            }
-            let paid: Vec<f64> = bought.iter().filter(|r| !r.none("pnl")).map(|r| r.f("pnl")).collect();
-            if !paid.is_empty() {
-                line += &format!("；买到的已结算 {} 场 {}", paid.len(), money(paid.iter().sum()));
-            }
-            lines.push(line);
+            last = recs.len();
+            lines.push(format!("· {label}：{}", stock_tally(&recs)));
         }
         lines
     }
+}
+
+/// What the US stock windows with a signal came to: how many, bought or short of a whole order, the cheapest offer their one look
+/// found, how many went the signal's way, the bought ones' result.
+fn stock_tally(recs: &[&Obj]) -> String {
+    let ups = recs.iter().filter(|r| r.s("side") == "up").count();
+    let bought: Vec<&&Obj> = recs.iter().filter(|r| filled(r) > DUST).collect();
+    let short = recs.iter().filter(|r| filled(r) <= DUST && r.obj("stock").is_some_and(|s| s.t("short"))).count();
+    let settled: Vec<&&Obj> = recs.iter().filter(|r| ["up", "down"].contains(&r.s("result").as_str())).collect();
+    let right = settled.iter().filter(|r| r.s("result") == r.s("side")).count();
+    let mut line = format!(
+        "信号 {} 场（涨 {ups}、跌 {}），买到 {} 场{}",
+        recs.len(),
+        recs.len() - ups,
+        bought.len(),
+        if short > 0 { format!("，盘口不够整笔 {short} 场") } else { String::new() }
+    );
+    let mut asks: Vec<f64> = recs.iter().filter_map(|r| r.obj("stock").and_then(|s| num(s, "ask"))).collect();
+    asks.sort_by(f64::total_cmp);
+    if !asks.is_empty() {
+        line += &format!("；看盘口时最低卖价中位 {}¢", g(asks[asks.len() / 2]));
+    }
+    if !settled.is_empty() {
+        let up_settled = settled.iter().filter(|r| r.s("side") == "up").count();
+        let up_right = settled.iter().filter(|r| r.s("side") == "up" && r.s("result") == "up").count();
+        line += &format!(
+            "；已结算 {} 场，方向对 {right}（{:.0}%；买涨 {up_right}/{up_settled}，买跌 {}/{}）",
+            settled.len(),
+            100.0 * right as f64 / settled.len() as f64,
+            right - up_right,
+            settled.len() - up_settled
+        );
+    }
+    let paid: Vec<&&&Obj> = bought.iter().filter(|r| !r.none("pnl")).collect();
+    if !paid.is_empty() {
+        let won = paid.iter().filter(|r| r.s("result") == r.s("side")).count();
+        line += &format!("；买到的已结算 {} 场，对 {won} 场，{}", paid.len(), money(paid.iter().map(|r| r.f("pnl")).sum()));
+    }
+    line
 }

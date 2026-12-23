@@ -71,7 +71,8 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
             rows.push(rule_row(
                 json!({
                     "rule": "stock", "name": "美股 15 分钟", "side": side, "market": "stock",
-                    "cents": if stock.mode != "off" && stock.takes(side) { stock.cents } else { 0 }, "when": crate::rules::STOCK_WHEN,
+                    "cents": if stock.mode != "off" && stock.takes(side) { stock.cents } else { 0 },
+                    "when": format!("只做{}；{}", stock.hours_text(), crate::rules::STOCK_WHEN),
                     "live_cents": 0, "course": Value::Object(course_stats(&mine, "stock", mode, since)),
                     "mode": mode, "watch": Value::Object(watch_stats(&mine, "stock", mode, since, 0)),
                 }),

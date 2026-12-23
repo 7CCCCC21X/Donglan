@@ -421,9 +421,12 @@ pub fn rule_name(name: &str) -> bool {
     name.starts_with("RULE_") || name.starts_with("CME_")
 }
 
+/// RULE_STOCK_HOURS' names: the parts of the US trading day (clock::us_hours, in its order), the word of each.
+pub const STOCK_HOURS: [(&str, &str); 4] = [("pre", "盘前"), ("regular", "正盘"), ("post", "盘后"), ("night", "夜盘")];
+
 /// The US stock rule (RULE_STOCK_*): each 15-minute window of these stocks, a side from Binance's perpetual against its index
-/// at 8 s before the start (rules::stock_d, stock_side), the whole of ``shares`` at ``cents`` or under bought at ``at_ms`` before
-/// it or nothing — see the README's 美股 section.
+/// at 8 s before the start (rules::stock_gap_side, or stock_d and stock_side), the whole of ``shares`` at ``cents`` or under
+/// bought at ``at_ms`` before it or nothing — see the README's 美股 section.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stock {
     /// off | paper (what it would buy, at the book's prices, recorded — no order) | on (real orders while RULE_TAKER is on)
@@ -434,6 +437,14 @@ pub struct Stock {
     pub shares: i64,
     /// what the windows of one start may cost together (USDT; 0: no such cap)
     pub most_usd: f64,
+    /// the parts of the US trading day it buys in (STOCK_HOURS)
+    pub hours: [bool; 4],
+    /// RULE_STOCK_JUDGE: gap (true) — the perpetual's real gap over the index 8 s before the start, held against the stock's own
+    /// usual moves — or ds, the first judge: D a minute before it and S 8 s before it
+    pub gap: bool,
+    /// the gap judge's thresholds: basis points at the least, and times the index's usual 15-minute move
+    pub gap_bps: f64,
+    pub gap_times: f64,
     pub d_bps: f64,
     pub s_bps: f64,
     /// both | up | down: the sides it buys (the other's signals recorded only)
@@ -450,6 +461,10 @@ impl Default for Stock {
             cents: 53,
             shares: 25,
             most_usd: 0.0,
+            hours: [true, false, true, false],
+            gap: true,
+            gap_bps: 5.0,
+            gap_times: 0.5,
             d_bps: 7.5,
             s_bps: 9.0,
             sides: "both".into(),
@@ -485,6 +500,25 @@ impl Stock {
             return Err("RULE_STOCK_CENTS 是 1～95（¢，最高买价）；RULE_STOCK_SHARES 每场 1～100000 份".into());
         }
         let most_usd = bounded(e, "RULE_STOCK_MOST_USD", 0.0, 0.0, 1_000_000.0, false)?;
+        let raw = get(e, "RULE_STOCK_HOURS", "").trim().to_lowercase();
+        let mut hours = if raw.is_empty() { Stock::default().hours } else { [raw == "all"; 4] };
+        for part in raw.split(|c: char| c == ',' || c == '，' || c.is_whitespace()).filter(|s| !s.is_empty() && *s != "all") {
+            let Some(i) = STOCK_HOURS.iter().position(|(key, word)| *key == part || *word == part) else {
+                let known: Vec<String> = STOCK_HOURS.iter().map(|(key, word)| format!("{key} {word}")).collect();
+                return Err(format!("RULE_STOCK_HOURS 写时段（逗号分开，all = 全部），可选：{}；“{part}”不是", known.join("、")));
+            };
+            hours[i] = true;
+        }
+        if hours == [false; 4] {
+            return Err("RULE_STOCK_HOURS 至少写一个时段：pre 盘前、regular 正盘、post 盘后、night 夜盘，all = 全部（不做美股用 RULE_STOCK=off）".into());
+        }
+        let gap = match get(e, "RULE_STOCK_JUDGE", "gap").trim().to_lowercase().as_str() {
+            "gap" | "" => true,
+            "ds" => false,
+            _ => return Err("RULE_STOCK_JUDGE 只能是 gap（开场前 8 秒的真实缺口）或 ds（原来的 D / S）".into()),
+        };
+        let gap_bps = bounded(e, "RULE_STOCK_GAP_BPS", 5.0, 0.0, 100.0, false)?;
+        let gap_times = bounded(e, "RULE_STOCK_GAP", 0.5, 0.1, 10.0, false)?;
         let d_bps = bounded(e, "RULE_STOCK_D_BPS", 7.5, 0.5, 100.0, false)?;
         let s_bps = bounded(e, "RULE_STOCK_S_BPS", 9.0, 0.0, 100.0, false)?;
         let sides = get(e, "RULE_STOCK_SIDES", "both").trim().to_lowercase();
@@ -493,7 +527,34 @@ impl Stock {
         }
         // (after S, read 7.8 s before the start; before the last moment an order goes out, 6 s before it)
         let at_ms = bounded(e, "RULE_STOCK_AT_MS", 6_640.0, 6_100.0, 7_700.0, true)? as i64;
-        Ok(Stock { mode, symbols, cents, shares, most_usd, d_bps, s_bps, sides, at_ms })
+        Ok(Stock { mode, symbols, cents, shares, most_usd, hours, gap, gap_bps, gap_times, d_bps, s_bps, sides, at_ms })
+    }
+    /// Whether it buys the windows starting at ``start_ms``: their part of the US trading day one of its own — never while the
+    /// New York exchanges are shut.
+    pub fn open_at(&self, start_ms: i64) -> bool {
+        clock::us_hours(start_ms).is_some_and(|part| self.hours[part as usize])
+    }
+    /// RULE_STOCK_HOURS as the settings file writes it: "pre,post", "all".
+    pub fn hours_key(&self) -> String {
+        if self.hours == [true; 4] {
+            return "all".into();
+        }
+        STOCK_HOURS.iter().zip(self.hours).filter(|(_, on)| *on).map(|((key, _), _)| *key).collect::<Vec<_>>().join(",")
+    }
+    /// The same in words: "盘前、盘后", "全部时段".
+    pub fn hours_text(&self) -> String {
+        if self.hours == [true; 4] {
+            return "全部时段".into();
+        }
+        STOCK_HOURS.iter().zip(self.hours).filter(|(_, on)| *on).map(|((_, word), _)| *word).collect::<Vec<_>>().join("、")
+    }
+    /// How it chooses a side, in words.
+    pub fn judge_text(&self) -> String {
+        if self.gap {
+            format!("开场前 8 秒的缺口 ≥{} 基点、且 ≥ 近来波动的 {} 倍", g(self.gap_bps), g(self.gap_times))
+        } else {
+            format!("D ≥{}、S ≥{} 基点（开场前 60 秒的 D，开场前 8 秒的 S）", g(self.d_bps), g(self.s_bps))
+        }
     }
     /// Whether ``sym`` (any case) is one of its symbols.
     pub fn has(&self, sym: &str) -> bool {
@@ -552,6 +613,9 @@ impl RuleSettings {
     /// The rule's price before its window starting at ``start_ms`` (¢): a 黄金休市 4 档 window's own (SHUT_EACH_KEYS) when set,
     /// else the rule's.
     pub fn price_at(&self, key: &str, start_ms: i64) -> i64 {
+        if key.starts_with("stock_") && !self.stock.open_at(start_ms) {
+            return 0; // (a part of the US trading day RULE_STOCK_HOURS leaves out, or none)
+        }
         match shut_slot(start_ms).filter(|_| key == "gold_shut") {
             Some(slot) => self.shut_each[slot].unwrap_or_else(|| self.price(key)),
             None => self.price(key),

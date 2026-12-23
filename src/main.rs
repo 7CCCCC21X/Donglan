@@ -829,9 +829,10 @@ fn plan(config: &Config, days: i64) -> i32 {
     println!("接下来 {days} 天的规则场次（北京时间｜纽约时间）；RULE_TAKER={}，RULE_LEAD_MINUTES={}", s.mode, s.lead_minutes);
     if s.stock.mode != "off" {
         println!(
-            "· 美股 15 分钟（{}，{}）：{}，每场按币安永续相对指数的偏离选涨跌",
+            "· 美股 15 分钟（{}，{}，只做{}）：{}，每场按币安永续相对指数的缺口选涨跌",
             if s.stock.mode == "paper" { "只记录" } else { "真买" },
             s.stock.symbols.join("、"),
+            s.stock.hours_text(),
             rules::STOCK_WHEN
         );
     }

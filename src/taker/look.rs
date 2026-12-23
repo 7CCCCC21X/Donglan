@@ -275,7 +275,7 @@ impl Taker {
         self.save(rec);
         let cents = dec_f64(avg) * 100.0;
         w.word = format!("{}只记录：{} {:.1}¢ × {} 份", if course { "盘中 " } else { "" }, word_of(side), cents, dg(take));
-        self.notify(&format!(
+        let text = format!(
             "🧪 规则吃单{}（只记录，没下单）：{name} 买{} 均价 {:.1}¢ × {} 份（{}{} ≤{}¢{}）",
             if course { "·盘中" } else { "" },
             word_of(side),
@@ -285,7 +285,13 @@ impl Taker {
             if course { "盘中" } else { "" },
             (limit * Decimal::from(100)).trunc(),
             lean_text(w)
-        ));
+        );
+        // (the US stocks': dozens of windows a day, told together once a day — Taker::stock_day)
+        if rule.stock() {
+            crate::info!("{text}");
+        } else {
+            self.notify(&text);
+        }
     }
 
     /// The order a look would send now, unsigned: (the order, amounts, info, outcome, expires); None when the market's tokens
@@ -635,10 +641,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         if now < b.start - stock.at_ms {
             b.word = format!(
-                "信号买{}（D {:+.1}、S {:+.1} 基点），开场前 {} 秒看盘口买",
+                "信号买{}（{}），开场前 {} 秒看盘口买",
                 word_of(b.chosen),
-                st.f("d"),
-                st.f("s"),
+                super::stock::stock_numbers(&st),
                 g(stock.at_ms as f64 / 1000.0)
             );
             return Ok(());
@@ -779,9 +784,12 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if rule.follow {
             t.note_choice(slug, &b, best.first().map(|l| l.0), limit, course, now);
         }
+        if rule.stock() {
+            t.stock_found(slug, &mut b, best.first().map(|l| l.0), total(&levels));
+        }
         if levels.is_empty() {
             let shown = (limit * Decimal::from(100)).trunc();
-            b.word = format!(
+            let word = format!(
                 "{}盘口没有 ≤{shown}¢ 的{}{}{}",
                 if course { "盘中：" } else { "" },
                 word_of(side),
@@ -791,6 +799,14 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 },
                 lean_text(&b)
             );
+            if rule.stock() {
+                // (its one look ends here)
+                drop(b);
+                drop(held_t);
+                stock_missed(me, slug, w, format!("{word}，这一场不买"), Some(Decimal::ZERO));
+                return Ok(());
+            }
+            b.word = word;
             return Ok(());
         }
         let mut read = false;
@@ -976,7 +992,7 @@ async fn stock_book(me: &Me, api: &Rc<PredictApi>, mid: &str, start: i64) -> Res
 }
 
 /// A US stock window's one look ended with nothing bought: ``why``, in its word and on its record (``there``: the shares its
-/// book had at the rule's price, too few).
+/// book had at the rule's price, too few or none).
 fn stock_missed(me: &Me, slug: &str, w: &W, why: String, there: Option<Decimal>) {
     let mut t = me.borrow_mut();
     let state = {
@@ -986,6 +1002,7 @@ fn stock_missed(me: &Me, slug: &str, w: &W, why: String, there: Option<Decimal>)
         st.insert("why".into(), json!(why));
         if let Some(there) = there {
             st.insert("depth".into(), jf(dec_f64(there)));
+            st.insert("short".into(), json!(true));
         }
         st.clone()
     };

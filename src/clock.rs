@@ -52,6 +52,48 @@ pub fn et_clock(ms: i64) -> String {
     format!("{h:02}:{m:02} ET")
 }
 
+/// The parts of the US trading day (New York): 盘前 04:00–09:30, 正盘 09:30–16:00, 盘后 16:00–20:00, 夜盘 the rest of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsHours {
+    Pre,
+    Regular,
+    Post,
+    Night,
+}
+
+/// The days the New York exchanges do not open: NYSE's calendar from the summer of 2026 to the end of 2027. (Past its end every
+/// weekday counts as open: their windows are not listed anyway.)
+fn nyse_closed(day: Date) -> bool {
+    matches!(
+        day.parts(),
+        (2026, 7, 3) | (2026, 9, 7) | (2026, 11, 26) | (2026, 12, 25)
+            | (2027, 1, 1 | 18) | (2027, 2, 15) | (2027, 3, 26) | (2027, 5, 31) | (2027, 6, 18) | (2027, 7, 5) | (2027, 9, 6)
+            | (2027, 11, 25) | (2027, 12, 24)
+    )
+}
+
+/// The days they close at 13:00.
+fn nyse_early(day: Date) -> bool {
+    matches!(day.parts(), (2026, 11, 27) | (2026, 12, 24) | (2027, 11, 26))
+}
+
+/// The part of the US trading day the instant is in; None while the exchanges are shut: from Friday 20:00 to Sunday 20:00, a
+/// holiday from the evening before it, a day they close early from 13:00 to 20:00. (An evening, from 20:00, is the next day's.)
+pub fn us_hours(ms: i64) -> Option<UsHours> {
+    let (day, hour, minute, _, _) = wall(ms, us_eastern_offset(ms) * 3_600_000);
+    let evening = hour >= 20;
+    let trading = if evening { day.add(1) } else { day };
+    if trading.weekday() >= 5 || nyse_closed(trading) || (nyse_early(day) && hour >= 13 && !evening) {
+        return None;
+    }
+    Some(match hour * 60 + minute {
+        240..570 => UsHours::Pre,
+        570..960 => UsHours::Regular,
+        960..1200 => UsHours::Post,
+        _ => UsHours::Night,
+    })
+}
+
 /// "2026-12-25,2027-01-01" or spans "2026-10-01..2026-10-07" -> the dates; a span written backwards is read the way it means.
 pub fn parse_dates(spec: &str, label: &str) -> Result<BTreeSet<Date>, String> {
     let mut days = BTreeSet::new();

@@ -11659,7 +11659,7 @@ fn the_stock_signal_matches_the_report_s_worked_examples_on_binance_s_archive() 
         let num = |x: &Value| x.as_str().unwrap().parse::<f64>().unwrap();
         let bars: Vec<(i64, f64, f64)> =
             case["bars"].as_array().unwrap().iter().map(|b| (b[0].as_i64().unwrap(), num(&b[1]), num(&b[2]))).collect();
-        let (d, close) = crate::rules::stock_d(&bars, start).unwrap();
+        let crate::rules::StockBasis { d, close, .. } = crate::rules::stock_d(&bars, start).unwrap();
         let m = crate::rules::stock_m(num(&case["last_trade"][1]), close);
         let want = &case["want"];
         let near = |x: f64, k: &str| (x - want[k].as_f64().unwrap()).abs() < 0.006;
@@ -11678,6 +11678,99 @@ fn the_stock_signal_matches_the_report_s_worked_examples_on_binance_s_archive() 
     assert_eq!(crate::rules::stock_side(-7.5, -9.0, 7.5, 9.0), "down");
     assert_eq!(crate::rules::stock_side(-12.0, -8.99, 7.5, 9.0), "");
     assert_eq!(crate::rules::stock_side(-7.49, -20.0, 7.5, 9.0), "");
+}
+
+/// The gap judge on Binance's archived minutes: the study's own numbers (computed apart, in Python), five windows of December.
+#[test]
+fn the_gap_judge_matches_the_study_on_binance_s_archive() {
+    use crate::rules::{stock_d, stock_gap, stock_gap_least, stock_gap_side, stock_vol};
+    let path = format!("{}/tests/vectors/stock-gap-rust.json", env!("CARGO_MANIFEST_DIR"));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 5);
+    let num = |x: &Value| x.as_str().unwrap().parse::<f64>().unwrap();
+    let mut sides = vec![];
+    for case in cases {
+        let start = case["start_ms"].as_i64().unwrap();
+        let closes = |k: &str| -> Vec<(i64, f64)> {
+            case[k].as_array().unwrap().iter().map(|b| (b[0].as_i64().unwrap(), num(&b[1]))).collect()
+        };
+        let (perp, index) = (closes("perp"), closes("index"));
+        let at: HashMap<i64, f64> = index.iter().copied().collect();
+        let bars: Vec<(i64, f64, f64)> = perp.iter().map(|(open, close)| (*open, *close, at[open])).collect();
+        let (basis, vol) = (stock_d(&bars, start).unwrap(), stock_vol(&index, start).unwrap());
+        let gap = stock_gap(num(&case["last"]), num(&case["index_now"]), basis.mean);
+        let want = &case["want"];
+        for (got, k) in [(basis.d, "d"), (basis.mean, "mean"), (vol, "vol"), (gap, "gap")] {
+            assert!((got - want[k].as_f64().unwrap()).abs() < 2e-6, "{} {k}: {got}", case["symbol"]);
+        }
+        let side = stock_gap_side(gap, stock_gap_least(vol, 5.0, 0.5));
+        assert_eq!(side, want["side"].as_str().unwrap(), "{}", case["symbol"]);
+        sides.push(side);
+        // a minute short, or out of line: none; the index standing for its last three minutes: none — for two: as it moves
+        assert!(stock_vol(&index[1..], start).unwrap_err().contains("254 根"));
+        let mut shifted = index.clone();
+        shifted[100].0 += 60_000;
+        assert!(stock_vol(&shifted, start).unwrap_err().contains("对不上"));
+        let mut still = index.clone();
+        (still[253].1, still[254].1) = (still[252].1, still[252].1);
+        assert!(stock_vol(&still, start).unwrap_err().contains("3 分钟没动"));
+        still[252].1 *= 1.0001;
+        assert!(stock_vol(&still, start).is_ok());
+    }
+    assert_eq!(sides, ["down", "", "down", "up", ""]); // (NVDA's gap was 1 basis point: the perpetual said nothing; SPY's 3.3)
+    // the threshold: the wider of the two, both ends taken
+    assert_eq!((stock_gap_least(8.0, 5.0, 0.5), stock_gap_least(20.0, 5.0, 0.5)), (5.0, 10.0));
+    assert_eq!((stock_gap_side(5.0, 5.0), stock_gap_side(4.99, 5.0)), ("up", ""));
+    assert_eq!((stock_gap_side(-5.0, 5.0), stock_gap_side(-4.99, 5.0)), ("down", ""));
+    // an index leaping about as no stock's does: not judged
+    let wild: Vec<(i64, f64)> = (0..255).map(|i| ((i - 256) * 60_000, if i % 2 == 0 { 100.0 } else { 106.0 })).collect();
+    assert!(stock_vol(&wild, 0).unwrap_err().contains("太大"));
+}
+
+/// The parts of the US trading day, the exchanges' holidays and early closes among them: by the clock, and over every quarter
+/// hour of the study's 174 days against its own.
+#[test]
+fn the_us_trading_day_s_parts_follow_the_exchanges_calendar() {
+    use crate::clock::{UsHours, et_wall_ms, us_hours};
+    use crate::util::Date;
+    let at = |m: u32, d: u32, h: u32, min: u32| us_hours(et_wall_ms(Date::ymd(2026, m, d), h, min));
+    for (got, want) in [
+        (at(12, 15, 3, 45), Some(UsHours::Night)),
+        (at(12, 15, 4, 0), Some(UsHours::Pre)),
+        (at(12, 15, 9, 15), Some(UsHours::Pre)),
+        (at(12, 15, 9, 30), Some(UsHours::Regular)),
+        (at(12, 15, 15, 45), Some(UsHours::Regular)),
+        (at(12, 15, 16, 0), Some(UsHours::Post)),
+        (at(12, 15, 19, 45), Some(UsHours::Post)),
+        (at(12, 15, 21, 0), Some(UsHours::Night)),
+        (at(7, 15, 4, 0), Some(UsHours::Pre)), // (summer time)
+        (at(12, 18, 19, 45), Some(UsHours::Post)),
+        (at(12, 18, 21, 0), None), // Friday's evening
+        (at(12, 19, 10, 0), None), // Saturday
+        (at(12, 20, 19, 0), None), // Sunday before its evening
+        (at(12, 20, 21, 0), Some(UsHours::Night)),
+        (at(12, 23, 21, 0), Some(UsHours::Night)),
+        (at(12, 24, 9, 0), Some(UsHours::Pre)), // Christmas Eve: closed from 13:00, no evening
+        (at(12, 24, 12, 45), Some(UsHours::Regular)),
+        (at(12, 24, 13, 0), None),
+        (at(12, 24, 16, 30), None),
+        (at(12, 24, 21, 0), None),
+        (at(12, 25, 5, 0), None),
+        (at(12, 31, 17, 0), Some(UsHours::Post)),
+        (at(12, 31, 21, 0), None), // New Year's Day from the evening before it
+        (us_hours(et_wall_ms(Date::ymd(2027, 1, 1), 10, 0)), None),
+        (us_hours(et_wall_ms(Date::ymd(2027, 11, 26), 14, 0)), None),
+    ] {
+        assert_eq!(got, want);
+    }
+    let (from, to) = (Date::ymd(2026, 7, 1).0 * crate::util::DAY_MS, Date::ymd(2026, 12, 22).0 * crate::util::DAY_MS);
+    let mut hash = 0i64;
+    for i in 0..(to - from) / 900_000 {
+        let code = us_hours(from + i * 900_000).map_or(0, |part| part as i64 + 1);
+        hash = (hash * 31 + code) % 1_000_000_007;
+    }
+    assert_eq!(hash, 133_772_119);
 }
 
 #[test]
@@ -11722,6 +11815,22 @@ fn the_stock_settings_parse_and_are_checked() {
     assert!(s.on("stock") && s.paper_rule("stock_avgo") && !s.paper_rule("gold_shut"));
     assert_eq!((s.price("stock_avgo"), s.price("stock_nvda"), s.shares_of("stock")), (53, 0, 25));
     assert!(s.stock.takes("up") && !s.stock.takes("down"));
+    // its hours, its judge: before and after the regular session, by the gap — unless set otherwise
+    assert_eq!((s.stock.hours_key(), s.stock.hours_text(), s.stock.gap), ("pre,post".into(), "盘前、盘后".into(), true));
+    assert_eq!((s.stock.gap_times, s.stock.gap_bps), (0.5, 5.0));
+    let hours = |v: &str| crate::config::RuleSettings::parse(&env_of(&[("RULE_STOCK", "on"), ("RULE_STOCK_HOURS", v)]), None);
+    assert_eq!(hours("night，盘前").unwrap().stock.hours_key(), "pre,night");
+    assert_eq!((hours("ALL").unwrap().stock.hours_key(), hours("all").unwrap().stock.hours_text()), ("all".into(), "全部时段".into()));
+    assert_eq!(hours("").unwrap().stock.hours_key(), "pre,post");
+    assert!(hours("pre,noon").unwrap_err().contains("“noon”不是"));
+    assert!(hours(",").unwrap_err().contains("至少写一个时段"));
+    // a window outside them has no price: not followed (17:00 New York is after hours, 10:00 regular; Christmas neither)
+    let regular = crate::clock::et_wall_ms(crate::util::Date::ymd(2026, 11, 18), 10, 0);
+    let christmas = crate::clock::et_wall_ms(crate::util::Date::ymd(2026, 12, 25), 10, 0);
+    let price = |s: &crate::config::RuleSettings, at: i64| s.price_at("stock_avgo", at);
+    assert_eq!((price(&s, start()), price(&s, regular)), (53, 0));
+    let all = hours("all").unwrap();
+    assert_eq!((price(&all, start()), price(&all, regular), price(&all, christmas)), (53, 53, 0));
     for (bad, word) in [
         (("RULE_STOCK", "maybe"), "RULE_STOCK 只能是"),
         (("RULE_STOCK_SYMBOLS", "AVGO,AAPL"), "“AAPL”不是"),
@@ -11729,6 +11838,9 @@ fn the_stock_settings_parse_and_are_checked() {
         (("RULE_STOCK_AT_MS", "7800"), "RULE_STOCK_AT_MS"), // (S is read 7.8 s before the start: the look after it)
         (("RULE_STOCK_CENTS", "0"), "RULE_STOCK_CENTS"),
         (("RULE_STOCK_SIDES", "left"), "RULE_STOCK_SIDES"),
+        (("RULE_STOCK_JUDGE", "guess"), "RULE_STOCK_JUDGE 只能是"),
+        (("RULE_STOCK_GAP", "0"), "RULE_STOCK_GAP"),
+        (("RULE_STOCK_GAP_BPS", "-1"), "RULE_STOCK_GAP_BPS"),
     ] {
         let e = crate::config::RuleSettings::parse(&env_of(&[bad]), None).unwrap_err();
         assert!(e.contains(word), "{bad:?}: {e}");
@@ -11737,6 +11849,22 @@ fn the_stock_settings_parse_and_are_checked() {
     let cur = crate::console::current(&s, 0.0);
     assert_eq!((cur["RULE_STOCK"].as_str(), cur["RULE_STOCK_SYMBOLS"].as_str()), ("paper", "AVGO,TSM"));
     assert!(crate::console::field("RULE_STOCK_D_BPS").is_some());
+    assert_eq!((cur["RULE_STOCK_HOURS"].as_str(), cur["RULE_STOCK_JUDGE"].as_str()), ("pre,post", "gap"));
+    assert_eq!((cur["RULE_STOCK_GAP"].as_str(), cur["RULE_STOCK_GAP_BPS"].as_str()), ("0.5", "5"));
+    // what buys more is asked about first: more of the day, a lower threshold of the judge in force, the other judge
+    let on = |pairs: &[(&str, &str)]| {
+        let mut all = vec![("RULE_STOCK", "on")];
+        all.extend_from_slice(pairs);
+        crate::config::RuleSettings::parse(&env_of(&all), None).unwrap()
+    };
+    let asks = |after: &[(&str, &str)]| crate::console::loosened((&on(&[]), 0.0), (&on(after), 0.0)).join("\n");
+    assert_eq!(asks(&[("RULE_STOCK_HOURS", "pre,post,night")]), "美股多做一些时段：盘前、盘后 → 盘前、盘后、夜盘");
+    assert_eq!(asks(&[("RULE_STOCK_GAP", "0.4")]), "美股缺口的门槛降低：0.5 → 0.4 倍波动");
+    assert_eq!(asks(&[("RULE_STOCK_GAP_BPS", "4")]), "美股缺口的门槛降低：5 → 4 基点");
+    assert_eq!(asks(&[("RULE_STOCK_JUDGE", "ds")]), "美股换了判断方式：D ≥7.5、S ≥9 基点（开场前 60 秒的 D，开场前 8 秒的 S）");
+    for tighter in [("RULE_STOCK_HOURS", "pre"), ("RULE_STOCK_GAP", "0.6"), ("RULE_STOCK_D_BPS", "5")] {
+        assert_eq!(asks(&[tighter]), "", "{tighter:?}"); // (the first judge's thresholds mean nothing to the gap's)
+    }
 }
 
 /// Binance as the stock rule reads it for the window starting at ``start``: AVGOUSDT's minutes — the perpetual and its index at
@@ -11769,9 +11897,47 @@ fn stock_feed(start: i64, last: f64, p8: f64) -> (Rc<crate::index::IndexFeed>, R
     (feed, asked)
 }
 
+/// What the gap judge reads of Binance: AVGOUSDT's index moving ``wave`` basis points up and down minute by minute (so over any
+/// 15 minutes too: its usual move), the perpetual 2 basis points over it as a rule, its last trade 8 s before the start ``gap``
+/// more than that; the index then ``age`` ms older than that moment.
+fn gap_feed(start: i64, wave: f64, gap: f64, age: i64) -> (Rc<crate::index::IndexFeed>, Rc<RefCell<Vec<String>>>) {
+    let feed = Rc::new(crate::index::IndexFeed::new(&[], "https://fapi.binance.test", "wss://fstream.binance.test/market"));
+    let asked = Rc::new(RefCell::new(vec![]));
+    let seen = asked.clone();
+    let getter: crate::index::Getter = Rc::new(move |path: String, params: Vec<(String, String)>| {
+        seen.borrow_mut().push(path.clone());
+        let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.parse::<i64>().unwrap_or(0)).unwrap_or(0);
+        let index = |open: i64| 100.0 * (1.0 + if (open / 60_000) % 2 == 0 { 0.0 } else { wave / 1e4 });
+        let rows = match path.as_str() {
+            "klines" | "indexPriceKlines" => {
+                let mut out = vec![];
+                let mut open = param("startTime");
+                while open <= param("endTime") {
+                    let close = index(open) * if path == "klines" { 1.0002 } else { 1.0 };
+                    out.push(json!([open, "100", "100", "100", format!("{close}"), "1", open + 59_999, "0", 1, "0", "0", "0"]));
+                    open += 60_000;
+                }
+                Value::Array(out)
+            }
+            "aggTrades" => {
+                let p = 100.0 * (1.0 + (2.0 + gap) / 1e4);
+                json!([{"a": 1, "p": format!("{p}"), "q": "1", "f": 1, "l": 1, "T": param("endTime") - 500, "m": false}])
+            }
+            "premiumIndex" => {
+                json!({"symbol": "AVGOUSDT", "markPrice": "100.02", "indexPrice": "100", "time": start - 8_000 - age})
+            }
+            _ => json!([]),
+        };
+        Box::pin(async move { Ok(rows) })
+    });
+    *feed.getter.borrow_mut() = Some(getter);
+    (feed, asked)
+}
+
 /// A rig of the stock rule alone (gold, oil off) on AVGO, three minutes before ``start``: its window followed, its market found.
+/// (By the first judge, D and S, unless said otherwise.)
 async fn stock_rig(start: i64, feed: Rc<crate::index::IndexFeed>, pairs: &[(&str, &str)]) -> Rig {
-    let mut all = vec![("RULE_GOLD", "off"), ("RULE_OIL", "off"), ("RULE_STOCK_SYMBOLS", "AVGO")];
+    let mut all = vec![("RULE_GOLD", "off"), ("RULE_OIL", "off"), ("RULE_STOCK_SYMBOLS", "AVGO"), ("RULE_STOCK_JUDGE", "ds")];
     all.extend_from_slice(pairs);
     let r = rig_full(start - 3 * 60_000, Store::memory(), FakePredict::new(), &all, Some(feed));
     {
@@ -11858,12 +12024,12 @@ fn a_stock_window_s_signal_and_its_one_look_record_what_it_would_buy() {
         // no race of its own; the status's section
         assert!(crate::rules::races(&r.me.borrow().recs, "paper", 0).is_empty());
         let status = r.me.borrow().status();
-        assert!(status.contains("美股 15 分钟：只记录（RULE_STOCK=paper）｜AVGO｜涨跌都买｜≤53¢ 整笔 25 份｜D ≥7.5、S ≥9 基点"), "{status}");
+        assert!(status.contains("美股 15 分钟：只记录（RULE_STOCK=paper）｜AVGO｜盘前、盘后｜涨跌都买｜≤53¢ 整笔 25 份｜D ≥7.5、S ≥9 基点"), "{status}");
         // (RULE_STOCK=on while the whole taker records only: said so — it buys the moment the taker does)
         let r2 = rig(t0 - 3_600_000, &[("RULE_TAKER", "paper"), ("RULE_STOCK", "on")]);
         let status2 = r2.me.borrow().status();
         assert!(status2.contains("美股 15 分钟：只记录（总模式是只记录；RULE_STOCK=on，切到真实吃单它就真买）"), "{status2}");
-        assert!(status.contains("· 上一批 06:00：1 只，信号 AVGO 买涨（D +9.9、S +11.9）"), "{status}");
+        assert!(status.contains("· 上一批 06:00：1 只，信号 AVGO 买涨（D +9.9、S +11.9 基点）"), "{status}");
         assert!(status.contains("· 今天：信号 1 场（涨 1、跌 0），买到 1 场"), "{status}");
         // settled Up: its P&L, its signal right
         r.clock.set(t0 + 15 * 60_000 + taker::SETTLE_AFTER_MS + 1);
@@ -11873,7 +12039,7 @@ fn a_stock_window_s_signal_and_its_one_look_record_what_it_would_buy() {
         assert_eq!(rec.s("result"), "up");
         assert!(rec.f("pnl") > 11.0, "{rec:?}");
         let status = r.me.borrow().status();
-        assert!(status.contains("；已结算 1 场，方向对 1（100%；买涨 1/1，买跌 0/0）；买到的已结算 1 场 +$"), "{status}");
+        assert!(status.contains("；看盘口时最低卖价中位 52¢；已结算 1 场，方向对 1（100%；买涨 1/1，买跌 0/0）；买到的已结算 1 场，对 1 场，+$"), "{status}");
         // (the last five are gold's and oil's)
         assert!(!status.contains("美股 AVGO 买涨"), "{status}");
     });
@@ -11968,8 +12134,8 @@ fn a_stock_window_buys_its_shares_whole_at_its_moment_or_not_at_all() {
         assert_eq!(r.created().len(), 1, "{}", stock_word(&r));
         // the self-check: gold's and oil's windows apart, the stock rule's line
         let check = taker::control::self_check(&r.me).await;
-        assert!(check.contains("美股：真买，1 只；现在跟着 1 场，已找到市场 1 场；上一批 "), "{check}");
-        assert!(check.contains("：1 只算出了 D"), "{check}");
+        assert!(check.contains("美股：真买，1 只，盘前、盘后；现在跟着 1 场，已找到市场 1 场；上一批 "), "{check}");
+        assert!(check.contains("：1 只读到了币安 K 线"), "{check}");
         assert!(check.contains("规则场次：黄金、原油接下来一天没有开着的场次"), "{check}");
         // Binance short of a minute: no D, no signal, the why on the batch's log
         let (feed, _) = stock_feed(t0, 100.1, 100.12);
@@ -11979,7 +12145,8 @@ fn a_stock_window_buys_its_shares_whole_at_its_moment_or_not_at_all() {
             Box::pin(async move {
                 let mut rows = inner.await?;
                 if path == "indexPriceKlines" {
-                    rows.as_array_mut().unwrap().remove(30);
+                    let rows = rows.as_array_mut().unwrap();
+                    rows.remove(rows.len() - 30); // (one of the 120 minutes D is made of)
                 }
                 Ok(rows)
             })
@@ -11996,8 +12163,195 @@ fn a_stock_window_buys_its_shares_whole_at_its_moment_or_not_at_all() {
         assert!(log.arr("rows")[0]["why"].as_str().unwrap().contains("119 根"), "{log:?}");
         assert_eq!(stock_state(&r).i("d_try"), 2); // (read again once)
         let check = taker::control::self_check(&r.me).await;
-        assert!(check.contains("：0 只算出了 D，1 只没有（"), "{check}");
+        assert!(check.contains("：0 只读到了币安 K 线，1 只没有（"), "{check}");
     });
+}
+
+/// The gap judge from its minutes to its settlement, recorded only: the reads it makes and when, the side, what its one look
+/// found; no message a window, one a day.
+#[test]
+fn the_gap_judge_buys_the_side_the_index_has_yet_to_follow() {
+    run(async {
+        let t0 = start();
+        // the index moves 16 basis points a quarter hour as a rule: 8 are half of that; the perpetual 9 further up than usual
+        let (feed, asked) = gap_feed(t0, 16.0, 9.0, 400);
+        let r = stock_rig(t0, feed, &[("RULE_STOCK", "paper"), ("RULE_STOCK_JUDGE", "gap")]).await;
+        let fake = FakeTelegram::new(|_| Ok(br#"{"ok":true,"result":true}"#.to_vec()));
+        let tg = Rc::new(crate::telegram::Telegram::new("111:notify", &[(-100, 0)], 42, true, true, "222:commands", fake.clone()));
+        r.me.borrow_mut().telegram = Some(tg.clone());
+        assert!(stock_word(&r).contains("开场前 57 秒读币安 K 线，开场前 8 秒算缺口"), "{}", stock_word(&r));
+        r.clock.set(t0 - 57_000);
+        stock_steps(&r).await;
+        assert_eq!(asked.borrow().as_slice(), ["klines", "indexPriceKlines"]);
+        let st = stock_state(&r);
+        assert!((st.f("vol") - 16.0).abs() < 0.02 && st.f("d").abs() < 0.01 && (st.f("mean") - 2.0).abs() < 0.01, "{st:?}");
+        r.push(STOCK_MID, next_book(&[("0.52", "30")], &[]));
+        assert!(stock_word(&r).starts_with("开场前 60 秒缺口 "), "{}", stock_word(&r));
+        assert!(stock_word(&r).contains("（要到 ±8.0），开场前 8 秒再算一次"), "{}", stock_word(&r));
+        // 7.8 s before: the last trade and the index then, together
+        r.clock.set(t0 - 7_800);
+        stock_steps(&r).await;
+        assert_eq!(asked.borrow()[2..], ["aggTrades", "premiumIndex"]);
+        let st = stock_state(&r);
+        assert!((st.f("gap") - 9.0).abs() < 0.02 && st.i("i8_age") == 400 && st.i("p8_age") == 500, "{st:?}");
+        assert_eq!(stock_win(&r).borrow().chosen, "up");
+        r.clock.set(t0 - 7_000);
+        r.push(STOCK_MID, next_book(&[("0.51", "10"), ("0.53", "20"), ("0.60", "50")], &[]));
+        assert!(stock_word(&r).starts_with("信号买涨（缺口 +9.0 基点、波动的 0.56 倍），开场前 6.64 秒看盘口买"), "{}", stock_word(&r));
+        r.clock.set(t0 - 6_640);
+        stock_steps(&r).await;
+        let rec = r.me.borrow().record(&avgo_slug(t0), Some("paper")).cloned().unwrap();
+        assert_eq!(crate::rules::filled(&rec), 25.0, "{} {rec:?}", stock_word(&r));
+        let kept = rec.obj("stock").unwrap();
+        assert_eq!((kept.f("ask"), kept.f("depth"), kept.t("short")), (51.0, 30.0, false));
+        let status = r.me.borrow().status();
+        assert!(status.contains("｜盘前、盘后｜涨跌都买｜≤53¢ 整笔 25 份｜开场前 8 秒的缺口 ≥5 基点、且 ≥ 近来波动的 0.5 倍｜"), "{status}");
+        assert!(status.contains("· 上一批 06:00：1 只，信号 AVGO 买涨（缺口 +9.0 基点、波动的 0.56 倍）"), "{status}");
+        // settled; the day's windows told once, in New York's hour without any — nothing before it
+        r.clock.set(t0 + 15 * 60_000 + taker::SETTLE_AFTER_MS + 1);
+        r.api.markets.borrow_mut().insert(STOCK_MID.into(), settled(STOCK_MID, ["Up", "Down"], 1));
+        orders::settle(&r.me).await;
+        assert_eq!(r.me.borrow().record(&avgo_slug(t0), Some("paper")).unwrap().s("result"), "up");
+        let evening = |min: i64| t0 + 3 * 3_600_000 + min * 60_000; // (20:00 New York)
+        for at in [evening(-5), evening(5)] {
+            r.me.borrow_mut().stock_day(at);
+        }
+        tg.drain(2.0).await;
+        assert_eq!(fake.methods().iter().filter(|m| *m == "sendMessage").count(), 0, "{:?}", fake.calls.borrow());
+        for at in [evening(11), evening(12), evening(40)] {
+            r.me.borrow_mut().stock_day(at);
+        }
+        tg.drain(2.0).await;
+        assert_eq!(fake.methods().iter().filter(|m| *m == "sendMessage").count(), 1);
+        let told = fake.last("sendMessage")["text"].as_str().unwrap().to_string();
+        assert!(told.contains("📊 美股 15 分钟，过去一天（只记录，没下单）：信号 1 场（涨 1、跌 0），买到 1 场"), "{told}");
+        assert!(told.contains("看盘口时最低卖价中位 51¢；已结算 1 场，方向对 1（100%；"), "{told}");
+        // the next day, nothing new: nothing said
+        r.me.borrow_mut().stock_day(evening(11) + crate::util::DAY_MS);
+        tg.drain(2.0).await;
+        assert_eq!(fake.methods().iter().filter(|m| *m == "sendMessage").count(), 1);
+    });
+}
+
+/// What the gap judge does not trade on, each with its reason on the window; and a Down signal bought for real.
+#[test]
+fn the_gap_judge_stands_down_on_what_it_cannot_trust() {
+    run(async {
+        let t0 = start();
+        let gap = [("RULE_STOCK", "on"), ("RULE_STOCK_JUDGE", "gap")];
+        for (wave, by, age, why) in [
+            (16.0, 7.9, 400, "缺口 +7.9 基点，不到 ±8.0"),         // short of half its usual move
+            (6.0, -4.9, 400, "缺口 -4.9 基点，不到 ±5.0"),         // and of 5 basis points, the stock a quiet one
+            (16.0, 9.0, 6_000, "币安指数 6 秒没更新，不按价差买"), // the index's time past what it is traded on
+            (16.0, -151.0, 400, "大得不正常，不买"),
+            (0.0, 9.0, 400, "币安指数最近 3 分钟没动"),            // an index that stands still
+        ] {
+            let (feed, asked) = gap_feed(t0, wave, by, age);
+            let r = stock_rig(t0, feed, &gap).await;
+            for at in [57_000, 45_000, 7_800, 6_640] {
+                r.clock.set(t0 - at);
+                stock_steps(&r).await;
+            }
+            assert_eq!(stock_win(&r).borrow().chosen, "", "{why}");
+            assert!(stock_state(&r).s("why").contains(why), "{why}: {:?}", stock_state(&r));
+            assert!(r.created().is_empty() && r.me.borrow().record(&avgo_slug(t0), Some("on")).is_none(), "{why}");
+            // (nothing of 8 s before the start is asked for a window without its minutes)
+            assert_eq!(asked.borrow().contains(&"premiumIndex".to_string()), wave > 0.0, "{why}");
+        }
+        // the index not read: no signal, never one on the trade alone
+        let (feed, _) = gap_feed(t0, 16.0, 9.0, 400);
+        let whole = feed.getter.borrow().clone().unwrap();
+        *feed.getter.borrow_mut() = Some(Rc::new(move |path: String, params: Vec<(String, String)>| {
+            if path == "premiumIndex" {
+                return Box::pin(async { Err(crate::util::RemoteError::new("boom")) });
+            }
+            whole(path, params)
+        }));
+        let r = stock_rig(t0, feed, &gap).await;
+        for at in [57_000, 7_800, 6_640] {
+            r.clock.set(t0 - at);
+            stock_steps(&r).await;
+        }
+        assert!(stock_state(&r).s("why").contains("读不到币安指数"), "{:?}", stock_state(&r));
+        assert!(r.created().is_empty());
+        // no trade in the last two minutes: an older one is not held against the index of now
+        let (feed, _) = gap_feed(t0, 16.0, 9.0, 400);
+        let (whole, spans) = (feed.getter.borrow().clone().unwrap(), Rc::new(RefCell::new(vec![])));
+        let seen = spans.clone();
+        *feed.getter.borrow_mut() = Some(Rc::new(move |path: String, params: Vec<(String, String)>| {
+            if path == "aggTrades" {
+                let at = |k: &str| params.iter().find(|(n, _)| n == k).unwrap().1.parse::<i64>().unwrap();
+                let span = at("endTime") - at("startTime");
+                seen.borrow_mut().push(span);
+                if span <= 120_000 {
+                    return Box::pin(async { Ok(json!([])) });
+                }
+            }
+            whole(path, params)
+        }));
+        let r = stock_rig(t0, feed, &gap).await;
+        for at in [57_000, 7_800, 6_640] {
+            r.clock.set(t0 - at);
+            stock_steps(&r).await;
+        }
+        assert!(stock_state(&r).s("why").contains("找不到最近的成交"), "{:?}", stock_state(&r));
+        assert_eq!(spans.borrow().len(), 2, "{spans:?}");
+        assert!(r.created().is_empty());
+        // the perpetual below by more than half its usual move: Down, for real
+        let (feed, _) = gap_feed(t0, 16.0, -8.1, 400);
+        let r = stock_rig(t0, feed, &gap).await;
+        for at in [57_000, 7_800] {
+            r.clock.set(t0 - at);
+            stock_steps(&r).await;
+        }
+        r.push(STOCK_MID, next_book(&[], &[("0.48", "40")]));
+        r.clock.set(t0 - 6_640);
+        stock_steps(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", stock_word(&r));
+        assert_eq!(r.created()[0]["data"]["order"]["tokenId"], TOKEN_DOWN);
+        // nobody offers it at the rule's price: the look ends there, counted as short, the cheapest offer kept
+        let (feed, _) = gap_feed(t0, 16.0, 9.0, 400);
+        let r = stock_rig(t0, feed, &gap).await;
+        for at in [57_000, 7_800] {
+            r.clock.set(t0 - at);
+            stock_steps(&r).await;
+        }
+        r.push(STOCK_MID, next_book(&[("0.58", "40")], &[]));
+        r.clock.set(t0 - 6_640);
+        stock_steps(&r).await;
+        assert!(stock_word(&r).contains("盘口没有 ≤53¢ 的涨（最低 58¢），这一场不买"), "{}", stock_word(&r));
+        let kept = r.me.borrow().record(&avgo_slug(t0), Some("on")).unwrap().obj("stock").cloned().unwrap();
+        assert_eq!((kept.f("ask"), kept.f("depth"), kept.t("short")), (58.0, 0.0, true));
+        let status = r.me.borrow().status();
+        assert!(status.contains("· 今天：信号 1 场（涨 1、跌 0），买到 0 场，盘口不够整笔 1 场；看盘口时最低卖价中位 58¢"), "{status}");
+    });
+}
+
+/// RULE_STOCK_HOURS: a window of another part of the day, or while the exchanges are shut, is not followed at all.
+#[test]
+fn stock_windows_outside_their_hours_are_not_followed() {
+    use crate::clock::et_wall_ms;
+    use crate::util::Date;
+    let followed = |at: i64, hours: &str| {
+        let (feed, _) = gap_feed(at, 16.0, 9.0, 400);
+        let pairs = [("RULE_GOLD", "off"), ("RULE_OIL", "off"), ("RULE_STOCK", "on"), ("RULE_STOCK_SYMBOLS", "AVGO"), ("RULE_STOCK_HOURS", hours)];
+        let r = rig_full(at - 3 * 60_000, Store::memory(), FakePredict::new(), &pairs, Some(feed));
+        let mut t = r.me.borrow_mut();
+        let now = t.now();
+        t.plan(now);
+        (t.track.len(), t.status())
+    };
+    let regular = et_wall_ms(Date::ymd(2026, 11, 18), 10, 0);
+    let (n, status) = followed(regular, "pre,post");
+    assert_eq!(n, 0);
+    // (the next batch it says is one it takes: 16:00 New York that day)
+    assert!(status.contains("· 下一批 11-19 05:00（开场前 4 分钟跟上）"), "{status}");
+    assert_eq!(followed(regular, "regular").0, 1);
+    assert_eq!(followed(et_wall_ms(Date::ymd(2026, 11, 18), 16, 0), "pre,post").0, 1);
+    assert_eq!(followed(et_wall_ms(Date::ymd(2026, 11, 18), 22, 0), "pre,post").0, 0);
+    // Christmas Eve after the early close, and the holiday itself: none, whatever its hours
+    assert_eq!(followed(et_wall_ms(Date::ymd(2026, 12, 24), 16, 30), "all").0, 0);
+    assert_eq!(followed(et_wall_ms(Date::ymd(2026, 12, 25), 10, 0), "all").0, 0);
 }
 
 #[test]
