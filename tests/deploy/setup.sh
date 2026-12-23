@@ -44,7 +44,8 @@ case "\$1" in
   build) echo "build=\${RULETAKER_BUILD:-} nice=\$(nice) home=\$HOME" >> "$T/log"; cp "$T/next" "\$CARGO_TARGET_DIR/release/ruletaker" ;;
   test)
     if [ -e "$T/failing" ] && { [[ "\$*" != *--exact* ]] || [ -e "$T/again" ]; }; then
-      printf 'failures:\n\n---- a::slow stdout ----\n\n\nfailures:\n    a::slow\n\ntest result: FAILED. 9 passed; 1 failed\n'; exit 101
+      printf '..i2026-12-23 20:01:36.987 INFO an order never sent\n2026-12-23 20:01:36.988 WARNING an alarm of nothing\n'
+      printf 'failures:\n\n---- a::slow stdout ----\nleft right\n\nfailures:\n    a::slow\n\ntest result: FAILED. 9 passed; 1 failed\n'; exit 101
     fi
     echo "test result: ok. 1 passed" ;;
 esac
@@ -90,6 +91,7 @@ rm "$T/strict"; run setup; check "... and whole once it is taken" '[ $code = 0 ]
 # tests that fail: once, and not alone; alone too
 touch "$T/failing"; program v6 starts > "$T/next"; run setup
 check "a test that fails once, and alone does not" '[ $code = 0 ] && [ "$(in_place)" = "# v6" ] && [[ "$out" == *"a::slow 单独重跑：通过"* ]]'
+check "... told without the log of what the tests make believe" '[[ "$out" == *"left right"* ]] && [[ "$out" != *"never sent"* ]] && [[ "$out" != *"of nothing"* ]]'
 touch "$T/again"; program v7 starts > "$T/next"; run setup; rm "$T/failing" "$T/again"
 check "a test that fails: nothing installed" '[ $code = 1 ] && [ "$(in_place)" = "# v6" ] && ! restarted && [[ "$out" == *"测试没通过"* ]]'
 

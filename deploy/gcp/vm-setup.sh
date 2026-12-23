@@ -133,7 +133,8 @@ if [ "$IMPL" = "rust" ]; then
   cargo_as_builder build --release --locked --quiet
   echo "== 离线测试 =="
   if ! out="$(cargo_as_builder test --release --locked -q 2>&1)"; then
-    echo "$out" | tail -60
+    # (without the log of the tests' make-believe services: orders and alarms that never were)
+    echo "$out" | sed -E '/^[.iF]*[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ (DEBUG|INFO|WARNING|ERROR) /d' | tail -60
     # One to three failed: each run once more alone. Passing then, it was this busy two-core machine's timing, not the code
     # (12-16: one passed here every time, 200 runs, and failed once there); failing again, nothing is installed.
     # (the names under the last "failures:" before a "test result" line: the first "failures:" heads the failed tests' own

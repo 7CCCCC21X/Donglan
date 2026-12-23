@@ -414,9 +414,14 @@ fn redact_with(text: &str, urls: bool) -> String {
 }
 
 /// The version, with the commit it was built from where the build was told one (RULETAKER_BUILD: rt.sh update leaves it on
-/// the VM) — "3.0.0+0d5848e".
+/// the VM) — "3.0.0+0d5848e". The tests' own is the bare one: what they expect must not hang on the commit they are built from
+/// (12-23: three failed on the VM alone, the one place where their build was told it).
 pub fn version() -> String {
-    match option_env!("RULETAKER_BUILD").map(str::trim).filter(|b| !b.is_empty()) {
+    version_of(if cfg!(test) { None } else { option_env!("RULETAKER_BUILD") })
+}
+
+fn version_of(build: Option<&str>) -> String {
+    match build.map(str::trim).filter(|b| !b.is_empty()) {
         Some(build) => format!("{}+{build}", env!("CARGO_PKG_VERSION")),
         None => env!("CARGO_PKG_VERSION").to_string(),
     }
@@ -814,6 +819,15 @@ pub fn jopt_i(x: Option<i64>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The commit a build was told of is in the version it shows; the tests' is the bare one, whatever their build was told.
+    #[test]
+    fn the_version_names_the_commit_it_was_built_from() {
+        let bare = env!("CARGO_PKG_VERSION");
+        assert_eq!(version_of(Some("42fb471f6")), format!("{bare}+42fb471f6"));
+        assert_eq!(version_of(Some("42fb471f6+\n")), format!("{bare}+42fb471f6+"));
+        assert_eq!([version_of(Some(" ")), version_of(None), version()], [bare; 3]);
+    }
 
     /// Shared: a clone is the same value until one of the two is changed — then the other keeps what it had.
     #[test]
