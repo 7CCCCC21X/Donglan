@@ -12918,6 +12918,30 @@ fn a_chain_node_that_does_not_answer_is_left_for_the_next() {
     });
 }
 
+/// A holiday's evening ahead is told a day before it, once — not again each minute it is looked for —, the next one in its turn.
+#[test]
+fn a_holiday_evening_ahead_is_told_once() {
+    use crate::{clock::et_wall_ms, util::Date};
+    run(async {
+        let eve = et_wall_ms(Date::ymd(2026, 12, 24), 17, 0);
+        let r = rig(eve - 25 * 3_600_000, &[]);
+        let tg = listening(&r);
+        let told = |at: i64| {
+            r.clock.set(at);
+            r.me.borrow_mut().plan(at);
+            taken(&tg).into_iter().map(|(text, _)| text).filter(|t| t.starts_with("📅")).collect::<Vec<_>>()
+        };
+        assert_eq!(told(eve - 25 * 3_600_000), Vec::<String>::new());
+        let said = told(eve - 24 * 3_600_000);
+        assert!(said.len() == 1 && said[0].starts_with("📅 规则吃单：12-25 06:00–07:00（黄金休市 4 档）是 CME 节假日的晚上，这几场不买"), "{said:?}");
+        for minutes in [1, 60, 1_439] {
+            assert_eq!(told(eve - 24 * 3_600_000 + minutes * 60_000), Vec::<String>::new());
+        }
+        let said = told(eve + 6 * 24 * 3_600_000 + 60_000);
+        assert!(said.len() == 1 && said[0].starts_with("📅 规则吃单：01-01 06:00–07:00（"), "{said:?}");
+    });
+}
+
 /// The state database copied once a day at a quiet hour, beside a service that goes on writing: the copy opens and holds what
 /// was written; seven kept; a copy that cannot be made is said once and tried again.
 #[test]
@@ -12928,7 +12952,8 @@ fn the_state_database_is_copied_once_a_day_and_seven_copies_kept() {
         let store = Store::open(&path).unwrap();
         // (11-18, 09:00 in Beijing: no window near)
         let day = |n: i64| start() - 21 * 3_600_000 + n * crate::util::DAY_MS;
-        let r = rig_with(day(0) - 2 * 3_600_000, store, FakePredict::new(), &[]);
+        let busy = [("RULE_FAST_HOURS", "01:00-07:00,08:30-08:40")];
+        let r = rig_with(day(0) - 2 * 3_600_000, store, FakePredict::new(), &busy);
         let tg = listening(&r);
         let made = || async {
             let task = {
@@ -12941,6 +12966,8 @@ fn the_state_database_is_copied_once_a_day_and_seven_copies_kept() {
             crate::store::backups(&path).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>()
         };
         assert_eq!(made().await, Vec::<String>::new(), "07:00: not yet");
+        r.clock.set(day(0) - 45 * 60_000);
+        assert_eq!(made().await, Vec::<String>::new(), "08:15: a busy stretch in a quarter of an hour");
         r.clock.set(day(0));
         r.me.borrow_mut().store.put("control:test", &json!("kept"));
         assert!(r.me.borrow().store.flush(5.0));
@@ -12948,6 +12975,9 @@ fn the_state_database_is_copied_once_a_day_and_seven_copies_kept() {
         assert!(there.len() == 1 && there[0].ends_with("-2026-11-18.sqlite3"), "{there:?}");
         let copy = crate::store::backups(&path)[0].to_string_lossy().to_string();
         assert_eq!(crate::store::peek(&copy, "control:test").unwrap(), Some(json!("kept")));
+        // (the service's own to read: what it holds is nobody else's business)
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
         // once a day; a copy that is not ours is let be
         let other = crate::store::backup_folder(&path).unwrap().join("mine.sqlite3");
         std::fs::write(&other, b"x").unwrap();

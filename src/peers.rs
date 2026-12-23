@@ -187,7 +187,7 @@ pub fn span_of(args: &str, now_ms: i64) -> Result<((i64, i64), String, bool), St
         if this > today { Date::parse(&format!("{}-{word}", today.parts().0 - 1)) } else { Some(this) }
     });
     match named {
-        Some(d) if d <= today => one(d, &d.to_string()[5..].to_string()),
+        Some(d) if d <= today => one(d, &d.to_string()[5..]),
         Some(_) => Err("❌ 这一天还没到".into()),
         None => Err("用法：/peers（今天）｜/peers 昨天｜/peers 12-22（某一天）｜/peers 7（近 7 天合计）".into()),
     }

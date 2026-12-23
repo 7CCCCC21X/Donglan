@@ -724,7 +724,7 @@ impl Taker {
             if let Some(last) = ahead.last().map(|e| e.0).filter(|at| *at > self.holiday_told) {
                 self.holiday_told = last;
                 self.notify(&format!(
-                    "📅 规则吃单：{} 是 CME 节假日的晚上，这几场不买（那时市场早已停盘，平常晚上的规律用不上）",
+                    "📅 规则吃单：{}是 CME 节假日的晚上，这几场不买（那时市场早已停盘，平常晚上的规律用不上）",
                     crate::rules::holiday_text(&ahead)
                 ));
             }

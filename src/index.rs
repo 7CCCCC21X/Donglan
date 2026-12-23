@@ -543,6 +543,30 @@ mod tests {
         assert!(f.price_problem("XAUUSDT", now + 60_000, now + 30_000).starts_with("指数 30 秒未更新"));
     }
 
+    /// The pushes down while a window needs the index: tried again within HURRY_S — with none, after the whole of the wait.
+    #[test]
+    fn a_window_that_needs_the_index_cuts_the_wait_to_try_again_short() {
+        let feed = |needed: bool| {
+            let f = IndexFeed::new(&["xauusdt"], "https://fapi.binance.com", "wss://fstream.binance.com/market");
+            *f.needed.borrow_mut() = Some(Rc::new(move || needed));
+            f
+        };
+        let (wanted, idle) = (feed(true), feed(false));
+        crate::tests::run(async {
+            let whole = std::time::Duration::from_secs_f64(HURRY_S + 0.6);
+            let began = mono();
+            let (took, waited) = tokio::join!(
+                async {
+                    wanted.pause(60.0).await;
+                    mono() - began
+                },
+                tokio::time::timeout(whole, idle.pause(60.0))
+            );
+            assert!((HURRY_S - 0.01..HURRY_S + 0.5).contains(&took), "{took}");
+            assert!(waited.is_err());
+        });
+    }
+
     #[test]
     fn the_mark_price_rides_with_the_index_and_a_still_index_is_timed() {
         let d = |x: &str| Decimal::from_str(x).unwrap();

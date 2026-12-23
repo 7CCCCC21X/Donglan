@@ -32,9 +32,9 @@ use std::time::Duration;
 pub const PREDICT_WS_URL: &str = "wss://ws.predict.fun/ws";
 pub const TOPIC: &str = "predictOrderbook/";
 pub const HEARTBEAT: &str = "heartbeat";
-/// A handshake Predict refused (no 101) is not tried again for this long at the least (s): retrying soon mends nothing, and
 /// A connection's loop that ended by itself (a panic) is started again at once — the next time not before this long (s).
 const AGAIN_S: f64 = 5.0;
+/// A handshake Predict refused (no 101) is not tried again for this long at the least (s): retrying soon mends nothing, and
 /// Predict asks for no busy retries.
 pub const REFUSED_WAIT_S: f64 = 30.0;
 
