@@ -24,6 +24,8 @@ pub const REST_EVERY_S: f64 = 1.0;
 /// so): read on every second while limited, it bans the address (418) for minutes to days.
 pub const LIMITED_WAIT_S: f64 = 60.0;
 pub const PUSH_LATE_MS: i64 = 2_500;
+/// The pushes down while a window needs the index: tried again within this long (s), not after the whole of their backoff.
+pub const HURRY_S: f64 = 3.0;
 
 pub type Getter = Rc<dyn Fn(String, Vec<(String, String)>) -> LocalBoxFuture<'static, Res<Value>>>;
 
@@ -50,6 +52,8 @@ pub struct IndexFeed {
     /// whether any rule buys in its windows' course at all: connected only then
     pub wanted: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     pub connected: Cell<bool>,
+    /// its loops that ended by themselves (a panic) and were started again
+    pub ended: Cell<u64>,
     pub error: RefCell<String>,
     pub pushes: Cell<u64>,
     pub reads: Cell<u64>,
@@ -79,6 +83,7 @@ impl IndexFeed {
             needed: RefCell::new(None),
             wanted: RefCell::new(None),
             connected: Cell::new(false),
+            ended: Cell::new(0),
             error: RefCell::new(String::new()),
             pushes: Cell::new(0),
             reads: Cell::new(0),
@@ -399,11 +404,22 @@ impl IndexFeed {
     }
 
     pub async fn run(self: Rc<Self>) {
-        let a = tokio::task::spawn_local(Self::stream_loop(self.clone()));
-        let b = tokio::task::spawn_local(Self::rest_loop(self.clone()));
-        self.stopping.wait().await;
-        a.abort();
-        b.abort();
+        let mut pushes = tokio::task::spawn_local(Self::stream_loop(self.clone()));
+        let mut reads = tokio::task::spawn_local(Self::rest_loop(self.clone()));
+        while !self.stopping.wait_for(5.0).await {
+            // (neither ends while the service runs: one that did panicked)
+            if pushes.is_finished() {
+                self.ended.set(self.ended.get() + 1);
+                self.connected.set(false);
+                pushes = tokio::task::spawn_local(Self::stream_loop(self.clone()));
+            }
+            if reads.is_finished() {
+                self.ended.set(self.ended.get() + 1);
+                reads = tokio::task::spawn_local(Self::rest_loop(self.clone()));
+            }
+        }
+        pushes.abort();
+        reads.abort();
     }
 
     async fn rest_loop(self: Rc<Self>) {
@@ -428,6 +444,17 @@ impl IndexFeed {
         format!("{}/stream?streams={}", self.ws_base, streams.join("/"))
     }
 
+    /// The wait before the pushes are tried again: ``seconds`` — while a window needs the index, HURRY_S at the most.
+    async fn pause(&self, seconds: f64) {
+        let began = mono();
+        loop {
+            let left = began + if self.needed() { seconds.min(HURRY_S) } else { seconds } - mono();
+            if left <= 0.0 || self.stopping.wait_for(left.min(1.0)).await {
+                return;
+            }
+        }
+    }
+
     async fn stream_loop(self: Rc<Self>) {
         let mut backoff = 2.0f64;
         let url = self.stream_url();
@@ -441,7 +468,7 @@ impl IndexFeed {
                 Ok(ws) => ws,
                 Err(error) => {
                     *self.error.borrow_mut() = format!("币安推送连不上：{}", clean_error(&error));
-                    let _ = self.stopping.wait_for(backoff).await;
+                    self.pause(backoff).await;
                     backoff = (backoff * 2.0).min(120.0);
                     continue;
                 }
@@ -473,7 +500,7 @@ impl IndexFeed {
                 crate::warn!("{}", self.error.borrow());
             }
             backoff = if mono() - began > 60.0 { 2.0 } else { (backoff * 2.0).min(120.0) };
-            let _ = self.stopping.wait_for(backoff).await;
+            self.pause(backoff).await;
         }
     }
 

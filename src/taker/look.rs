@@ -1245,12 +1245,12 @@ pub async fn send_order(
                         o.insert("error".into(), json!(text));
                     }
                     Placed::Maybe => {
-                        // a timeout, a lost answer, a 409 or a duplicate: it may exist — looked for by its hash, never sent
-                        // again
+                        // a timeout, a lost answer, a 409 or a duplicate: it may exist, its rest on the book — looked for by
+                        // its hash as soon as an answered one is read, never sent again
                         let duplicate = answered_duplicate(&error);
                         o.insert("state".into(), json!("unknown"));
                         o.insert("error".into(), json!(text));
-                        o.insert("next_ms".into(), json!(now + if duplicate { FILL_READ_MS } else { UNKNOWN_EVERY_MS }));
+                        o.insert("next_ms".into(), json!(now + FILL_READ_MS));
                         if duplicate {
                             o.insert("conflict".into(), json!(true));
                         }

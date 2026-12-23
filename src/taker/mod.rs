@@ -22,6 +22,7 @@ pub mod presend;
 pub mod stock;
 pub mod text;
 pub mod trial;
+pub mod watch;
 
 use crate::config::{Config, Env, RuleSettings};
 use crate::console::{self, Saved};
@@ -217,7 +218,8 @@ pub const PRESEND_FLIGHT_MS: i64 = 280;
 /// A pre-sent order's expiry from its signing (s): it is matched or cancelled within its speed bump, never rests — an order
 /// lost to sight is given up GIVE_UP_MS after it, not hours on at the window's start (Predict's least: PREDICT_EXPIRY_MIN_S)
 pub const PRESEND_EXPIRY_S: i64 = 300;
-/// The reads in a row that find no order Predict gave an id to read again at FOLLOW_EVERY_MS; then at UNKNOWN_EVERY_MS
+/// The reads in a row that find no order Predict gave an id to — or say nothing of one whose answer was lost — read again at
+/// FOLLOW_EVERY_MS; then at UNKNOWN_EVERY_MS
 pub const UNSEEN_FAST: i64 = 5;
 pub const PRESEND_FLOOR: f64 = 1.0 - crate::predict::Pacer::BURST / 2.0;
 pub const PRESEND_RESERVE: i64 = 300;
@@ -237,7 +239,14 @@ pub const RECHECKED: [&str; 6] =
 pub const HELD_BACK_MAX: i64 = 3;
 pub const CONFLICT_GRACE_MS: i64 = 90_000;
 pub const CONFLICT_MISSES: i64 = 6;
-pub const LAST_WITHDRAW_S: f64 = 4.0;
+/// The withdrawals at a stop, asked again each second until every order is off the book: LAST_WITHDRAW_S at the most — within
+/// systemd's TimeoutStopSec, with SEND_WAIT_S and the flushes —, no round of them longer than WITHDRAW_ROUND_S (s).
+pub const LAST_WITHDRAW_S: f64 = 12.0;
+pub const WITHDRAW_ROUND_S: f64 = 5.0;
+/// The read before an open order's withdrawal may keep it waiting this long (s): past it the order is withdrawn unread.
+pub const READ_PATIENCE_S: f64 = 2.0;
+/// A turn waits this long at the most for the orders it follows (s): one slow answer holds up neither the others nor the loop.
+pub const FOLLOW_HOLD_S: f64 = 2.5;
 pub const BALANCE_BUSY_MS: i64 = 20_000;
 pub const BALANCE_IDLE_MS: i64 = 120_000;
 /// A balance read that failed is tried again this long on, twice that after a second failure in a row, … at most
@@ -525,6 +534,18 @@ pub struct Taker {
     pub trialing: bool,
     /// a recording read for /replay (one at a time: each takes a few times its size in memory while it is worked out)
     pub replaying: bool,
+    /// the orders (their hashes) being followed now: one read at a time each
+    pub following: HashSet<String>,
+    /// the state database's daily copy: the day (Beijing) one was last made or found, when one was last tried, the try under way
+    pub backup_day: String,
+    pub backup_ms: i64,
+    pub backing_up: Option<JoinHandle<()>>,
+    pub backup_error: String,
+    /// the failures that last (watch.rs), by name, and when they were last looked for
+    pub troubles: IndexMap<&'static str, watch::Trouble>,
+    pub troubles_ms: i64,
+    /// the push and index connections' loops that ended by themselves (BookStream::ended, IndexFeed::ended), those said
+    pub ended_seen: u64,
     /// a /peers comparison under way (one at a time: each is pages of match events)
     pub comparing: bool,
     /// a self-check under way (one at a time)
@@ -763,6 +784,14 @@ impl Taker {
             speeding: false,
             trialing: false,
             replaying: false,
+            following: HashSet::new(),
+            backup_day: String::new(),
+            backup_ms: 0,
+            backing_up: None,
+            backup_error: String::new(),
+            troubles: IndexMap::new(),
+            troubles_ms: 0,
+            ended_seen: 0,
             comparing: false,
             checking: false,
             cal_last: crate::clock::calendar().last_day(),

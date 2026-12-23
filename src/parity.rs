@@ -169,6 +169,7 @@ fn settings_match_python() {
                 && !k.starts_with("RULE_GOLD_SHUT_17")
                 && !k.starts_with("RULE_GOLD_HEDGE_")
                 && k != "RULE_PAPER_RULES"
+                && k != "RULE_PEERS"
                 && !k.starts_with("RULE_STOCK")
                 && ![
                     "RULE_OIL_SHUT_LIVE_CENTS",

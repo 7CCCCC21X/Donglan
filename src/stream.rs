@@ -33,6 +33,8 @@ pub const PREDICT_WS_URL: &str = "wss://ws.predict.fun/ws";
 pub const TOPIC: &str = "predictOrderbook/";
 pub const HEARTBEAT: &str = "heartbeat";
 /// A handshake Predict refused (no 101) is not tried again for this long at the least (s): retrying soon mends nothing, and
+/// A connection's loop that ended by itself (a panic) is started again at once — the next time not before this long (s).
+const AGAIN_S: f64 = 5.0;
 /// Predict asks for no busy retries.
 pub const REFUSED_WAIT_S: f64 = 30.0;
 
@@ -163,6 +165,11 @@ pub struct BookStream {
     pub stopping: Event,
     /// the tests' stand-in for a live connection
     pub fake_alive: Cell<Option<bool>>,
+    /// a busy stretch is on or near (the taker's word, each turn): a connection that is down is tried again within HURRY_S, not
+    /// after the whole of its backoff
+    pub hurry: Cell<bool>,
+    /// the connections' loops that ended by themselves (a panic) and were started again
+    pub ended: Cell<u64>,
     /// the tests' stand-in for the wallet's events (wallet_feed)
     pub fake_feed: RefCell<Option<Rc<WalletFeed>>>,
     /// the books written down as they arrive, for looking at a race afterwards (RULE_RECORD); None: not recorded
@@ -177,6 +184,7 @@ impl BookStream {
     pub const ALIVE_S: f64 = 25.0;
     pub const SILENT_S: f64 = 45.0;
     pub const BACKOFF: (f64, f64) = (2.0, 120.0);
+    pub const HURRY_S: f64 = 3.0;
     pub const SYNC_S: f64 = 30.0;
     pub const PING_S: f64 = 20.0;
 
@@ -206,6 +214,8 @@ impl BookStream {
                 .collect(),
             stopping: Event::new(),
             fake_alive: Cell::new(None),
+            hurry: Cell::new(false),
+            ended: Cell::new(0),
             fake_feed: RefCell::new(None),
             recorder: RefCell::new(None),
         }
@@ -606,10 +616,32 @@ impl BookStream {
     }
 
     pub async fn run(self: Rc<Self>) {
-        let tasks: Vec<_> = (0..self.conns.len()).map(|n| tokio::task::spawn_local(Self::conn_loop(self.clone(), n))).collect();
-        self.stopping.wait().await;
-        for t in tasks {
+        let start = |n: usize| tokio::task::spawn_local(Self::conn_loop(self.clone(), n));
+        // (each connection's loop, and when it was last started again)
+        let mut tasks: Vec<_> = (0..self.conns.len()).map(|n| (start(n), f64::NEG_INFINITY)).collect();
+        while !self.stopping.wait_for(1.0).await {
+            for (n, (task, again)) in tasks.iter_mut().enumerate() {
+                if task.is_finished() && mono() - *again >= AGAIN_S && !self.stopping.is_set() {
+                    // (no loop ends while the service runs: this one panicked — its markets are nobody's until it is back)
+                    *again = mono();
+                    self.ended.set(self.ended.get() + 1);
+                    self.dropped(n);
+                    *task = start(n);
+                }
+            }
+        }
+        for (t, _) in tasks {
             t.abort();
+        }
+    }
+
+    /// Connection ``n`` is gone: its markets forgotten, unless another one serves them.
+    fn dropped(&self, n: usize) {
+        let c = &self.conns[n];
+        c.connected.set(false);
+        let gone: Vec<String> = std::mem::take(&mut *c.subscribed.borrow_mut()).into_iter().collect();
+        for mid in gone {
+            self.forget(&mid);
         }
     }
 
@@ -633,12 +665,13 @@ impl BookStream {
                 Ok(ws) => ws,
                 Err(error) => {
                     *c.error.borrow_mut() = clean_error(&error);
-                    if error.starts_with(REFUSED) {
+                    let refused = error.starts_with(REFUSED);
+                    if refused {
                         // (refused: no retry mends it soon — and Predict asks for none)
                         crate::warn!("Predict 推送连接 {n} 握手被拒：{}", c.error.borrow());
                         c.backoff.set(c.backoff.get().max(REFUSED_WAIT_S));
                     }
-                    self.pause(c.backoff.get()).await;
+                    self.pause(c.backoff.get(), if refused { REFUSED_WAIT_S } else { Self::HURRY_S }).await;
                     c.backoff.set((c.backoff.get() * 2.0).min(Self::BACKOFF.1));
                     continue;
                 }
@@ -651,18 +684,14 @@ impl BookStream {
             c.packed.set(crate::ws::Packed::default());
             self.connected_anew(n);
             let why = self.session(n, ws).await;
-            c.connected.set(false);
-            let gone: Vec<String> = std::mem::take(&mut *c.subscribed.borrow_mut()).into_iter().collect();
-            for mid in gone {
-                self.forget(&mid);
-            }
+            self.dropped(n);
             if self.stopping.is_set() {
                 return;
             }
             *c.error.borrow_mut() = if why.is_empty() { "连接结束".into() } else { why };
             crate::warn!("Predict 推送连接 {n} 断开：{}", c.error.borrow());
             c.backoff.set(if mono() - since >= 60.0 { Self::BACKOFF.0 } else { (c.backoff.get() * 2.0).min(Self::BACKOFF.1) });
-            self.pause(c.backoff.get()).await;
+            self.pause(c.backoff.get(), Self::HURRY_S).await;
         }
     }
 
@@ -683,8 +712,15 @@ impl BookStream {
         }
     }
 
-    async fn pause(&self, seconds: f64) {
-        let _ = self.stopping.wait_for(seconds).await;
+    /// The wait before a connection is tried again: ``seconds`` — with a busy stretch on or near (hurry), ``least`` of them.
+    async fn pause(&self, seconds: f64, least: f64) {
+        let began = mono();
+        loop {
+            let left = began + if self.hurry.get() { seconds.min(least) } else { seconds } - mono();
+            if left <= 0.0 || self.stopping.wait_for(left.min(1.0)).await {
+                return;
+            }
+        }
     }
 
     async fn sync(&self, n: usize, ws: &mut Ws) -> Result<(), String> {
@@ -1052,10 +1088,14 @@ pub const WALLET_LIMITS: [f64; 3] = [10.0, 45.0, 20.0];
 mod tests {
     use super::*;
 
+    async fn stand_in(answer: String, notice: Value) -> (u16, Rc<RefCell<Vec<String>>>) {
+        stand_in_ending(answer, notice, 0).await
+    }
+
     /// A stand-in for Predict's WebSocket: each handshake answered ``answer`` (ACCEPT made right in it) — a refusal ends
     /// there —, the subscription answered with ``notice`` on it (none when null), one book pushed: compressed when the
-    /// answer agreed to it. What each handshake offered is kept.
-    async fn stand_in(answer: String, notice: Value) -> (u16, Rc<RefCell<Vec<String>>>) {
+    /// answer agreed to it. The first ``ends`` connections end right after it. What each handshake offered is kept.
+    async fn stand_in_ending(answer: String, notice: Value, ends: usize) -> (u16, Rc<RefCell<Vec<String>>>) {
         use crate::ws::tests::{Deflater, frame, read_request, written};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1090,12 +1130,73 @@ mod tests {
                     };
                     tcp.write_all(&f).await.unwrap();
                 }
+                if kept.borrow().len() <= ends {
+                    continue;
+                }
                 // (held open until the stream lets go)
                 let mut rest = [0u8; 1024];
                 while matches!(tcp.read(&mut rest).await, Ok(n) if n > 0) {}
             }
         });
         (port, offered)
+    }
+
+    const SWITCHING: &str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                             Sec-WebSocket-Accept: ACCEPT\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+
+    async fn within(seconds: f64, done: impl Fn() -> bool) -> bool {
+        let began = mono();
+        while !done() && mono() - began < seconds {
+            crate::sync::sleep(0.005).await;
+        }
+        done()
+    }
+
+    /// A connection that ends is opened again and asks for its markets again — after minutes of failures too, within HURRY_S of
+    /// a busy stretch coming near.
+    #[test]
+    fn a_connection_that_ends_is_opened_again_soon_with_a_busy_stretch_near() {
+        crate::tests::run(async {
+            let (port, offered) = stand_in_ending(SWITCHING.into(), Value::Null, 1).await;
+            let s = Rc::new(BookStream::with_url("k", 1, &format!("ws://127.0.0.1:{port}/ws")));
+            s.want(&BTreeSet::from(["m1".to_string()]));
+            s.conns[0].backoff.set(60.0); // (as after many failures in a row)
+            let task = tokio::task::spawn_local(s.clone().run());
+            assert!(within(2.0, || s.conns[0].error.borrow().as_str() != "").await);
+            assert!(!s.connected() && !s.books.borrow().contains_key("m1"), "a book nobody serves any more is forgotten");
+            crate::sync::sleep(0.3).await;
+            assert_eq!(offered.borrow().len(), 1, "minutes to wait, nothing near");
+            let began = mono();
+            s.hurry.set(true);
+            assert!(within(6.0, || s.books.borrow().contains_key("m1")).await);
+            let took = mono() - began;
+            assert!(took < BookStream::HURRY_S + 1.0, "{took}");
+            assert_eq!((offered.borrow().len(), s.conns[0].connects.get(), s.ended.get()), (2, 2, 0));
+            s.stop();
+            task.await.unwrap();
+        });
+    }
+
+    /// A connection's loop that falls over (a bug in what a push sets off) is started again, and counted.
+    #[test]
+    fn a_connection_s_loop_that_falls_over_is_started_again() {
+        crate::tests::run(async {
+            let (port, offered) = stand_in(SWITCHING.into(), Value::Null).await;
+            let s = Rc::new(BookStream::with_url("k", 1, &format!("ws://127.0.0.1:{port}/ws")));
+            s.want(&BTreeSet::from(["m1".to_string()]));
+            let falls = Rc::new(Cell::new(true));
+            let fall = falls.clone();
+            *s.on_change.borrow_mut() = Some(Rc::new(move |_: &str| {
+                assert!(!fall.replace(false), "a bug");
+                false
+            }));
+            let task = tokio::task::spawn_local(s.clone().run());
+            assert!(within(4.0, || s.ended.get() == 1).await);
+            assert!(within(2.0, || s.connected() && s.books.borrow().contains_key("m1")).await);
+            assert_eq!((offered.borrow().len(), falls.get()), (2, false));
+            s.stop();
+            task.await.unwrap();
+        });
     }
 
     #[test]

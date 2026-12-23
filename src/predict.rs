@@ -26,7 +26,10 @@ pub const API_TIMEOUT: f64 = 12.0;
 pub const AUTH_RENEW_S: i64 = 300;
 pub const AUTH_USABLE_S: i64 = 30;
 pub const ORDER_TIMEOUT: f64 = 20.0;
+/// A chain node's answer waited for this long (s) — RPC_TRY_S with another node to ask —, and so many nodes asked for one answer.
 pub const RPC_TIMEOUT: f64 = 15.0;
+pub const RPC_TRY_S: f64 = 5.0;
+pub const RPC_TRIES: usize = 3;
 pub const PREDICT_DEPTH: usize = 20;
 pub const UP_WORDS: [&str; 6] = ["yes", "up", "涨", "上涨", "higher", "above"];
 pub const DOWN_WORDS: [&str; 6] = ["no", "down", "跌", "下跌", "lower", "below"];
@@ -50,8 +53,15 @@ pub fn api_base(chain_id: i64) -> &'static str {
     if chain_id == 97 { "https://api-testnet.predict.fun/v1" } else { PREDICT_REST }
 }
 
+/// The chain's public nodes when BSC_RPC_URL names none (Chain::new splits them): BNB Chain's own, the others there for when
+/// the first does not answer.
 pub fn rpc_url(chain_id: i64) -> &'static str {
-    if chain_id == 97 { "https://bsc-testnet-dataseed.bnbchain.org/" } else { "https://bsc-dataseed.bnbchain.org/" }
+    if chain_id == 97 {
+        "https://bsc-testnet-dataseed.bnbchain.org/"
+    } else {
+        "https://bsc-dataseed.bnbchain.org/,https://bsc-dataseed1.bnbchain.org/,https://bsc-dataseed2.bnbchain.org/,\
+         https://bsc-dataseed3.bnbchain.org/,https://bsc-dataseed4.bnbchain.org/"
+    }
 }
 
 // --- the transport (the real one is http(); the tests put a fake here) ------------------------------------------------------
@@ -278,6 +288,11 @@ pub struct Created {
     pub limits: String,
 }
 
+/// The withdrawal of orders by their ids: the one request that goes out even while every key cools — and one not answered
+/// within REMOVE_TIMEOUT s is given up, to be asked again (asking twice does no harm; a rest left on the book does).
+const REMOVE_PATH: &str = "/orders/remove";
+pub const REMOVE_TIMEOUT: f64 = 4.0;
+
 pub struct PredictApi {
     pub base: String,
     /// the main key (the first of ``keys``)
@@ -329,6 +344,9 @@ impl PredictApi {
     /// another nor hold a slot of the PARALLEL the window's own order, a cancel or a read goes through.
     pub const PRESEND_PARALLEL: usize = crate::config::PRESEND_PART_MAX as usize;
     pub const BACKOFF_SECONDS: f64 = 20.0;
+    /// The longest one answer may keep a key still (s), whatever its Retry-After says: asked again then, and told again to wait
+    /// if it still must — never silent for an hour, through the windows, on one header.
+    pub const RETRY_AFTER_MOST: f64 = 60.0;
 
     pub fn new(base: &str, api_key: &str, wallet: Option<Rc<Wallet>>, per_min: f64, transport: Rc<dyn Transport>) -> PredictApi {
         let base = base.trim_end_matches('/').to_string();
@@ -474,7 +492,10 @@ impl PredictApi {
         let blocked = self.blocked.borrow();
         let free = |k: &usize| blocked.get(*k).is_none_or(|until| *until <= now);
         let at = self.active.get().min(n - 1);
-        let k = if free(&0) { 0 } else { (0..n).map(|i| (at + i) % n).find(free).unwrap_or(at) };
+        // (none free — a withdrawal's: the one that is soonest)
+        let wait = |k: &usize| blocked.get(*k).copied().unwrap_or(0.0);
+        let soonest = || (0..n).min_by(|a, b| wait(a).total_cmp(&wait(b))).unwrap_or(at);
+        let k = if free(&0) { 0 } else { (0..n).map(|i| (at + i) % n).find(free).unwrap_or_else(soonest) };
         if k != at {
             self.active.set(k);
             if k != 0 {
@@ -520,7 +541,7 @@ impl PredictApi {
             t.entered.set(mono());
         }
         let left = self.cooling();
-        if left > 0.0 {
+        if left > 0.0 && path != REMOVE_PATH {
             return Err(Self::cooling_error(left));
         }
         let payload = if method == "POST" && payload.is_none() { Some(Rc::new(b"{}".to_vec())) } else { payload };
@@ -574,7 +595,7 @@ impl PredictApi {
             Err(error) => {
                 if error.retry_after > 0 || error.status() == 429 {
                     // (cooled as send() cools a key: a 429 the main key alone, any other wait asked for every key)
-                    let until = mono() + (error.retry_after as f64).max(Self::BACKOFF_SECONDS);
+                    let until = mono() + (error.retry_after as f64).clamp(Self::BACKOFF_SECONDS, Self::RETRY_AFTER_MOST);
                     for (i, b) in self.blocked.borrow_mut().iter_mut().enumerate() {
                         if i == 0 || error.status() != 429 {
                             *b = b.max(until);
@@ -601,8 +622,11 @@ impl PredictApi {
         gate: Option<Gate>,
         trace: Option<Rc<crate::http::Trace>>,
     ) -> Res<(Vec<u8>, f64)> {
+        // (every key told to wait: a withdrawal alone is tried all the same, once — an order left on the book costs more than
+        // one more refusal, and that one changes nothing of the wait)
         let left = self.cooling();
-        if left > 0.0 {
+        let forced = left > 0.0;
+        if forced && path != REMOVE_PATH {
             return Err(Self::cooling_error(left));
         }
         let began = mono();
@@ -646,9 +670,10 @@ impl PredictApi {
             self.note_limits(k, &trace.limits.borrow());
             match got {
                 Ok(raw) => return Ok((raw, began)),
+                Err(error) if forced => return Err(error),
                 Err(error) => {
                     if error.retry_after > 0 || error.status() == 429 {
-                        let until = mono() + (error.retry_after as f64).max(Self::BACKOFF_SECONDS);
+                        let until = mono() + (error.retry_after as f64).clamp(Self::BACKOFF_SECONDS, Self::RETRY_AFTER_MOST);
                         let mut blocked = self.blocked.borrow_mut();
                         for (i, b) in blocked.iter_mut().enumerate() {
                             // a 429 is this key's budget spent; any other wait asked for is the whole server's: every key
@@ -878,9 +903,9 @@ impl PredictApi {
         let answer = self
             .authed(
                 "POST",
-                "/orders/remove",
+                REMOVE_PATH,
                 Some(Rc::new(serde_json::to_vec(&body).unwrap_or_default())),
-                API_TIMEOUT,
+                REMOVE_TIMEOUT,
                 true,
                 None,
             )
@@ -1602,7 +1627,9 @@ pub fn order_execution(rows: &[Value], hash: &str) -> Execution {
 
 // --- BNB chain (JSON-RPC): the balance, the allowance, the account's owner ---------------------------------------------------
 pub struct Chain {
-    pub rpc_url: String,
+    /// the nodes, and the one asked now: the last that answered well
+    pub nodes: Vec<String>,
+    pub at: Cell<usize>,
     pub wallet: Rc<Wallet>,
     pub error: RefCell<String>,
     pub transport: Rc<dyn Transport>,
@@ -1629,42 +1656,66 @@ pub fn word_u128(bytes: &[u8]) -> u128 {
 }
 
 impl Chain {
+    /// ``rpc_url``: one node, or several (commas between them), tried in turn.
     pub fn new(rpc_url: &str, wallet: Rc<Wallet>, transport: Rc<dyn Transport>) -> Chain {
-        Chain { rpc_url: rpc_url.to_string(), wallet, error: RefCell::new(String::new()), transport }
+        let nodes: Vec<String> = rpc_url.split([',', ' ']).map(str::trim).filter(|u| !u.is_empty()).map(str::to_string).collect();
+        Chain { nodes, at: Cell::new(0), wallet, error: RefCell::new(String::new()), transport }
     }
 
+    /// One question to the chain: to the node that answered last, and to the next ones (RPC_TRIES in all) when it does not.
     pub async fn rpc(&self, method: &str, params: Value) -> Res<Value> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let body = Rc::new(serde_json::to_vec(&body).unwrap_or_default());
+        let mut error = RemoteError::new("没有设置链上节点");
+        for _ in 0..self.nodes.len().min(RPC_TRIES) {
+            let at = self.at.get();
+            match self.ask(&self.nodes[at], body.clone()).await {
+                Ok(result) => {
+                    self.error.borrow_mut().clear();
+                    return Ok(result);
+                }
+                Err(e) => {
+                    error = e;
+                    self.next_node(at);
+                }
+            }
+        }
+        *self.error.borrow_mut() = clean_error(&error);
+        Err(error)
+    }
+
+    /// Node ``at`` did not answer, or not with what was asked: the one after it from now on (unless another call moved on already).
+    fn next_node(&self, at: usize) {
+        if self.nodes.len() > 1 && self.at.get() == at {
+            self.at.set((at + 1) % self.nodes.len());
+            crate::warn!("链上节点第 {} 个没答好，换第 {} 个（共 {} 个）", at + 1, self.at.get() + 1, self.nodes.len());
+        }
+    }
+
+    async fn ask(&self, node: &str, body: Rc<Vec<u8>>) -> Res<Value> {
         let req = Req {
-            url: self.rpc_url.clone(),
-            payload: Some(Rc::new(serde_json::to_vec(&body).unwrap_or_default())),
-            timeout: RPC_TIMEOUT,
+            url: node.to_string(),
+            payload: Some(body),
+            timeout: if self.nodes.len() > 1 { RPC_TRY_S } else { RPC_TIMEOUT },
             headers: vec![],
             gate: None,
             trace: None,
         };
-        let raw = match self.transport.request(req).await {
-            Ok(r) => r,
-            Err(e) => {
-                *self.error.borrow_mut() = clean_error(&e);
-                return Err(e);
-            }
-        };
-        let data: Value = match serde_json::from_slice(&raw) {
-            Ok(d) => d,
-            Err(_) => {
-                *self.error.borrow_mut() = "RPC 未返回有效 JSON".into();
-                return Err(RemoteError::new("RPC 未返回有效 JSON"));
-            }
-        };
+        let raw = self.transport.request(req).await?;
+        let data: Value = serde_json::from_slice(&raw).map_err(|_| RemoteError::new("RPC 未返回有效 JSON"))?;
         if let Some(err) = data.get("error").filter(|e| truthy(e)) {
             let said = if let Some(m) = err.get("message") { py_str(m) } else { py_str(err) };
-            let text = format!("RPC 错误：{}", brief_error(&said, 120));
-            *self.error.borrow_mut() = text.clone();
-            return Err(RemoteError::new(text));
+            return Err(RemoteError::new(format!("RPC 错误：{}", brief_error(&said, 120))));
         }
-        self.error.borrow_mut().clear();
         Ok(data.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// What a node's answer holds, read by ``read``; one with nothing to be read in it is that node's slip: the next one is
+    /// asked from now on.
+    async fn told<T>(&self, method: &str, params: Value, read: impl Fn(&Value) -> Res<T>) -> Res<T> {
+        let result = self.rpc(method, params).await?;
+        let at = self.at.get();
+        read(&result).inspect_err(|_| self.next_node(at))
     }
 
     /// An eth_call's answer as its bytes: a 0x hex string of whole bytes, a 32-byte word at the least — anything else (no
@@ -1687,8 +1738,8 @@ impl Chain {
         for a in addresses {
             data.extend_from_slice(&crate::wallet::address_word(a).map_err(RemoteError::new)?);
         }
-        let result = self.rpc("eth_call", json!([{"to": to, "data": format!("0x{}", hex::encode(&data))}, "latest"])).await?;
-        Ok(word_u128(&Self::word_bytes(&result)?))
+        let call = json!([{"to": to, "data": format!("0x{}", hex::encode(&data))}, "latest"]);
+        self.told("eth_call", call, |result| Ok(word_u128(&Self::word_bytes(result)?))).await
     }
 
     pub async fn usdt_balance(&self) -> Res<u128> {
@@ -1697,11 +1748,13 @@ impl Chain {
     }
 
     pub async fn bnb_balance(&self) -> Res<u128> {
-        let result = self.rpc("eth_getBalance", json!([self.wallet.signer, "latest"])).await?;
         // (a hex quantity, "0x0" for none: anything else is the node's slip, never a balance)
-        let digits = result.as_str().map(|t| t.trim_start_matches("0x")).unwrap_or("");
-        u128::from_str_radix(digits, 16)
-            .map_err(|_| RemoteError::new(format!("链上节点的余额应答读不出：{}", brief_error(&result.to_string(), 40))))
+        let read = |result: &Value| {
+            let digits = result.as_str().map(|t| t.trim_start_matches("0x")).unwrap_or("");
+            u128::from_str_radix(digits, 16)
+                .map_err(|_| RemoteError::new(format!("链上节点的余额应答读不出：{}", brief_error(&result.to_string(), 40))))
+        };
+        self.told("eth_getBalance", json!([self.wallet.signer, "latest"]), read).await
     }
 
     pub async fn allowance(&self, spender_key: &str) -> Res<u128> {
@@ -1715,10 +1768,9 @@ impl Chain {
         let mut data = selector("ecdsaValidatorStorage(address)").to_vec();
         data.extend_from_slice(&crate::wallet::address_word(account).map_err(RemoteError::new)?);
         let to = self.wallet.address("ECDSA_VALIDATOR");
-        let result = self.rpc("eth_call", json!([{"to": to, "data": format!("0x{}", hex::encode(&data))}, "latest"])).await?;
+        let call = json!([{"to": to, "data": format!("0x{}", hex::encode(&data))}, "latest"]);
         // (an account the validator does not know is a whole word of zeros — told apart from an answer with no word in it)
-        let out = Self::word_bytes(&result)?;
-        Ok(format!("0x{}", hex::encode(&out[12..32])))
+        self.told("eth_call", call, |result| Ok(format!("0x{}", hex::encode(&Self::word_bytes(result)?[12..32])))).await
     }
 }
 

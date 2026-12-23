@@ -73,7 +73,8 @@ pub struct FakePredict {
     pub market_delay: Cell<f64>,
     /// connections asked to be kept ready (PredictApi::prewarm)
     pub prewarms: Cell<usize>,
-    /// GET /orders/{hash}, one answer each in turn: "" as it stands, "empty" a 200 with no order in it, "timeout" lost
+    /// GET /orders/{hash}, one answer each in turn: "" as it stands, "empty" a 200 with no order in it, "timeout" lost, "hang"
+    /// not answered for half a minute
     pub order_reads: RefCell<std::collections::VecDeque<&'static str>>,
     /// a cancel answered without naming the ids ("silent": carried out all the same; "ignored": not carried out), naming
     /// them as nothing to do ("noop": filled or gone already), or naming them as withdrawn and not carrying it out ("phantom")
@@ -87,10 +88,20 @@ pub struct FakePredict {
     pub limited_keys: RefCell<HashSet<String>>,
     /// whatever happens while a 429 is on its way back (the clock past a line, a pause), given the request's path
     pub on_429: RefCell<Option<PathHook>>,
+    /// … each saying to come back after this long (s; 0: 30)
+    pub retry_after: Cell<u64>,
+    /// a cancel naming one of these ids is refused whole (HTTP 400)
+    pub bad_ids: RefCell<HashSet<String>>,
     /// API keys Predict does not know (401)
     pub unknown_keys: RefCell<HashSet<String>>,
+    /// told of each order's hash as its request lands, before anything is made of it
+    pub on_order: RefCell<Option<PathHook>>,
     /// per API key: the rate-limit headers Predict's answers to it carry ("ratelimit-limit: 5000; ratelimit-remaining: …")
     pub key_limits: RefCell<HashMap<String, String>>,
+    /// the chain nodes that do not answer (a part of each one's address), the BNB balance's reads that fail, and every node asked
+    pub nodes_down: RefCell<HashSet<&'static str>>,
+    pub bnb_down: Cell<bool>,
+    pub nodes_asked: RefCell<Vec<String>>,
     /// a chain node's slip: this as the result of every eth_call and eth_getBalance ("0x", null, bad hex …)
     pub chain_slip: RefCell<Option<Value>>,
     /// the sign-in refused with this (Predict's auth down a moment)
@@ -135,7 +146,7 @@ pub struct FakePredict {
     /// fails)
     pub book_script: RefCell<std::collections::VecDeque<Value>>,
     /// the requests that fail (HTTP 503): "category", "market" (a market's details), "book", "list" (GET /orders?status=…),
-    /// "remove" (a cancel)
+    /// "remove" (a cancel), "remove_hang" (a cancel not answered for half a minute)
     pub fail: RefCell<HashSet<&'static str>>,
 }
 
@@ -379,6 +390,9 @@ impl FakePredict {
             let body: Value = serde_json::from_slice(body.unwrap_or(b"{}")).unwrap_or_default();
             let ids: Vec<String> =
                 body["data"]["ids"].as_array().map(|a| a.iter().map(crate::util::py_str).collect()).unwrap_or_default();
+            if ids.iter().any(|id| self.bad_ids.borrow().contains(id)) {
+                return Err(RemoteError::new("HTTP 400: order id is invalid"));
+            }
             self.removed.borrow_mut().extend(ids.clone());
             let mode = self.remove_mode.get();
             if mode != "ignored" && mode != "phantom" {
@@ -469,6 +483,7 @@ impl FakePredict {
         let req: Value = serde_json::from_slice(body).unwrap_or_default();
         let word = |v: u128| format!("0x{:064x}", v);
         let result = match req["method"].as_str().unwrap_or("") {
+            "eth_getBalance" if self.bnb_down.get() => json!("0x"),
             "eth_getBalance" => json!(format!("0x{:x}", 100_000_000_000_000_000u128)),
             "eth_call" => {
                 let data = req["params"][0]["data"].as_str().unwrap_or("");
@@ -507,6 +522,10 @@ impl Transport for FakePredict {
     fn request(&self, req: Req) -> LocalBoxFuture<'_, Res<Vec<u8>>> {
         Box::pin(async move {
             if req.url.contains("bsc") || req.url.contains("rpc") {
+                self.nodes_asked.borrow_mut().push(req.url.clone());
+                if self.nodes_down.borrow().iter().any(|n| req.url.contains(n)) {
+                    return Err(RemoteError::new("网络错误 (TimeoutError: timed out)"));
+                }
                 return self.rpc(req.payload.as_deref().map(Vec::as_slice).unwrap_or(b"{}"));
             }
             let key = req.headers.iter().find(|(h, _)| h == "x-api-key").map(|(_, v)| v.clone()).unwrap_or_default();
@@ -523,7 +542,8 @@ impl Transport for FakePredict {
                 if let Some(meanwhile) = meanwhile {
                     meanwhile(req.url.split("/v1").nth(1).unwrap_or(""));
                 }
-                return Err(RemoteError::retry("HTTP 429: Rate limit exceeded", 30)); // (refused before anything is done)
+                let wait = if self.retry_after.get() > 0 { self.retry_after.get() } else { 30 };
+                return Err(RemoteError::retry("HTTP 429: Rate limit exceeded", wait)); // (refused before anything is done)
             }
             if self.unknown_keys.borrow().contains(&key) {
                 return Err(RemoteError::new("HTTP 401: Invalid API key"));
@@ -559,6 +579,11 @@ impl Transport for FakePredict {
                         t.wrote_wall.set(crate::util::now_ms());
                     }
                     self.created.borrow_mut().push(req.payload.as_deref().cloned().unwrap_or_default()); // (as the request lands)
+                    let told = self.on_order.borrow().clone();
+                    if let Some(told) = told {
+                        let body: Value = serde_json::from_slice(raw).unwrap_or_default();
+                        told(body["data"]["order"]["hash"].as_str().unwrap_or(""));
+                    }
                     if self.create_delay.get() > 0.0 {
                         crate::sync::sleep(self.create_delay.get()).await;
                     }
@@ -571,6 +596,13 @@ impl Transport for FakePredict {
             }
             if method == "GET" && path.starts_with("/markets/") && !path.ends_with("/orderbook") && self.market_delay.get() > 0.0 {
                 crate::sync::sleep(self.market_delay.get()).await; // (answered as it stands once the wait is over)
+            }
+            let hung = method == "GET"
+                && path.starts_with("/orders/0x")
+                && self.order_reads.borrow().front() == Some(&"hang")
+                && self.order_reads.borrow_mut().pop_front().is_some();
+            if hung || (path == "/orders/remove" && self.fail.borrow().contains("remove_hang")) {
+                crate::sync::sleep(30.0).await;
             }
             let answer = self.answer(method, &path, req.payload.as_deref().map(Vec::as_slice));
             self.trip(); // (the answer on its way back)
@@ -3502,12 +3534,13 @@ fn an_empty_answer_never_closes_an_order_with_an_id() {
         r.sends().await;
         let o = r.order(0);
         assert_eq!((o.state(), o.s("id").as_str()), ("open", "id1"));
-        // long past its end, Predict's read answers 200 with nothing in it: no word on the order — read again, not closed
+        // long past its end, Predict's read answers 200 with nothing in it: no word on the order — asked off the book all the
+        // same, read again, not closed
         r.clock.set(o.i("expires") * 1000 + taker::GIVE_UP_MS + 1_000);
         r.api.order_reads.borrow_mut().push_back("empty");
         orders::follow(&r.me).await;
         let o = r.order(0);
-        assert_eq!(o.state(), "open", "{}", o.s("error"));
+        assert_eq!((o.state(), r.api.removed.borrow().len()), ("cancelling", 1), "{}", o.s("error"));
         assert!(o.s("error").contains("查单应答里没有"), "{}", o.s("error"));
         // the read back: its fills taken
         {
@@ -7604,7 +7637,7 @@ fn the_bot_s_replay_lists_the_recordings_and_plays_the_one_tapped() {
         let all = control::command(&r.me, "/replay", &format!("{} --all", slug_of(start()))).await;
         assert!(all.contains("聊天里不发 --all / --raw"), "{all}");
         assert!(control::command(&r.me, "/replay_0102_0304_gold", "").await.contains("没有这一场的录制"));
-        assert!(control::command(&r.me, "/nonsense", "").await.contains("｜/review 复盘｜/replay 回放｜/id"));
+        assert!(control::command(&r.me, "/nonsense", "").await.contains("｜/review 复盘｜/replay 回放｜/peers 和别的账户对比｜/id"));
         // a recording the replay chokes on (sizes no book has: their sum is past what a number here holds): said, and the
         // service none the worse — it is worked out on a thread of its own, whose fall is its own
         let mut boom = crate::replay::read(&books.join(format!("{}.jsonl", slug_of(start()))))[0].clone();
@@ -12365,4 +12398,578 @@ fn the_accounts_and_the_days_asked_for_are_read() {
     for bad in ["0", "31", "2027-01-02", "abc", "13-40"] {
         assert!(span(bad).is_err(), "{bad}");
     }
+}
+
+/// A bot of the tests' own put on the rig's taker: what is said waits in its queue (each: its text, whether it is an alarm).
+fn listening(r: &Rig) -> Rc<crate::telegram::Telegram> {
+    let fake = FakeTelegram::new(|_| Ok(br#"{"ok":true,"result":true}"#.to_vec()));
+    let tg = Rc::new(crate::telegram::Telegram::new("222:notes", &[(7, 0)], 42, true, true, "222:notes", fake));
+    r.me.borrow_mut().telegram = Some(tg.clone());
+    tg
+}
+
+fn taken(tg: &crate::telegram::Telegram) -> Vec<(String, bool)> {
+    tg.queue.borrow_mut().drain(..).map(|m| (m.text, m.alarm)).collect()
+}
+
+/// A failure that lasts is told once — after minutes, sooner with a window near —, again ahead of the next windows while it is
+/// still there, and its end; one over within seconds is not told at all.
+#[test]
+fn a_lasting_failure_is_told_once_and_its_end_too() {
+    run(async {
+        // two hours before the window: nothing near
+        let r = rig(start() - 2 * 3_600_000, &[]);
+        r.me.borrow_mut().plan(start() - 2 * 3_600_000);
+        let tg = listening(&r);
+        let at = |ms: i64| {
+            r.clock.set(start() - 2 * 3_600_000 + ms);
+            let now = r.clock.get();
+            r.me.borrow_mut().watch_troubles(now);
+        };
+        at(0);
+        assert_eq!(taken(&tg), vec![]);
+        // the sign-in gone a while, back before the five minutes are over: never told
+        r.me.borrow_mut().ready_error = "HTTP 401: 登录过期".into();
+        for s in (10..=200).step_by(10) {
+            at(s * 1000);
+        }
+        r.me.borrow_mut().ready_error.clear();
+        for s in (210..=400).step_by(10) {
+            at(s * 1000);
+        }
+        assert_eq!(taken(&tg), vec![]);
+        assert!(r.me.borrow().troubles.is_empty());
+        // gone again, for good: told once five minutes on, kept until Telegram takes it — a second back is no end of it
+        r.me.borrow_mut().ready_error = "HTTP 401: 登录过期".into();
+        for s in (410..=700).step_by(10) {
+            at(s * 1000);
+        }
+        assert_eq!(taken(&tg), vec![]);
+        r.me.borrow_mut().ready_error.clear();
+        at(704_000);
+        r.me.borrow_mut().ready_error = "HTTP 401: 登录过期".into();
+        at(710_000);
+        let said = taken(&tg);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].1 && said[0].0.starts_with("🚨 规则吃单：登录或账户核对没过（HTTP 401: 登录过期），真实单一张都不下。已经 5 分钟；"), "{said:?}");
+        for s in (720..=3_000).step_by(10) {
+            at(s * 1000);
+        }
+        assert_eq!(taken(&tg), vec![]);
+        // still there a quarter hour before the window: told again
+        for s in (3_010..=6_600).step_by(10) {
+            at(s * 1000);
+        }
+        let said = taken(&tg);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].0.contains("。已经 1 小时 23 分钟，马上就有场次；会一直自动重试"), "{said:?}");
+        // over, for a minute: said, with how long it lasted
+        r.me.borrow_mut().ready_error.clear();
+        at(6_610_000);
+        at(6_640_000);
+        assert_eq!(taken(&tg), vec![]);
+        at(6_670_000);
+        assert_eq!(taken(&tg), vec![("✅ 规则吃单：登录和账户恢复了（坏了 1 小时 43 分钟）".to_string(), true)]);
+        // near a window one minute is enough
+        r.stream.fake_alive.set(Some(false));
+        r.me.borrow_mut().by_market.insert(MID.into(), slug_of(start()));
+        at(6_680_000);
+        at(6_730_000);
+        assert_eq!(taken(&tg), vec![]);
+        at(6_740_000);
+        let said = taken(&tg);
+        assert!(said.len() == 1 && said[0].0.contains("Predict 推送连不上，只剩 REST 读盘口") && said[0].0.contains("已经 1 分钟，马上"), "{said:?}");
+        assert!(r.stream.hurry.get());
+    });
+}
+
+/// What counts as a failure: each kind by its own name; none of them with the rules off (the database's apart).
+#[test]
+fn each_failure_is_seen_for_what_it_is() {
+    run(async {
+        let index = Rc::new(crate::index::IndexFeed::new(&["XAUUSDT"], "https://fapi.test", "wss://f.test"));
+        let r = rig_full(start() - 3_600_000, Store::memory(), FakePredict::new(), &[("RULE_GOLD_SHUT_LIVE_CENTS", "70")], Some(index.clone()));
+        let names = |r: &Rig| r.me.borrow().troubles_now(r.clock.get()).iter().map(|(n, _)| *n).collect::<Vec<_>>();
+        assert_eq!(names(&r), ["币安行情"]);
+        index.connected.set(true);
+        assert_eq!(names(&r), Vec::<&str>::new());
+        // the pushes are a failure only with a market to watch
+        r.stream.fake_alive.set(Some(false));
+        assert_eq!(names(&r), Vec::<&str>::new());
+        r.me.borrow_mut().by_market.insert(MID.into(), slug_of(start()));
+        assert_eq!(names(&r), ["盘口推送"]);
+        r.stream.fake_alive.set(Some(true));
+        // the balance: an old one only
+        {
+            let mut t = r.me.borrow_mut();
+            t.balance_error = "节点超时".into();
+            t.balance_ms = r.clock.get() - 9 * 60_000;
+        }
+        assert_eq!(names(&r), Vec::<&str>::new());
+        r.me.borrow_mut().balance_ms -= 60_000;
+        assert_eq!(names(&r), ["链上余额"]);
+        r.me.borrow_mut().balance_error.clear();
+        // every key cooling
+        r.me.borrow().api.cool_key(0);
+        assert_eq!(names(&r), ["API Key"]);
+        r.me.borrow().api.warm();
+        // an order whose fate nobody knows
+        let slug = slug_of(start());
+        let rec = json!({"slug": slug, "start_ms": start(), "mode": "on", "rule": "gold_shut", "side": "up", "name": "黄金 06:00",
+                         "orders": [{"hash": "0xaa", "state": "unknown", "shares": 10, "limit": 0.5}]});
+        {
+            let mut t = r.me.borrow_mut();
+            t.recs.insert(slug.clone(), rec.as_object().unwrap().clone());
+            t.recent_keys.insert(slug.clone());
+        }
+        let said = r.me.borrow().troubles_now(r.clock.get());
+        assert_eq!(said, vec![("查不到结果的单", "有 1 场的单一直查不到下成没有（黄金 06:00），占着份数和额度".to_string())]);
+        r.me.borrow_mut().settings.mode = "off".into();
+        assert_eq!(names(&r), Vec::<&str>::new());
+    });
+}
+
+/// A background task that ends is said and started again — not at once twice, not after the stop.
+#[test]
+fn a_background_task_that_ends_is_started_again_and_said() {
+    use crate::taker::watch::{Side, mind};
+    run(async {
+        let r = rig(start() - 2 * 3_600_000, &[]);
+        let tg = listening(&r);
+        let runs = Rc::new(Cell::new(0));
+        let mut side = vec![
+            Side::start("测试任务", {
+                let runs = runs.clone();
+                move || {
+                    let runs = runs.clone();
+                    async move {
+                        runs.set(runs.get() + 1);
+                        if runs.get() < 3 {
+                            panic!("a bug");
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }),
+            Side::start("另一个", || std::future::pending::<()>()),
+        ];
+        settle_tasks().await;
+        assert_eq!(runs.get(), 1);
+        // (within SIDE_AGAIN_S of its start: left a while)
+        mind(&r.me, &mut side);
+        settle_tasks().await;
+        assert_eq!((runs.get(), taken(&tg).len()), (1, 0));
+        for (n, said) in [(2, 1), (3, 0), (3, 0)] {
+            side[0].aged();
+            mind(&r.me, &mut side);
+            settle_tasks().await;
+            assert_eq!((runs.get(), taken(&tg).len()), (n, said));
+        }
+        assert_eq!((side[0].ends, side[1].ends), (2, 0));
+        assert!(!side[0].task.is_finished());
+    });
+}
+
+/// A window's order resting on Predict's book ("id1"), due its first follow.
+async fn resting(pairs: &[(&str, &str)]) -> Rig {
+    let r = rig(start() - 3_600_000, pairs);
+    r.found().await;
+    r.push(MID, book(&[("0.55", "100")], &[]));
+    r.sends().await;
+    assert_eq!((r.order(0).state(), r.order(0).s("id").as_str()), ("open", "id1"));
+    r.advance(taker::FILL_READ_MS);
+    r
+}
+
+/// Another order of that window, as open as the first: on Predict's book as ``id``.
+fn another_resting(r: &Rig, id: &str) {
+    let key = crate::rules::rid(&slug_of(start()), "on");
+    let mut o = r.order(0);
+    let hash = format!("0x{}", hex::encode(crate::wallet::keccak(id.as_bytes())));
+    o.insert("hash".into(), json!(hash));
+    o.insert("id".into(), json!(id));
+    let row = json!({"id": id, "status": "OPEN", "amount": (50 * WEI).to_string(), "amountFilled": "0", "order": {"hash": hash}});
+    r.api.orders.borrow_mut().insert(hash, row.as_object().unwrap().clone());
+    let mut t = r.me.borrow_mut();
+    t.recs.get_mut(&key).unwrap().get_mut("orders").unwrap().as_array_mut().unwrap().push(Value::Object(o));
+}
+
+/// An order's rest comes off the book even when Predict does not say how the order stands: its read failing, or not back within
+/// READ_PATIENCE_S, it is withdrawn unread; one slow answer holds up no other order's withdrawal, nor the loop for long.
+#[test]
+fn a_rest_is_withdrawn_even_when_its_read_fails_or_hangs() {
+    run(async {
+        let r = resting(&[]).await;
+        r.api.order_reads.borrow_mut().push_back("timeout");
+        orders::follow(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.state(), r.api.removed.borrow().clone()), ("cancelling", vec!["id1".to_string()]));
+        assert!(o.t("removed") && o.s("error").contains("TimeoutError"), "{o:?}");
+        // read again a second on, and followed to its end as any other
+        r.advance(taker::FOLLOW_EVERY_MS);
+        orders::follow(&r.me).await;
+        assert_eq!((r.order(0).state(), r.api.removed.borrow().len()), ("closing", 1));
+    });
+    run(async {
+        let r = resting(&[]).await;
+        another_resting(&r, "id2");
+        r.api.order_reads.borrow_mut().push_back("hang");
+        let began = crate::util::mono();
+        orders::follow(&r.me).await;
+        let took = crate::util::mono() - began;
+        assert!((taker::READ_PATIENCE_S..taker::FOLLOW_HOLD_S + 0.5).contains(&took), "{took}");
+        assert_eq!((r.order(0).state(), r.order(1).state()), ("cancelling", "cancelling"));
+        // (the second one's went out at once: it did not wait for the first one's read)
+        assert_eq!(*r.api.removed.borrow(), ["id2", "id1"]);
+    });
+}
+
+/// A withdrawal that fails is asked again each second REMOVE_TRIES times, then every ten; one not answered holds the loop up
+/// FOLLOW_HOLD_S at the most, and is not asked beside itself.
+#[test]
+fn a_withdrawal_that_fails_is_asked_again_each_second_at_first() {
+    run(async {
+        let r = resting(&[]).await;
+        r.api.fail.borrow_mut().insert("remove");
+        let mut gaps = vec![];
+        for n in 0..taker::REMOVE_TRIES + 2 {
+            if n % 2 == 1 {
+                r.api.order_reads.borrow_mut().push_back("timeout"); // (with its read failing or not: the same)
+            }
+            orders::follow(&r.me).await;
+            let o = r.order(0);
+            assert_eq!((o.state(), o.i("removes")), ("open", n + 1), "{o:?}");
+            let gap = o.i("next_ms") - r.clock.get();
+            gaps.push(gap);
+            r.advance(gap);
+        }
+        let fast = taker::REMOVE_TRIES as usize - 1;
+        assert_eq!(gaps[..fast], vec![taker::FOLLOW_EVERY_MS; fast][..], "{gaps:?}");
+        assert_eq!(gaps[fast..], [taker::UNKNOWN_EVERY_MS; 3], "{gaps:?}");
+        // Predict back: off the book at the next ask
+        r.api.fail.borrow_mut().clear();
+        orders::follow(&r.me).await;
+        assert_eq!((r.order(0).state(), r.api.removed.borrow().len()), ("cancelling", 1));
+    });
+    run(async {
+        let r = resting(&[]).await;
+        r.api.fail.borrow_mut().insert("remove_hang");
+        let began = crate::util::mono();
+        orders::follow(&r.me).await;
+        let took = crate::util::mono() - began;
+        assert!((taker::FOLLOW_HOLD_S..taker::FOLLOW_HOLD_S + 1.0).contains(&took), "{took}");
+        assert_eq!((r.order(0).i("removes"), r.me.borrow().following.len()), (1, 1));
+        r.advance(taker::UNKNOWN_EVERY_MS);
+        orders::follow(&r.me).await;
+        assert_eq!(r.order(0).i("removes"), 1);
+    });
+}
+
+/// Every key told to wait: an order's rest is asked off the book all the same — nothing else goes out, and a refusal of that
+/// one ask makes the wait no longer. No answer keeps the keys still for more than a minute.
+#[test]
+fn a_rest_is_withdrawn_even_while_every_key_cools() {
+    run(async {
+        let r = resting(&[]).await;
+        let api = r.me.borrow().api.clone();
+        r.api.limited_keys.borrow_mut().insert("k".into());
+        r.api.retry_after.set(3_600);
+        assert!(api.order("id1", &r.order(0).s("hash")).await.is_err());
+        let left = api.cooling();
+        assert!((50.0..=PredictApi::RETRY_AFTER_MOST).contains(&left), "{left}");
+        // still limited: asked, refused, the wait as it was
+        let calls = api.calls.get();
+        orders::follow(&r.me).await;
+        assert_eq!((r.order(0).state(), r.order(0).i("removes"), api.calls.get() - calls), ("open", 1, 1));
+        assert!(api.cooling() <= left);
+        // the limit over, the keys still cooling: off the book — with no read before it, and none let out
+        r.api.limited_keys.borrow_mut().clear();
+        r.advance(taker::FOLLOW_EVERY_MS);
+        orders::follow(&r.me).await;
+        assert_eq!((r.order(0).state(), r.api.removed.borrow().len(), api.calls.get() - calls), ("cancelling", 1, 2));
+        r.advance(taker::FOLLOW_EVERY_MS);
+        orders::follow(&r.me).await;
+        assert_eq!((api.calls.get() - calls, r.order(0).state()), (2, "cancelling"));
+        assert!(api.order("id1", &r.order(0).s("hash")).await.unwrap_err().msg.contains("限流冷却中"));
+        assert_eq!(api.calls.get() - calls, 2);
+    });
+}
+
+/// An order whose answer was lost may be resting on the book: looked for by its hash as soon as an answered one is read, each
+/// second at first — and its rest withdrawn the moment it is found.
+#[test]
+fn an_order_whose_answer_was_lost_is_looked_for_at_once_and_its_rest_withdrawn() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        r.api.lose_answer.set(true);
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        assert_eq!((r.order(0).state(), r.order(0).i("next_ms")), ("unknown", r.clock.get() + taker::FILL_READ_MS));
+        r.advance(taker::FILL_READ_MS);
+        // (not to be read yet, or not found: again in a second a few times, then every ten)
+        r.api.order_reads.borrow_mut().extend(["timeout", "missing", "timeout", "missing", "missing", "timeout", "missing"]);
+        let mut gaps = vec![];
+        for _ in 0..7 {
+            orders::follow(&r.me).await;
+            assert_eq!(r.order(0).state(), "unknown");
+            let gap = r.order(0).i("next_ms") - r.clock.get();
+            gaps.push(gap);
+            r.advance(gap);
+        }
+        let fast = taker::UNSEEN_FAST as usize;
+        assert_eq!(gaps[..fast], vec![taker::FOLLOW_EVERY_MS; fast][..], "{gaps:?}");
+        assert_eq!(gaps[fast..], [taker::UNKNOWN_EVERY_MS; 2], "{gaps:?}");
+        orders::follow(&r.me).await;
+        assert_eq!((r.order(0).state(), r.api.removed.borrow().clone()), ("cancelling", vec!["id1".to_string()]));
+    });
+}
+
+/// A stop asks again until every order is off the book; those that would not come off are told, with the moment each runs out.
+/// One id Predict does not take keeps no other order on the book.
+#[test]
+fn a_stop_withdraws_until_nothing_rests_and_tells_what_is_left() {
+    run(async {
+        let r = resting(&[]).await;
+        let tg = listening(&r);
+        r.api.fail.borrow_mut().insert("remove");
+        let api = r.api.clone();
+        crate::sync::spawn(async move {
+            crate::sync::sleep(0.5).await;
+            api.fail.borrow_mut().clear();
+        });
+        let began = crate::util::mono();
+        orders::withdraw_at_stop(&r.me, 6.0).await;
+        assert!(crate::util::mono() - began < 2.5);
+        assert_eq!((r.order(0).state(), r.order(0).i("removes")), ("cancelling", 2));
+        assert_eq!(taken(&tg), vec![]);
+    });
+    run(async {
+        let r = resting(&[]).await;
+        another_resting(&r, "id2");
+        let tg = listening(&r);
+        r.api.bad_ids.borrow_mut().insert("id2".into());
+        let line = orders::withdraw_all(&r.me, "暂停").await;
+        assert!(line.contains("2 张挂着的单已请求撤回，Predict 确认 1 张，1 张没撤成（HTTP 400: order id is invalid），每秒再撤"), "{line}");
+        assert_eq!((r.order(0).state(), r.order(1).state()), ("cancelling", "open"));
+        orders::withdraw_at_stop(&r.me, 1.5).await;
+        let said = taken(&tg);
+        assert_eq!(said.len(), 1, "{said:?}");
+        let until = crate::util::bj(r.order(1).i("expires") * 1000, true);
+        let want = format!("🚨 规则吃单：服务停止时还有 1 张单没确认撤掉（黄金 15分涨跌 06:00–06:15 50 份 58¢，{until} 自动过期）");
+        assert!(said[0].1 && said[0].0.starts_with(&want), "{said:?}\n{want}");
+    });
+}
+
+/// Every order — a rule's, a pre-sent one — is in the journal on disk before its request leaves: a process that dies the next
+/// moment still finds it after its restart.
+#[test]
+fn an_order_is_written_down_before_its_request_leaves() {
+    for presend in [false, true] {
+        run(async move {
+            let (dir, path) = store_at(if presend { "journal-first-p" } else { "journal-first" });
+            let clock = if presend { moment() + 2_000 } else { start() - 3_600_000 };
+            let pairs: &[(&str, &str)] = if presend { &[("RULE_LEAD_MINUTES", "300")] } else { &[] };
+            let r = rig_with(clock, Store::open(&path).unwrap(), FakePredict::new(), pairs);
+            r.found().await;
+            let seen = Rc::new(RefCell::new(vec![]));
+            let (journal, kept) = (r.me.borrow().journal_path(), seen.clone());
+            *r.api.on_order.borrow_mut() = Some(Rc::new(move |hash: &str| {
+                let there = std::fs::read_to_string(&journal).unwrap_or_default().to_lowercase().contains(&hash.to_lowercase());
+                kept.borrow_mut().push(!hash.is_empty() && there);
+            }));
+            if presend {
+                let r = with_feed(presend_quiet(r).await);
+                presend_turn(&r).await;
+            } else {
+                r.push(MID, book(&[("0.55", "100")], &[]));
+                r.sends().await;
+            }
+            assert_eq!(*seen.borrow(), [true], "presend: {presend}");
+            drop(dir);
+        });
+    }
+}
+
+/// LIVE_TRADING_ALLOWED off: nothing goes out, a rule's order nor a pre-sent one, whatever the mode says.
+#[test]
+fn the_hard_switch_holds_every_order() {
+    run(async {
+        // (the window's market found before: the switch alone holds the order)
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        r.me.borrow_mut().config.trading_allowed = false;
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        assert!(r.created().is_empty() && r.word().contains("LIVE_TRADING_ALLOWED"), "{}", r.word());
+        // (switched off while an order waits for its connection: judged again, not sent)
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        r.api.connect_delay.set(0.05);
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.me.borrow_mut().config.trading_allowed = false;
+        r.sends().await;
+        assert_eq!((r.created().len(), r.order(0).state()), (0, "not_sent"));
+        for (allowed, sent) in [(true, 1), (false, 0)] {
+            let r = presend_rig(2_000, &[]).await;
+            r.me.borrow_mut().config.trading_allowed = allowed;
+            presend_turn(&r).await;
+            assert_eq!(r.created().len(), sent, "{allowed}");
+        }
+    });
+}
+
+/// A setting changed while an order waits for its connection: that order was decided under the old ones — held, and the next
+/// look buys by the new.
+#[test]
+fn a_setting_changed_on_an_order_s_way_out_holds_it() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        r.api.connect_delay.set(0.05);
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        assert_eq!(r.order(0).f("shares"), 50.0);
+        let me = r.me.clone();
+        crate::sync::spawn(async move {
+            let said = control::command(&me, "/set", "RULE_GOLD_SHARES 20").await;
+            assert!(said.contains("已保存"), "{said}");
+        });
+        r.sends().await;
+        assert!(r.created().is_empty(), "the order of 50 went out after the setting said 20");
+        let o = r.order(0);
+        assert!(o.state() == "not_sent" && o.s("error").contains("设置刚改过"), "{o:?}");
+        r.push(MID, book(&[("0.54", "100")], &[]));
+        r.sends().await;
+        assert_eq!((r.created().len(), r.taker_amount(0)), (1, 20 * WEI));
+    });
+}
+
+/// A window settled at a loss past RULE_MAX_DAILY_LOSS_USD stops the day by itself: told as an alarm, and nothing more bought.
+#[test]
+fn a_loss_settled_past_the_day_s_line_stops_the_day() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[("RULE_MAX_DAILY_LOSS_USD", "5")]);
+        let tg = listening(&r);
+        r.found().await;
+        let end = start() - 2 * 3_600_000;
+        bought(&mut r.me.borrow_mut(), "lost", "down", 2, end, "m1");
+        r.api.markets.borrow_mut().insert("m1".into(), settled("m1", ["Up", "Down"], 1));
+        assert_eq!(r.me.borrow().loss_stop_why(), "");
+        orders::settle(&r.me).await;
+        assert!(!r.me.borrow().loss_stop_why().is_empty());
+        let said = taken(&tg);
+        assert!(said.iter().any(|(text, alarm)| *alarm && text.starts_with("⛔ 规则吃单今日已结算 −$5.50，到了 RULE_MAX_DAILY_LOSS_USD 的停机线")), "{said:?}");
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        assert!(r.created().is_empty(), "{}", r.word());
+    });
+}
+
+/// A chain node that does not answer, or answers with nothing to read, is left for the next one — and the one that answers is
+/// kept to. The USDT's balance, which sizes the orders, is taken whatever becomes of the BNB's.
+#[test]
+fn a_chain_node_that_does_not_answer_is_left_for_the_next() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        let wallet = r.me.borrow().wallet.clone().unwrap();
+        let chain = Chain::new("https://bsc-a.test/, https://bsc-b.test/,https://bsc-c.test/", wallet, r.api.clone());
+        let asked = || std::mem::take(&mut *r.api.nodes_asked.borrow_mut()).iter().map(|u| u[12..13].to_string()).collect::<String>();
+        assert_eq!((chain.nodes.len(), chain.usdt_balance().await.is_ok(), asked().as_str()), (3, true, "a"));
+        r.api.nodes_down.borrow_mut().insert("bsc-a");
+        assert!(chain.usdt_balance().await.is_ok());
+        assert_eq!((asked().as_str(), chain.error.borrow().as_str()), ("ab", ""));
+        r.api.nodes_down.borrow_mut().clear();
+        assert!(chain.usdt_balance().await.is_ok());
+        assert_eq!(asked(), "b", "kept to the one that answers");
+        // an answer with nothing in it: an error, and the next node asked from then on
+        *r.api.chain_slip.borrow_mut() = Some(json!("0x"));
+        assert!(chain.usdt_balance().await.is_err());
+        *r.api.chain_slip.borrow_mut() = None;
+        assert!(chain.usdt_balance().await.is_ok());
+        assert_eq!(asked(), "bc");
+        // none answers: each asked once, the error told
+        r.api.nodes_down.borrow_mut().extend(["bsc-a", "bsc-b", "bsc-c"]);
+        assert!(chain.usdt_balance().await.is_err());
+        assert_eq!(asked(), "cab");
+        assert!(chain.error.borrow().contains("TimeoutError"));
+        // (the defaults: BNB Chain's own nodes, five of them)
+        let wallet = r.me.borrow().wallet.clone().unwrap();
+        let own = Chain::new(crate::predict::rpc_url(56), wallet, r.api.clone());
+        assert_eq!(own.nodes.len(), 5);
+        assert!(own.nodes.iter().all(|n| n.starts_with("https://bsc-dataseed") && n.ends_with(".bnbchain.org/")), "{:?}", own.nodes);
+    });
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        flow::refresh_balance(&r.me).await;
+        let bnb = r.me.borrow().bnb;
+        assert!(bnb.is_some());
+        r.api.bnb_down.set(true);
+        r.api.chain_usdt.set(777 * WEI);
+        r.advance(30_000);
+        flow::refresh_balance(&r.me).await;
+        let t = r.me.borrow();
+        assert_eq!((t.usdt, t.bnb, t.balance_error.as_str(), t.balance_ms), (Some(777 * WEI), bnb, "", r.clock.get()));
+    });
+}
+
+/// The state database copied once a day at a quiet hour, beside a service that goes on writing: the copy opens and holds what
+/// was written; seven kept; a copy that cannot be made is said once and tried again.
+#[test]
+fn the_state_database_is_copied_once_a_day_and_seven_copies_kept() {
+    use crate::taker::watch;
+    run(async {
+        let (_dir, path) = store_at("backup");
+        let store = Store::open(&path).unwrap();
+        // (11-18, 09:00 in Beijing: no window near)
+        let day = |n: i64| start() - 21 * 3_600_000 + n * crate::util::DAY_MS;
+        let r = rig_with(day(0) - 2 * 3_600_000, store, FakePredict::new(), &[]);
+        let tg = listening(&r);
+        let made = || async {
+            let task = {
+                watch::back_up(&r.me);
+                r.me.borrow_mut().backing_up.take()
+            };
+            if let Some(task) = task {
+                task.await.unwrap();
+            }
+            crate::store::backups(&path).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(made().await, Vec::<String>::new(), "07:00: not yet");
+        r.clock.set(day(0));
+        r.me.borrow_mut().store.put("control:test", &json!("kept"));
+        assert!(r.me.borrow().store.flush(5.0));
+        let there = made().await;
+        assert!(there.len() == 1 && there[0].ends_with("-2026-11-18.sqlite3"), "{there:?}");
+        let copy = crate::store::backups(&path)[0].to_string_lossy().to_string();
+        assert_eq!(crate::store::peek(&copy, "control:test").unwrap(), Some(json!("kept")));
+        // once a day; a copy that is not ours is let be
+        let other = crate::store::backup_folder(&path).unwrap().join("mine.sqlite3");
+        std::fs::write(&other, b"x").unwrap();
+        r.advance(3 * 3_600_000);
+        assert_eq!(made().await.len(), 1);
+        for n in 1..9 {
+            r.clock.set(day(n));
+            made().await;
+        }
+        let there = made().await;
+        assert_eq!(there.len(), watch::BACKUP_KEEP, "{there:?}");
+        assert!(there[0].ends_with("-2026-11-20.sqlite3") && there[6].ends_with("-2026-11-26.sqlite3"), "{there:?}");
+        assert!(other.is_file());
+        assert_eq!(taken(&tg), vec![]);
+        // the folder in the way (a file of its name): said once, tried again an hour on
+        let dir = crate::store::backup_folder(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"x").unwrap();
+        r.clock.set(day(9));
+        made().await;
+        let said = taken(&tg);
+        assert!(said.len() == 1 && said[0].0.starts_with("⚠️ 规则吃单：今天的数据库备份没做成（备份的文件夹建不了"), "{said:?}");
+        r.advance(watch::BACKUP_AGAIN_MS);
+        made().await;
+        assert_eq!(taken(&tg), vec![]);
+        std::fs::remove_file(&dir).unwrap();
+        r.advance(watch::BACKUP_AGAIN_MS);
+        assert_eq!(made().await.len(), 1);
+        assert_eq!(r.me.borrow().backup_error, "");
+    });
 }

@@ -7,6 +7,7 @@
 use crate::util::now_ms;
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -81,6 +82,73 @@ pub fn peek(path: &str, key: &str) -> Result<Option<Value>, String> {
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(format!("数据库读不了：{e}")),
     }
+}
+
+/// The folder of the state database's daily copies: "backup", beside it. None: a state kept in memory.
+pub fn backup_folder(path: &str) -> Option<PathBuf> {
+    (path != ":memory:" && !path.is_empty()).then(|| {
+        let dir = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        dir.join("backup")
+    })
+}
+
+/// The daily copies there are of the database ``path``, the oldest first: "<its name>-2026-12-23.sqlite3" each.
+pub fn backups(path: &str) -> Vec<PathBuf> {
+    let Some(dir) = backup_folder(path) else { return vec![] };
+    let stem = Path::new(path).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let ours = |name: &str| {
+        let day = name.strip_prefix(&stem).and_then(|n| n.strip_prefix('-')).and_then(|n| n.strip_suffix(".sqlite3")).unwrap_or("");
+        let shape = |(i, c): (usize, char)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() };
+        day.len() == 10 && day.chars().enumerate().all(shape)
+    };
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| ours(&n.to_string_lossy())))
+        .collect();
+    out.sort();
+    out
+}
+
+/// A copy of the state database ``path``, as it stands this moment, for ``day`` ("2026-12-23"): made by SQLite itself beside a
+/// service that goes on writing, read through before it takes its name, the ``keep`` newest kept. Blocking: for a thread of its
+/// own.
+pub fn back_up(path: &str, day: &str, keep: usize) -> Result<PathBuf, String> {
+    let dir = backup_folder(path).ok_or("状态只在内存里，没有可备份的文件")?;
+    let stem = Path::new(path).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("备份的文件夹建不了：{e}"))?;
+    let (to, part) = (dir.join(format!("{stem}-{day}.sqlite3")), dir.join(format!("{stem}.part")));
+    let _ = std::fs::remove_file(&part); // (what a copy cut short left)
+    let made = (|| -> rusqlite::Result<String> {
+        let read = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = rusqlite::Connection::open_with_flags(path, read)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute("VACUUM INTO ?1", [part.to_string_lossy()])?;
+        let copy = rusqlite::Connection::open_with_flags(&part, read)?;
+        copy.query_row("SELECT COUNT(*) FROM kv", [], |row| row.get::<_, i64>(0))?;
+        copy.query_row("PRAGMA quick_check", [], |row| row.get(0))
+    })();
+    let done = match made {
+        Ok(word) if word == "ok" => {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))
+                .and_then(|()| std::fs::rename(&part, &to))
+                .map_err(|e| format!("备份的文件存不下：{e}"))
+        }
+        Ok(word) => Err(format!("备份出来的文件不完整：{word}")),
+        Err(e) => Err(format!("备份没做成：{e}")),
+    };
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    let all = backups(path);
+    for old in &all[..all.len().saturating_sub(keep.max(1))] {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(to)
 }
 
 fn connect(path: &str) -> rusqlite::Result<rusqlite::Connection> {

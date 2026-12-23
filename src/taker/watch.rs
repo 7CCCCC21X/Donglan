@@ -1,0 +1,244 @@
+//! The watch over the service itself: what keeps it from trading, told once it lasts — the sign-in, the pushes, the database,
+//! every API key cooling, the balance, the wallet's events, an order whose fate stays unknown —, told again ahead of the next
+//! windows while it still does, and its end told too; and the background tasks kept running: one that ended by itself is said
+//! and started again.
+use super::*;
+use crate::sync::{running, spawn};
+
+/// How often the lasting failures are looked for (ms); how long one lasts before it is told — and with the taker needing
+/// speed within TROUBLE_SOON_MS —; told again after this long, still there, ahead of such a stretch; and how long one must be
+/// gone to be over (a push that comes back for seconds is no end of it).
+pub const TROUBLES_EVERY_MS: i64 = 10_000;
+pub const TROUBLE_MS: i64 = 5 * 60_000;
+pub const TROUBLE_NEAR_MS: i64 = 60_000;
+pub const TROUBLE_SOON_MS: i64 = 15 * 60_000;
+pub const TROUBLE_AGAIN_MS: i64 = 30 * 60_000;
+pub const TROUBLE_OVER_MS: i64 = 60_000;
+/// A balance this old, with its reads failing, is a trouble (ms).
+pub const BALANCE_OLD_MS: i64 = 10 * 60_000;
+/// The state database's daily copy: made at the first quiet moment — no window near for BACKUP_QUIET_MS — from BACKUP_HOUR
+/// (Beijing) on, tried again BACKUP_AGAIN_MS after one that failed, BACKUP_KEEP days kept.
+pub const BACKUP_HOUR: u32 = 8;
+pub const BACKUP_QUIET_MS: i64 = 20 * 60_000;
+pub const BACKUP_AGAIN_MS: i64 = 3_600_000;
+pub const BACKUP_KEEP: usize = 7;
+/// A background task that ended is started again this long after its last start at the soonest (s), and said this often at the
+/// most (s).
+pub const SIDE_AGAIN_S: f64 = 5.0;
+pub const SIDE_TOLD_S: f64 = 600.0;
+
+/// A failure that lasts: since when, last seen when, told when (0: not yet), and in words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trouble {
+    pub since: i64,
+    pub last: i64,
+    pub told: i64,
+    pub text: String,
+}
+
+impl Taker {
+    /// What keeps this taker from trading, or from seeing, at ``now``: each failure's name and its words.
+    pub fn troubles_now(&self, now: i64) -> Vec<(&'static str, String)> {
+        let mut out = vec![];
+        let real = self.settings.mode == "on";
+        let error = self.store.error();
+        if !error.is_empty() {
+            out.push(("数据库", format!("记录写不进数据库（{error}），真实单一张都不下")));
+        }
+        if self.settings.mode == "off" {
+            return out;
+        }
+        if real && self.wallet.is_some() && !self.ready() {
+            out.push(("登录和账户", format!("登录或账户核对没过（{}），真实单一张都不下", self.not_ready_why())));
+        }
+        if self.cooling() > 0.0 {
+            out.push(("API Key", "所有 API Key 都在限流冷却，不看盘口也不下单".into()));
+        }
+        if !self.by_market.is_empty() && !self.stream.connected() {
+            let why = self.stream.error();
+            let why = if why.is_empty() { String::new() } else { format!("（{why}）") };
+            out.push(("盘口推送", format!("Predict 推送连不上{why}，只剩 REST 读盘口，会比别人慢")));
+        }
+        if let Some(index) = self.index.as_ref().filter(|i| self.index_wanted() && !i.connected.get()) {
+            let why = index.error.borrow().clone();
+            let why = if why.is_empty() { String::new() } else { format!("（{why}）") };
+            out.push(("币安行情", format!("币安推送连不上{why}，按价差的、盘中的规则可能不下单")));
+        }
+        if real && self.presend_feed_wanted(now) {
+            if let Some(feed) = self.presend_feed.as_ref().filter(|f| !f.ok()) {
+                let state = feed.state.borrow().clone();
+                out.push(("钱包事件推送", format!("钱包事件推送没连上（{}），预发单一张都不发", if state.is_empty() { "连接中" } else { &state })));
+            }
+        }
+        if real && !self.balance_error.is_empty() && now - self.balance_ms >= BALANCE_OLD_MS {
+            let old = if self.balance_ms > 0 {
+                format!("用的还是 {} 分钟前读到的余额", (now - self.balance_ms) / 60_000)
+            } else {
+                "一直没读到过，下单时不按余额限制份数".to_string()
+            };
+            out.push(("链上余额", format!("链上余额读不到（{}），{old}", self.balance_error)));
+        }
+        let lost: Vec<&Obj> = self
+            .recent_refs()
+            .into_iter()
+            .filter(|r| r.sv("mode") == "on" && rec_orders(r).any(|o| !o.t("paper") && o.state() == "unknown"))
+            .collect();
+        if let Some(first) = lost.first() {
+            let name = if first.t("name") { first.s("name") } else { first.s("slug") };
+            out.push((
+                "查不到结果的单",
+                format!("有 {} 场的单一直查不到下成没有（{name}{}），占着份数和额度", lost.len(), if lost.len() > 1 { " 等" } else { "" }),
+            ));
+        }
+        out
+    }
+
+    /// The lasting failures looked for every TROUBLES_EVERY_MS: told, told again, told over (see above).
+    pub fn watch_troubles(&mut self, now: i64) {
+        if (now - self.troubles_ms).abs() < TROUBLES_EVERY_MS {
+            return;
+        }
+        self.troubles_ms = now;
+        let here = self.troubles_now(now);
+        for (name, text) in here {
+            let t = self.troubles.entry(name).or_insert_with(|| Trouble { since: now, ..Default::default() });
+            t.last = now;
+            t.text = text;
+        }
+        let near = self.busy_in(now).is_some_and(|left| left <= TROUBLE_SOON_MS);
+        // (a push connection that is down now is tried again at once, not after minutes)
+        self.stream.hurry.set(near);
+        let mut said = vec![];
+        let ended = self.stream.ended.get() + self.index.as_ref().map(|i| i.ended.get()).unwrap_or(0);
+        if ended > self.ended_seen {
+            self.ended_seen = ended;
+            said.push(format!("🚨 规则吃单：推送连接的任务自己停了（累计 {ended} 次），已经重新启动；原因在日志里（rt.sh logs）"));
+        }
+        for (name, t) in self.troubles.iter_mut() {
+            if t.last != now {
+                continue;
+            }
+            let lasted = now - t.since;
+            let due = if t.told == 0 {
+                lasted >= if near { TROUBLE_NEAR_MS } else { TROUBLE_MS }
+            } else {
+                near && now - t.told >= TROUBLE_AGAIN_MS
+            };
+            if due {
+                let ahead = if near { "，马上就有场次" } else { "" };
+                said.push(format!("🚨 规则吃单：{}。已经 {}{ahead}；会一直自动重试，好了再告诉你", t.text, lasted_text(lasted)));
+                t.told = now;
+                crate::warn!("规则吃单：{name} 的问题已经 {} 秒", lasted / 1000);
+            }
+        }
+        // (gone for TROUBLE_OVER_MS: over — said when it was told)
+        let over: Vec<&'static str> =
+            self.troubles.iter().filter(|(_, t)| now - t.last >= TROUBLE_OVER_MS).map(|(name, _)| *name).collect();
+        for name in over {
+            if let Some(t) = self.troubles.shift_remove(name).filter(|t| t.told > 0) {
+                said.push(format!("✅ 规则吃单：{name}恢复了（坏了 {}）", lasted_text(t.last - t.since)));
+            }
+        }
+        for text in said {
+            self.alarm(&text);
+        }
+    }
+}
+
+/// The day's copy of the state database made, when it is time (see BACKUP_HOUR), on a thread of its own: the records, the
+/// settings saved in the bot, the day's loss stop — a disk's or a database's mishap costs a day at the most.
+pub fn back_up(me: &Me) {
+    let (path, day) = {
+        let mut t = me.borrow_mut();
+        let now = t.now();
+        let day = day_of(now);
+        if t.backup_day == day || !t.store.persistent() || running(&t.backing_up) || now - t.backup_ms < BACKUP_AGAIN_MS {
+            return;
+        }
+        let quiet = t.busy_in(now).is_none_or(|left| left >= BACKUP_QUIET_MS);
+        if !quiet || crate::util::wall(now, crate::util::BEIJING_MS).1 < BACKUP_HOUR {
+            return;
+        }
+        t.backup_ms = now;
+        let path = t.store.path.clone();
+        if crate::store::backups(&path).iter().any(|p| p.to_string_lossy().ends_with(&format!("-{day}.sqlite3"))) {
+            t.backup_day = day; // (made before a restart)
+            return;
+        }
+        (path, day)
+    };
+    let weak = Rc::downgrade(me);
+    let task = spawn(async move {
+        let on = day.clone();
+        let made = tokio::task::spawn_blocking(move || crate::store::back_up(&path, &on, BACKUP_KEEP)).await;
+        let Some(me) = weak.upgrade() else { return };
+        let mut t = me.borrow_mut();
+        match made.unwrap_or_else(|e| Err(format!("备份的线程出错：{e}"))) {
+            Ok(_) => {
+                t.backup_day = day;
+                t.backup_error.clear();
+            }
+            Err(e) => {
+                crate::warn!("规则吃单：数据库{e}");
+                if t.backup_error.is_empty() {
+                    t.alarm(&format!("⚠️ 规则吃单：今天的数据库备份没做成（{e}），每小时再试一次；交易不受影响"));
+                }
+                t.backup_error = e;
+            }
+        }
+    });
+    me.borrow_mut().backing_up = Some(task);
+}
+
+fn lasted_text(ms: i64) -> String {
+    if ms >= 3_600_000 {
+        format!("{} 小时 {} 分钟", ms / 3_600_000, ms / 60_000 % 60)
+    } else {
+        format!("{} 分钟", (ms / 60_000).max(1))
+    }
+}
+
+/// A background task of the service: what it does, in words, and how to start it again.
+pub struct Side {
+    pub name: &'static str,
+    pub task: JoinHandle<()>,
+    again: Box<dyn Fn() -> JoinHandle<()>>,
+    /// how often it ended by itself; when it was last started, and last said to have ended (monotonic s)
+    pub ends: u32,
+    began: f64,
+    told: f64,
+}
+
+impl Side {
+    /// The task started, and kept for starting again.
+    pub fn start<F: std::future::Future<Output = ()> + 'static>(name: &'static str, make: impl Fn() -> F + 'static) -> Side {
+        let again: Box<dyn Fn() -> JoinHandle<()>> = Box::new(move || spawn(make()));
+        Side { name, task: again(), again, ends: 0, began: mono(), told: f64::NEG_INFINITY }
+    }
+
+    /// (the tests': as if it had been started SIDE_AGAIN_S before)
+    #[cfg(test)]
+    pub fn aged(&mut self) {
+        self.began -= SIDE_AGAIN_S;
+    }
+}
+
+/// The background tasks looked over: none of them ends while the service runs — one that did (a panic) is said and started
+/// again.
+pub fn mind(me: &Me, side: &mut [Side]) {
+    for s in side.iter_mut().filter(|s| s.task.is_finished()) {
+        if mono() - s.began < SIDE_AGAIN_S || me.borrow().stop.is_set() {
+            continue;
+        }
+        s.ends += 1;
+        s.began = mono();
+        s.task = (s.again)();
+        let text = format!("🚨 规则吃单：后台任务“{}”自己停了（第 {} 次），已经重新启动；原因在日志里（rt.sh logs）", s.name, s.ends);
+        if mono() - s.told >= SIDE_TOLD_S {
+            s.told = mono();
+            me.borrow().alarm(&text);
+        } else {
+            crate::warn!("{text}");
+        }
+    }
+}

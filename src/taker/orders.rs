@@ -5,9 +5,32 @@ use crate::predict::{
     DOWN_WORDS, MATCH_HASHES, Resolution, UP_WORDS, order_execution, order_fill, order_final, predict_resolution, won_index_set,
 };
 use crate::rules::{book_execution, cost, filled, in_flight, net, order_avg, pay_of, price_wanted, untold, word_of};
-use crate::util::{DUST, Res, g, round_to};
+use crate::util::{DUST, Res, bj, g, round_to};
 
-/// The orders due a read, read (one by one: the answers are small, the key's budget is not).
+/// Whether an order may have a rest on the book that is to be withdrawn: Predict gave it an id, and its record was open (or its
+/// answer lost) when last looked at — not a pre-sent one's (a MARKET order: Predict ends it itself), nor one whose withdrawal
+/// Predict confirmed.
+fn may_rest(o: &Obj) -> bool {
+    o.t("id") && !o.t("presend") && !o.t("paper") && !o.t("removed") && ["open", "unknown"].contains(&o.state())
+}
+
+/// How long until an order's withdrawal is asked for again (ms): the follow's pace, then slower (REMOVE_TRIES).
+fn ask_again_ms(o: &Obj) -> i64 {
+    if o.i("removes") >= REMOVE_TRIES { UNKNOWN_EVERY_MS } else { FOLLOW_EVERY_MS }
+}
+
+/// How long until an order that a read said nothing of is looked for again (ms), that read counted: at the follow's pace a few
+/// times, then slower (UNSEEN_FAST) — a pre-sent one at the slower pace alone (a MARKET order: nothing of it rests, and a line
+/// gone for a second loses many answers at once).
+fn look_again_ms(o: &mut Obj) -> i64 {
+    let unseen = o.i("unseen") + 1;
+    o.insert("unseen".into(), json!(unseen));
+    let slow = unseen > UNSEEN_FAST || (o.state() == "unknown" && o.t("presend"));
+    if slow { UNKNOWN_EVERY_MS } else { FOLLOW_EVERY_MS }
+}
+
+/// The orders due a read, read — each by itself, the turn waiting FOLLOW_HOLD_S for them at the most: one whose answer is slow
+/// goes on alone, and holds up neither another's withdrawal nor the loop.
 pub async fn follow(me: &Me) {
     let due: Vec<(String, String)> = {
         let t = me.borrow();
@@ -18,37 +41,76 @@ pub async fn follow(me: &Me) {
                 continue;
             }
             for o in rec_orders(rec) {
-                if o.t("paper") || is_final(o.state()) || now < o.i("next_ms") || t.sending.contains_key(&o.s("hash")) {
+                let hash = o.s("hash");
+                if o.t("paper")
+                    || is_final(o.state())
+                    || now < o.i("next_ms")
+                    || t.sending.contains_key(&hash)
+                    || t.following.contains(&hash)
+                {
                     continue;
                 }
-                out.push((key.clone(), o.s("hash")));
+                out.push((key.clone(), hash));
             }
         }
         out
     };
+    let mut tasks = vec![];
     for (key, hash) in due {
-        let now = {
-            let t = me.borrow();
-            let Some(o) = t.order_of(&key, &hash) else { continue };
-            let now = t.now();
-            if is_final(o.state()) || now < o.i("next_ms") || t.cooling() > 0.0 || t.sending.contains_key(&hash) {
-                continue;
-            }
-            now
-        };
-        if let Err(error) = follow_order(me, &key, &hash, now).await {
-            let mut t = me.borrow_mut();
-            if let Some(o) = t.order_mut(&key, &hash) {
-                o.insert("error".into(), json!(clean(&error)));
-                o.insert("next_ms".into(), json!(now + UNKNOWN_EVERY_MS));
-            }
-        }
-        me.borrow_mut().save_key(&key);
+        me.borrow_mut().following.insert(hash.clone());
+        tasks.push(crate::sync::spawn(follow_one(Following(me.clone(), hash), key)));
+    }
+    if !tasks.is_empty() {
+        let hold = std::time::Duration::from_secs_f64(FOLLOW_HOLD_S);
+        let _ = tokio::time::timeout(hold, futures_util::future::join_all(tasks)).await;
     }
 }
 
+/// An order being followed: its mark, taken off however that ends.
+struct Following(Me, String);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        if let Ok(mut t) = self.0.try_borrow_mut() {
+            t.following.remove(&self.1);
+        }
+    }
+}
+
+async fn follow_one(mark: Following, key: String) {
+    let (me, hash) = (&mark.0, mark.1.as_str());
+    let (now, cooling) = {
+        let t = me.borrow();
+        let Some(o) = t.order_of(&key, hash) else { return };
+        let (now, cooling) = (t.now(), t.cooling() > 0.0);
+        // (every key told to wait: a rest on the book is asked to be withdrawn all the same, nothing is read)
+        if is_final(o.state()) || now < o.i("next_ms") || t.sending.contains_key(hash) || (cooling && !may_rest(o)) {
+            return;
+        }
+        (now, cooling)
+    };
+    if cooling {
+        withdraw_one(me, &key, hash).await;
+    } else if let Err(error) = follow_order(me, &key, hash, now).await {
+        let mut t = me.borrow_mut();
+        if let Some(o) = t.order_mut(&key, hash) {
+            o.insert("error".into(), json!(clean(&error)));
+            // (its rest may be on the book: asked for again in a second, not in ten)
+            let wait = if may_rest(o) {
+                ask_again_ms(o)
+            } else if o.state() == "unknown" {
+                look_again_ms(o)
+            } else {
+                UNKNOWN_EVERY_MS
+            };
+            o.insert("next_ms".into(), json!(now + wait));
+        }
+    }
+    me.borrow_mut().save_key(&key);
+}
+
 pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::util::Res<()> {
-    let (api, id, state, late) = {
+    let (api, id, state, late, resting) = {
         let mut t = me.borrow_mut();
         t.reads += 1;
         let Some(o) = t.order_mut(key, hash) else { return Ok(()) };
@@ -59,10 +121,28 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
         }
         let state = o.state().to_string();
         let late = now >= o.i("expires") * 1000 + GIVE_UP_MS;
-        let id = o.s("id");
-        (t.api.clone(), id, state, late)
+        let (id, resting) = (o.s("id"), may_rest(o));
+        (t.api.clone(), id, state, late, resting)
     };
-    let row = api.order(&id, hash).await?;
+    let row = if resting {
+        // (its rest is to come off the book: a read that fails, or is not back within READ_PATIENCE_S, does not keep it there —
+        // withdrawn unread, and read after)
+        let patience = std::time::Duration::from_secs_f64(READ_PATIENCE_S);
+        match tokio::time::timeout(patience, api.order(&id, hash)).await {
+            Ok(Ok(row)) => row,
+            failed => {
+                let why = failed.ok().and_then(Res::err).map(|e| clean(&e)).unwrap_or_else(|| format!("{READ_PATIENCE_S} 秒没答复"));
+                crate::warn!("规则吃单：撤单前查单没成（{why}），不等了，直接撤");
+                if let Some(o) = me.borrow_mut().order_mut(key, hash) {
+                    o.insert("error".into(), json!(why));
+                }
+                withdraw_one(me, key, hash).await;
+                return Ok(());
+            }
+        }
+    } else {
+        api.order(&id, hash).await?
+    };
     let to_remove: Option<String> = 'read: {
         let mut t = me.borrow_mut();
         let Some(row) = row else {
@@ -96,12 +176,10 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
                     // (off the book, its late fills waited for LATE_FILL_MS, and no longer found: done with what it had)
                     o.insert("state".into(), json!("final"));
                 } else {
-                    // (an order Predict gave an id to and does not find: read again at once a few times — a read just behind
-                    // it —, then at UNKNOWN_EVERY_MS — never a read a second until its expiry)
-                    let unseen = o.i("unseen") + 1;
-                    o.insert("unseen".into(), json!(unseen));
-                    let slow = state == "unknown" || unseen > UNSEEN_FAST;
-                    o.insert("next_ms".into(), json!(now + if slow { UNKNOWN_EVERY_MS } else { FOLLOW_EVERY_MS }));
+                    // (not found — an order Predict gave an id to, or one whose answer was lost: a read just behind it, maybe.
+                    // Never a read a second until its expiry)
+                    let wait = look_again_ms(o);
+                    o.insert("next_ms".into(), json!(now + wait));
                 }
             }
             if noted.is_some() {
@@ -175,8 +253,7 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
             // the book may take shares no read would follow) — read again shortly; still open REMOVE_SETTLE_MS on, the
             // withdrawal did not take: on the book, counted as open again, and asked to be withdrawn again
             if now - o.i("removed") < REMOVE_SETTLE_MS {
-                let every = if o.i("removes") >= REMOVE_TRIES { UNKNOWN_EVERY_MS } else { FOLLOW_EVERY_MS };
-                o.insert("next_ms".into(), json!(now + every));
+                o.insert("next_ms".into(), json!(now + ask_again_ms(o)));
                 break 'read None;
             }
             o.insert("removed".into(), json!(0));
@@ -200,7 +277,7 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
     let (removed, noop) = api.remove_orders(std::slice::from_ref(&id)).await?;
     let mut t = me.borrow_mut();
     if let Some(o) = t.order_mut(key, hash) {
-        let every = if o.i("removes") >= REMOVE_TRIES { UNKNOWN_EVERY_MS } else { FOLLOW_EVERY_MS };
+        let every = ask_again_ms(o);
         if removed.contains(&id) || noop.contains(&id) {
             o.insert("removed".into(), json!(now));
             o.insert("left_ms".into(), json!(now));
@@ -213,6 +290,7 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
     Ok(())
 }
 
+/// One order asked to be withdrawn, unread; not confirmed, asked again at the follow's pace (ask_again_ms).
 pub async fn withdraw_one(me: &Me, key: &str, hash: &str) {
     let (api, id, now) = {
         let mut t = me.borrow_mut();
@@ -231,7 +309,7 @@ pub async fn withdraw_one(me: &Me, key: &str, hash: &str) {
     match result {
         Err(error) => {
             o.insert("error".into(), json!(clean(&error)));
-            o.insert("next_ms".into(), json!(0));
+            o.insert("next_ms".into(), json!(now + ask_again_ms(o)));
         }
         Ok((removed, noop)) => {
             // (noop: nothing left to withdraw — filled or expired already; either way off the book, as follow_order takes it)
@@ -241,14 +319,93 @@ pub async fn withdraw_one(me: &Me, key: &str, hash: &str) {
                 o.insert("state".into(), json!("cancelling"));
                 o.insert("next_ms".into(), json!(now + FOLLOW_EVERY_MS));
             } else {
-                o.insert("next_ms".into(), json!(0));
+                o.insert("next_ms".into(), json!(now + ask_again_ms(o)));
             }
         }
     }
 }
 
+/// The real orders that may still be on the book: (its record's key, its hash) — not a pre-sent one's, nor one whose withdrawal
+/// Predict confirmed.
+fn still_out(t: &Taker) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for (key, rec) in t.recs.iter().filter(|(_, r)| r.s("mode") == "on") {
+        for o in rec_orders(rec) {
+            let may = ["open", "unknown", "placing"].contains(&o.state()) && !o.t("removed");
+            if may && !o.t("paper") && !o.t("presend") {
+                out.push((key.clone(), o.s("hash")));
+            }
+        }
+    }
+    out
+}
+
+/// At a stop: every order withdrawn, asked again each second until none may be on the book any more — ``within`` s at the most
+/// (LAST_WITHDRAW_S); those left are told, each with the time it runs out by itself.
+pub async fn withdraw_at_stop(me: &Me, within: f64) {
+    let deadline = mono() + within;
+    loop {
+        let round = std::time::Duration::from_secs_f64((deadline - mono()).clamp(0.1, WITHDRAW_ROUND_S));
+        let _ = tokio::time::timeout(round, withdraw_all(me, "服务停止")).await;
+        if still_out(&me.borrow()).is_empty() || mono() + 1.0 >= deadline {
+            break;
+        }
+        crate::sync::sleep(1.0).await;
+    }
+    let t = me.borrow();
+    let left: Vec<String> = still_out(&t)
+        .iter()
+        .filter_map(|(key, hash)| {
+            let (rec, o) = (t.recs.get(key)?, t.order_of(key, hash)?);
+            let name = if rec.t("name") { rec.s("name") } else { rec.s("slug") };
+            let open = o.f("shares") - o.f("filled");
+            Some(format!("{name} {} 份 {}¢，{} 自动过期", g(round_to(open, 3)), g(round_to(o.f("limit") * 100.0, 1)), bj(o.i("expires") * 1000, true)))
+        })
+        .collect();
+    if !left.is_empty() {
+        t.alarm(&format!(
+            "🚨 规则吃单：服务停止时还有 {} 张单没确认撤掉（{}）。服务再启动会接着撤；等不及就到 Predict 网站上撤",
+            left.len(),
+            left.join("；")
+        ));
+    }
+}
+
+/// Orders asked to be withdrawn in one request, each ask counted: the ids Predict named as off the book, and the error in words.
+async fn ask_withdrawn(me: &Me, api: &Rc<PredictApi>, resting: &[(String, String, String)]) -> (HashSet<String>, String) {
+    if resting.is_empty() {
+        return (HashSet::new(), String::new());
+    }
+    {
+        let mut t = me.borrow_mut();
+        for (key, hash, _) in resting {
+            if let Some(o) = t.order_mut(key, hash) {
+                let asked = o.i("removes") + 1;
+                o.insert("removes".into(), json!(asked));
+            }
+            t.record_order(key, hash, "cancel");
+        }
+    }
+    let ids: Vec<String> = resting.iter().map(|(_, _, id)| id.clone()).collect();
+    match api.remove_orders(&ids).await {
+        Ok((removed, noop)) => (removed.into_iter().chain(noop).collect(), String::new()),
+        // (refused as a whole, not for the key's sake: one of them may be what Predict does not take — each asked by itself)
+        Err(e) if ids.len() > 1 && (400..500).contains(&e.status()) && ![401, 429].contains(&e.status()) => {
+            let (mut done, mut why) = (HashSet::new(), String::new());
+            for got in futures_util::future::join_all(ids.iter().map(|id| api.remove_orders(std::slice::from_ref(id)))).await {
+                match got {
+                    Ok((removed, noop)) => done.extend(removed.into_iter().chain(noop)),
+                    Err(e) => why = clean(&e),
+                }
+            }
+            (done, why)
+        }
+        Err(e) => (HashSet::new(), clean(&e)),
+    }
+}
+
 /// Every real order of this taker still on the book asked to be withdrawn now (the pause, a stop); one whose answer went
-/// missing looked for by its hash first. The line for the reply; "" when there is no real order out.
+/// missing looked for by its hash, after them. The line for the reply; "" when there is no real order out.
 pub async fn withdraw_all(me: &Me, why: &str) -> String {
     {
         // (an order a process gone left "placing" — on its way no more, its answer never to come —: looked for by its hash
@@ -294,26 +451,10 @@ pub async fn withdraw_all(me: &Me, why: &str) -> String {
     if out.is_empty() {
         return String::new();
     }
-    let lost: Vec<&(String, String, String, String)> =
-        out.iter().filter(|(_, h, id, st)| id.is_empty() && st == "unknown" && !h.is_empty()).collect();
-    if !lost.is_empty() {
-        me.borrow_mut().reads += lost.len() as u64;
-        let rows = futures_util::future::join_all(lost.iter().map(|(_, h, _, _)| api.order("", h))).await;
-        let mut t = me.borrow_mut();
-        for ((key, hash, _, _), row) in lost.iter().zip(rows) {
-            if let Ok(Some(row)) = row {
-                let rid_found = row.get("id").filter(|v| crate::util::truthy(v)).map(crate::util::py_str);
-                if let (Some(found), Some(o)) = (rid_found, t.order_mut(key, hash)) {
-                    if !o.t("id") {
-                        o.insert("id".into(), json!(found));
-                    }
-                }
-            }
-        }
-    }
-    let resting: Vec<(String, String, String)> = {
-        let t = me.borrow();
+    // those Predict gave an id to first: a look for a lost one never keeps them on the book
+    let named = |t: &Taker, skip: &[(String, String, String)]| -> Vec<(String, String, String)> {
         out.iter()
+            .filter(|(_, hash, _, _)| !skip.iter().any(|(_, h, _)| h == hash))
             .filter_map(|(key, hash, _, _)| {
                 let o = t.order_of(key, hash)?;
                 (o.t("id") && !o.t("removed") && ["open", "cancelling", "unknown"].contains(&o.state()))
@@ -321,24 +462,31 @@ pub async fn withdraw_all(me: &Me, why: &str) -> String {
             })
             .collect()
     };
-    let mut done: HashSet<String> = HashSet::new();
-    let mut error = String::new();
-    if !resting.is_empty() {
+    let mut resting = named(&me.borrow(), &[]);
+    let (mut done, mut error) = ask_withdrawn(me, &api, &resting).await;
+    let lost: Vec<&(String, String, String, String)> =
+        out.iter().filter(|(_, h, id, st)| id.is_empty() && st == "unknown" && !h.is_empty()).collect();
+    if !lost.is_empty() {
+        me.borrow_mut().reads += lost.len() as u64;
+        let rows = futures_util::future::join_all(lost.iter().map(|(_, h, _, _)| api.order("", h))).await;
         {
             let mut t = me.borrow_mut();
-            for (key, hash, _) in &resting {
-                if let Some(o) = t.order_mut(key, hash) {
-                    let asked = o.i("removes") + 1;
-                    o.insert("removes".into(), json!(asked));
+            for ((key, hash, _, _), row) in lost.iter().zip(rows) {
+                if let Ok(Some(row)) = row {
+                    let rid_found = row.get("id").filter(|v| crate::util::truthy(v)).map(crate::util::py_str);
+                    if let (Some(found), Some(o)) = (rid_found, t.order_mut(key, hash)) {
+                        if !o.t("id") {
+                            o.insert("id".into(), json!(found));
+                        }
+                    }
                 }
-                t.record_order(key, hash, "cancel");
             }
         }
-        let ids: Vec<String> = resting.iter().map(|(_, _, id)| id.clone()).collect();
-        match api.remove_orders(&ids).await {
-            Ok((removed, noop)) => done = removed.into_iter().chain(noop).collect(),
-            Err(e) => error = clean(&e),
-        }
+        let found = named(&me.borrow(), &resting);
+        let (more, why) = ask_withdrawn(me, &api, &found).await;
+        done.extend(more);
+        error = if error.is_empty() { why } else { error };
+        resting.extend(found);
     }
     let mut t = me.borrow_mut();
     let now = t.now();

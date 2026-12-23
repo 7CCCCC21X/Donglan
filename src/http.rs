@@ -1252,6 +1252,28 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
         });
     }
 
+    /// An order whose whole request went out and got no answer may have been taken: never sent again, on a kept connection
+    /// neither. A read is.
+    #[test]
+    fn a_post_that_got_no_answer_is_never_sent_again() {
+        run(async {
+            // (each connection answers one request, then takes the next one whole and hangs up on it)
+            SWALLOW_AFTER.with(|s| s.set(1));
+            let (port, log) = serve(answers, 0).await;
+            let h = Http::new();
+            let base = format!("http://127.0.0.1:{port}");
+            h.request_json(&format!("{base}/json"), None, 5.0, &[]).await.unwrap();
+            let e = h.request(&format!("{base}/echo"), Some(b"1"), 5.0, &[]).await.unwrap_err();
+            assert!(e.kind != crate::util::Kind::NotSent, "{e:?}"); // (it may exist: looked for, not taken as never sent)
+            assert_eq!(log.borrow().iter().filter(|l| l.ends_with("POST /echo")).count(), 1, "{:?}", log.borrow());
+            assert_eq!(h.stats.borrow().retried, 0);
+            h.request_json(&format!("{base}/json"), None, 5.0, &[]).await.unwrap();
+            assert_eq!(h.request_json(&format!("{base}/json"), None, 5.0, &[]).await.unwrap()["ok"], true);
+            assert_eq!(h.stats.borrow().retried, 1);
+            SWALLOW_AFTER.with(|s| s.set(0));
+        });
+    }
+
     #[test]
     fn a_request_tries_two_kept_connections_at_the_most_then_a_new_one() {
         run(async {

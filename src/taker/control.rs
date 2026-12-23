@@ -997,14 +997,24 @@ pub async fn self_check(me: &Me) -> String {
     if !error.is_empty() {
         r.no(format!("记录：{error}（数据库写不进去时不开新单）"));
     } else {
+        let copies = if t.store.persistent() { crate::store::backups(&t.store.path) } else { vec![] };
+        let last = copies.last().and_then(|p| p.file_stem()).map(|n| n.to_string_lossy().chars().rev().take(5).collect::<Vec<_>>());
         r.ok(format!(
-            "记录：数据库正常{}",
+            "记录：数据库正常{}{}",
             if t.journal.is_some() {
                 "，订单日志已打开"
             } else {
                 "（订单日志没打开：发单前改为等数据库写完，慢一点）"
+            },
+            match last {
+                Some(day) => format!("；每日备份 {} 份，最近 {}", copies.len(), day.into_iter().rev().collect::<String>()),
+                None if t.store.persistent() => "；每日备份还没有（每天 08:00 后空闲时做一份，留 7 天）".into(),
+                None => String::new(),
             }
         ));
+        if !t.backup_error.is_empty() {
+            r.warn(format!("数据库{}（每小时再试；交易不受影响）", t.backup_error));
+        }
     }
     // the accounts: the fills booked at what Predict's match events say they cost — how many are, how many still wait
     {

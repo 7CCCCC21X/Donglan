@@ -3,6 +3,7 @@
 use super::*;
 use crate::predict::{market_start_price, parse_market};
 use crate::rules::{RULES, filled, held, in_flight, live_price_of, live_rule, live_rule_at, windows};
+use super::watch::Side;
 use crate::sync::{running, sleep, spawn, start_now};
 use crate::util::{Res, bj, fmt_amount, g, round_to};
 use crate::wallet::exchange_key;
@@ -860,17 +861,20 @@ pub async fn refresh_balance(me: &Me) {
     let asked = me.borrow().now();
     let (usdt, bnb) = tokio::join!(chain.usdt_balance(), chain.bnb_balance());
     let mut t = me.borrow_mut();
-    match (usdt, bnb) {
-        (Ok(u), Ok(b)) => {
+    // (the BNB is only shown: its read failing says nothing of the USDT's, which sizes the orders)
+    if let Ok(b) = bnb {
+        t.bnb = Some(b);
+    }
+    match usdt {
+        Ok(u) => {
             t.usdt = Some(u);
-            t.bnb = Some(b);
             t.balance_ms = t.now();
             t.balance_asked_ms = asked;
             t.balance_error.clear();
             t.balance_fails = 0;
             t.balance_retry_ms = 0;
         }
-        (Err(e), _) | (_, Err(e)) => {
+        Err(e) => {
             // (the balance read before kept, its time with it; tried again 15 s on, then 30, then every minute)
             t.balance_error = clean(&e);
             t.balance_fails = t.balance_fails.saturating_add(1);
@@ -914,6 +918,13 @@ pub async fn ready_loop(me: Me) {
     }
 }
 
+/// ready_loop() of a taker still there.
+async fn ready_task(me: Weak<RefCell<Taker>>) {
+    if let Some(me) = me.upgrade() {
+        ready_loop(me).await;
+    }
+}
+
 pub async fn lag_loop(me: Weak<RefCell<Taker>>) {
     loop {
         let began = mono();
@@ -936,16 +947,29 @@ pub async fn run(me: Me) {
         let t = me.borrow();
         (t.stream.clone(), t.index.clone(), t.stop.clone())
     };
+    let weak = Rc::downgrade(&me);
     let mut side = vec![
-        spawn(stream.clone().run()),
-        spawn(lag_loop(Rc::downgrade(&me))),
-        spawn(ready_loop(me.clone())),
-        spawn(verify_loop(Rc::downgrade(&me))),
+        Side::start("盘口推送", {
+            let stream = stream.clone();
+            move || stream.clone().run()
+        }),
+        Side::start("主循环延迟测量", {
+            let me = weak.clone();
+            move || lag_loop(me.clone())
+        }),
+        Side::start("登录、账户和余额", {
+            let me = weak.clone();
+            move || ready_task(me.clone())
+        }),
+        Side::start("REST 核对", {
+            let me = weak.clone();
+            move || verify_loop(me.clone())
+        }),
+        Side::start("美股", move || super::stock::stock_loop(weak.clone())),
     ];
     if let Some(index) = index.clone() {
-        side.push(spawn(index.run()));
+        side.push(Side::start("币安行情", move || index.clone().run()));
     }
-    side.push(spawn(super::stock::stock_loop(Rc::downgrade(&me))));
     {
         let mut t = me.borrow_mut();
         t.running = true;
@@ -953,6 +977,8 @@ pub async fn run(me: Me) {
     }
     while !stop.is_set() {
         turn(&me).await;
+        super::watch::mind(&me, &mut side);
+        super::watch::back_up(&me);
         rest(&me).await;
     }
     me.borrow_mut().running = false;
@@ -972,9 +998,7 @@ pub async fn run(me: Me) {
         let _ =
             tokio::time::timeout(std::time::Duration::from_secs_f64(SEND_WAIT_S), futures_util::future::join_all(pending)).await;
     }
-    let _ =
-        tokio::time::timeout(std::time::Duration::from_secs_f64(LAST_WITHDRAW_S), super::orders::withdraw_all(&me, "服务停止"))
-            .await;
+    super::orders::withdraw_at_stop(&me, LAST_WITHDRAW_S).await;
     let waiter = me.borrow().store.flush_waiter(10.0);
     let _ = crate::store::flush_async(waiter).await;
     if let Some(recorder) = me.borrow().recorder.clone() {
@@ -992,6 +1016,7 @@ pub async fn run(me: Me) {
     let sniping: Vec<JoinHandle<()>> = t.sniping.drain(..).collect();
     for task in side
         .into_iter()
+        .map(|s| s.task)
         .chain(t.side_tasks.drain(..))
         .chain(t.warming.take())
         .chain(t.verifying.take())
@@ -1237,6 +1262,7 @@ pub async fn turn(me: &Me) {
         t.hold_loss_stop();
         let now = t.now();
         t.feed_upkeep(now);
+        t.watch_troubles(now);
         t.follow_marks(now);
         if now - t.planned_ms >= PLAN_EVERY_MS {
             t.plan(now);
