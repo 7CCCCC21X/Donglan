@@ -665,7 +665,6 @@ impl Taker {
         (now - w.look_ms) as f64 >= every * 1000.0
     }
 
-    /// ``take`` within the USDT at hand and the day's cap left, whole shares.
     /// How often the REST read beside the pushes may run (s): RULE_VERIFY_MS, never more than 80% of the key's budget
     /// (PREDICT_RATE_PER_MIN; the default 340 ms is three a second, within the standard key's 220 a minute).
     pub fn verify_every(&self) -> f64 {
@@ -709,6 +708,7 @@ impl Taker {
         self.api.key_budget(0).map(|(_, left)| left)
     }
 
+    /// ``take`` within the USDT at hand, the day's cap and the loss stop's money left, whole shares.
     pub fn clamp(&self, take: Decimal, limit: Decimal, now: i64) -> Decimal {
         let mut take = take;
         if let Some(usd_left) = self.usd(None) {
@@ -1201,8 +1201,6 @@ pub fn stop_of(rule: &Rule) -> i64 {
     if rule.stock() { super::stock::STOCK_STOP_MS } else { STOP_MS }
 }
 
-/// The index of a card just moved (or the start line of its window was read): the window in its course is looked at as the
-/// index comes.
 /// RULE_INDEX_HOLD_S: two looks further apart than this begin a window's run of one go again (Binance's index comes each second,
 /// and each one wakes the windows it decides).
 pub const HOLD_GAP_MS: i64 = 2_500;
@@ -1230,6 +1228,8 @@ pub fn hold_word(hold_s: f64, left: i64) -> String {
     format!("要连续 {} 秒都是这样才买（还差 {:.1} 秒）", g(hold_s), left as f64 / 1000.0)
 }
 
+/// The index of a card just moved (or the start line of its window was read): the window in its course is looked at as the
+/// index comes.
 pub fn on_index(me: &Me, symbol: &str, at_ms: i64) {
     let mids = {
         let Ok(mut t) = me.try_borrow_mut() else { return };
@@ -1551,9 +1551,6 @@ async fn warm_inner(me: &Me) -> Res<()> {
     Ok(())
 }
 
-/// The REST read beside the pushes (in the per-second stretches): one window's book at a time, the longest unread first,
-/// at most every verify_every() (three a second by default) and a window not again within a second. At the makers' moment the reads are that window's; a market
-/// not yet seen open for matching is asked its status instead.
 /// RULE_SNIPE_MS: the windows in their sniping seconds — just after their makers' moment, where the offers show — read over
 /// REST one after another every snipe_every(), up to SNIPE_PARALLEL reads on their way at once, beside the pushes: whichever
 /// brings the offer first, the order goes out on it (a read's book is looked at on the spot, as a push's is). Never while the
@@ -1631,6 +1628,10 @@ pub async fn verify_loop(me: Weak<RefCell<Taker>>) {
     }
 }
 
+/// The REST read beside the pushes (in the per-second stretches): one window's book at a time, the longest unread first, at most
+/// every verify_every() (three a second by default) and a window not again within a second. At the makers' moment the reads are
+/// that window's; a market not yet seen open for matching is asked its status instead. The pre-sent orders' turn and
+/// RULE_SNIPE_MS's reads begin here too.
 pub fn verify_tick(me: &Me) {
     super::presend::presend_tick(me); // (the orders first: the reads after them)
     let snipe_on = snipe_tick(me); // (its reads held: the windows in their sniping seconds are read here)

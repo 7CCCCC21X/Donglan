@@ -42,10 +42,10 @@ pub fn market_of(mid: &str, slug: &str, status: &str) -> Obj {
     v.as_object().cloned().unwrap_or_default()
 }
 
-/// What PredictApi asks of Predict, answered from maps; every request recorded.
 /// What happens meanwhile, given a request's path.
 pub type PathHook = Rc<dyn Fn(&str)>;
 
+/// What PredictApi asks of Predict, answered from maps; every request recorded.
 #[derive(Default)]
 pub struct FakePredict {
     pub markets: RefCell<HashMap<String, Obj>>,
@@ -735,6 +735,13 @@ pub fn book(asks: &[(&str, &str)], bids: &[(&str, &str)]) -> Value {
            "bids": bids.iter().map(|(p, q)| json!([p, q])).collect::<Vec<_>>()})
 }
 
+impl Taker {
+    /// presend_fate(), the event come this instant.
+    pub fn presend_event(&mut self, data: &Value, now: i64) {
+        self.presend_fate(data, crate::util::now_ms(), now);
+    }
+}
+
 impl Rig {
     /// The plan made and the window's market found (its first look).
     pub async fn found(&self) {
@@ -1245,7 +1252,7 @@ fn a_price_changed_since_is_judged_on_what_was_there() {
         "{text}"
     );
     // the price unchanged: said as before
-    t.settings = crate::config::RuleSettings::parse(&env_of(&[("RULE_GOLD_SHUT_CENTS", "60")]), None).unwrap();
+    t.settings = crate::config::RuleSettings::parse(&env_of(&[("RULE_GOLD_SHUT_CENTS", "60")]), None).unwrap().into();
     let text = t.status();
     assert!(text.contains("近 30 天看了 3 场，1 场有 ≤60¢ 的卖单（平均 30 份），最低卖价中位 70¢"), "{text}");
 }
@@ -2873,7 +2880,9 @@ fn history(r: &Rig, n: i64) {
 }
 
 /// The hot path's own time: a pushed frame taken (parsed, merged) to the order's request handed to the transport — the
-/// window's look, the sizing, the signing (or the presigned order), the record, the journal. `cargo test --release bench -- --ignored --nocapture`
+/// window's look, the sizing, the signing (or the presigned order), the record, the journal. Not in it: the frame's
+/// decompression, TLS, the system's send, the writes of the recorder's and the store's threads (README “快了多少” says so).
+/// `cargo test --release bench -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn bench_hot_path() {
@@ -8831,7 +8840,6 @@ fn trial_run(name: &str) -> (Rig, &'static str) {
     (r, args)
 }
 
-/// A run done: (what the operator is told, the record kept — without its copy of the lines).
 /// Where two JSON values differ: a path for each ("steps[3].orders[0].queued: 1 ≠ 0"), the first ``most`` of them — what a
 /// vector test says when it fails, instead of both values whole.
 fn json_diffs(got: &Value, want: &Value, most: usize) -> Vec<String> {
@@ -8886,6 +8894,7 @@ fn json_diffs_name_where_two_values_differ() {
     assert!(json_diffs(&want, &want, 10).is_empty());
 }
 
+/// A run done: (what the operator is told, the record kept — without its copy of the lines —, its rig).
 async fn trial_done(name: &str) -> (String, Value, Rig) {
     let (r, args) = trial_run(name);
     let text = taker::trial::trial(&r.me, args).await;
@@ -12189,6 +12198,46 @@ fn every_setting_the_service_reads_is_a_known_name() {
     assert_eq!(nearest("SOMETHING_ELSE_ALTOGETHER"), None);
     assert_eq!(unknown_text("RULE_GOLD_SHARE"), "没有 RULE_GOLD_SHARE 这个设置（是不是 RULE_GOLD_SHARES？）");
     assert!(unknown_text("HOME").contains("ruletaker.env.example"));
+}
+
+/// The template a deployment starts from: every setting the service knows is in it, each at the value that holds without it —
+/// but the mode: a new service only records.
+#[test]
+fn the_settings_template_shows_every_setting_at_its_default() {
+    let text = include_str!("../ruletaker.env.example");
+    // (a name behind a "#" of its own is shown with its default too: "#NAME=value")
+    let mut written = Env::new();
+    for line in text.lines() {
+        let line = line.strip_prefix('#').unwrap_or(line);
+        if let Some((name, value)) = line.split_once('=').filter(|(n, _)| crate::console::known(n)) {
+            assert!(written.insert(name.to_string(), value.to_string()).is_none(), "{name} is there twice");
+        }
+    }
+    let fields = crate::console::groups().into_iter().flat_map(|(_, fs)| fs).map(|f| f.key);
+    let mut missing: Vec<&str> = crate::config::FILE_SETTINGS.into_iter().chain(fields).filter(|n| !written.contains_key(*n)).collect();
+    missing.sort();
+    // (the spare keys past the third are told of in words)
+    assert_eq!(missing, ["_4", "_5", "_6", "_7", "_8", "_9"].map(|n| format!("RULE_API_KEY{n}")));
+    assert!(text.contains("最多到 RULE_API_KEY_9"));
+
+    // (the one thing even recording needs filled in: a key of the user's)
+    assert!(Config::from_env(&written).unwrap_err().contains("API Key"));
+    written.insert("PREDICT_API_KEY".into(), "k".into());
+    let told = Config::from_env(&written).unwrap();
+    let bare = Config::from_env(&[("PREDICT_API_KEY".to_string(), "k".to_string())].into()).unwrap();
+    assert_eq!((told.rules.mode.as_str(), bare.rules.mode.as_str()), ("paper", "off"));
+    let rules = crate::config::RuleSettings { mode: "off".into(), ..told.rules.clone() };
+    assert_eq!(rules, bare.rules);
+    let own = |c: &Config| {
+        (
+            (c.trading_allowed, c.chain_id, c.rpc_url.clone(), c.fee_bps, c.rate_per_min, c.verify_ms, c.snipe_ms),
+            (c.record, c.record_days, c.max_daily_loss_usd, c.state_db.clone(), c.ws_connections, c.region.clone(), c.log_level.clone()),
+            (c.status_host.clone(), c.status_port, c.binance_fapi.clone(), c.binance_ws.clone()),
+            (c.telegram_commands, c.admin_user_id, c.telegram_chats.clone()),
+            [&c.api_key, &c.private_key, &c.account, &c.status_key, &c.telegram_token, &c.telegram_command_token].map(String::is_empty),
+        )
+    };
+    assert_eq!(own(&told), own(&bare));
 }
 
 #[test]

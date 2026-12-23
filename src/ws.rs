@@ -412,6 +412,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ws<S> {
         self.out().await
     }
 
+    #[cfg(test)]
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
         self.frame_out(0x2, data);
         self.out().await

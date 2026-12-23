@@ -40,10 +40,6 @@ pub fn et_wall_ms(day: Date, hour: u32, minute: u32) -> i64 {
     et_ms(day, hour, minute, us_eastern_offset(probe))
 }
 
-pub fn et_date(ms: i64) -> Date {
-    wall(ms, us_eastern_offset(ms) * 3_600_000).0
-}
-
 /// (weekday — Monday 0, hour, minute) of an instant in New York, daylight saving followed.
 pub fn et_parts(ms: i64) -> (u32, u32, u32) {
     let (d, h, m, _, _) = wall(ms, us_eastern_offset(ms) * 3_600_000);

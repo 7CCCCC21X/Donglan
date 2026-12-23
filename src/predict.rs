@@ -112,10 +112,6 @@ impl Transport for Live {
     }
 }
 
-pub fn http_status(error: &RemoteError) -> u16 {
-    error.status()
-}
-
 pub fn jwt_expiry(token: &str) -> i64 {
     let Some(payload) = token.split('.').nth(1) else { return 0 };
     let Ok(raw) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else { return 0 };
@@ -170,7 +166,6 @@ pub struct Pacer {
     pub tokens: f64,
     pub at: f64,
     pub waited: f64,
-    pub waits: VecDeque<(f64, f64)>,
     pub sent: VecDeque<f64>,
     pub limits: VecDeque<(f64, usize)>,
 }
@@ -184,7 +179,6 @@ impl Pacer {
             tokens: 0.0,
             at: mono(),
             waited: 0.0,
-            waits: VecDeque::new(),
             sent: VecDeque::new(),
             limits: VecDeque::new(),
         }
@@ -193,14 +187,6 @@ impl Pacer {
         let now = mono();
         self.tokens = Self::BURST.min(self.tokens + (now - self.at) * self.per_min / 60.0);
         self.at = now;
-    }
-    /// Whether a request would get its token this instant (no wait).
-    pub fn ready(&mut self, write: bool) -> bool {
-        if self.per_min <= 0.0 {
-            return true;
-        }
-        self.refill();
-        self.tokens >= (if write { 1.0 - Self::BURST } else { 1.0 }) - 1e-9
     }
     /// The tokens there this instant (a whole one is a read's; an order may borrow down to 1 − BURST); unpaced: no end to them.
     pub fn left(&mut self) -> f64 {
@@ -213,11 +199,6 @@ impl Pacer {
     pub fn last_minute(&self) -> usize {
         let cut = mono() - 60.0;
         self.sent.iter().filter(|t| **t >= cut).count()
-    }
-    pub fn waited_last(&self, seconds: f64) -> (usize, f64) {
-        let cut = mono() - seconds;
-        let waits: Vec<f64> = self.waits.iter().filter(|(t, _)| *t >= cut).map(|(_, w)| *w).collect();
-        (waits.len(), waits.iter().sum())
     }
     pub fn note_429(&mut self) {
         let n = self.last_minute();
@@ -261,13 +242,7 @@ pub async fn pacer_take(pacer: &RefCell<Pacer>, write: bool) {
             }
         }
     }
-    let mut p = pacer.borrow_mut();
-    if began != 0.0 {
-        let now = mono();
-        push_cap(&mut p.waits, (now, now - began), 4096);
-    }
-    let now = mono();
-    push_cap(&mut p.sent, now, 4096);
+    push_cap(&mut pacer.borrow_mut().sent, mono(), 4096);
 }
 
 // --- the API --------------------------------------------------------------------------------------------------------------
@@ -413,10 +388,6 @@ impl PredictApi {
         self.key_limits.borrow().get(k).and_then(|text| crate::http::budget_of(text))
     }
 
-    pub fn headers(&self) -> Vec<(String, String)> {
-        self.headers_for(self.active.get())
-    }
-
     /// The headers a request through key ``k`` carries (the sign-in's token with it).
     pub fn headers_for(&self, k: usize) -> Vec<(String, String)> {
         let mut out = vec![];
@@ -455,13 +426,6 @@ impl PredictApi {
     #[cfg(test)]
     pub fn warm(&self) {
         self.blocked.borrow_mut().iter_mut().for_each(|b| *b = 0.0);
-    }
-
-    /// One read through key ``k`` alone (a spare checked before it is needed): its round trip, ms — or why Predict refused it.
-    /// Outside the budget and the cooling: the self-check's, a handful a check.
-    pub async fn try_key(&self, k: usize, path: &str) -> Res<f64> {
-        let key = self.keys.get(k).cloned().unwrap_or_default();
-        self.try_with(&key, path).await.0
     }
 
     /// One read through ``key`` alone — a spare, or a key this service does not use, checked before it is relied on: its round

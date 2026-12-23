@@ -271,6 +271,7 @@ impl RemoteError {
     pub fn unsent(&self) -> bool {
         matches!(self.kind, Kind::NotSent | Kind::NoConnection)
     }
+    #[cfg(test)]
     pub fn rejected(msg: impl Into<String>) -> RemoteError {
         RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::Rejected, code: String::new() }
     }
@@ -620,17 +621,40 @@ pub fn money(x: f64) -> String {
     format!("{}{}", if x >= 0.0 { "+$" } else { "−$" }, comma(x.abs(), 2))
 }
 
+/// A value many hold and few change: a clone shares it (nothing copied), a change makes a copy of its own first while another
+/// holds it, and two of the same are told equal without a look inside. (The settings, which every look keeps while its order
+/// is on its way.)
+#[derive(Clone, Debug, Default)]
+pub struct Shared<T>(std::rc::Rc<T>);
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Shared<T> {
+        Shared(std::rc::Rc::new(value))
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        std::rc::Rc::make_mut(&mut self.0)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Shared<T>) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
 /// Python's ``round(x, n)`` (correctly rounded, half to even).
 pub fn round_to(x: f64, n: usize) -> f64 {
     format!("{:.*}", n, x).parse().unwrap_or(x)
-}
-
-pub fn env_bool(value: Option<&str>, default: bool) -> bool {
-    let text = value.unwrap_or("").trim().to_lowercase();
-    if text.is_empty() {
-        return default;
-    }
-    matches!(text.as_str(), "1" | "on" | "true" | "yes" | "y" | "开")
 }
 
 pub fn median(xs: &mut [f64]) -> Option<f64> {
@@ -784,6 +808,19 @@ pub fn jopt_i(x: Option<i64>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shared: a clone is the same value until one of the two is changed — then the other keeps what it had.
+    #[test]
+    fn a_shared_value_is_copied_only_when_it_is_changed() {
+        let mut one: Shared<Vec<i64>> = vec![1, 2].into();
+        let held = one.clone();
+        assert!(std::ptr::eq(&*one, &*held) && one == held);
+        one.push(3);
+        assert_eq!((one.as_slice(), held.as_slice()), (&[1, 2, 3][..], &[1, 2][..]));
+        assert!(one != held);
+        one.pop();
+        assert!(!std::ptr::eq(&*one, &*held) && one == held);
+    }
 
     #[test]
     fn dates() {

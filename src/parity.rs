@@ -6,9 +6,35 @@ use crate::clock::cme_shuts;
 use crate::rules::{RULES, holiday_windows, windows};
 use serde_json::Value;
 
+/// How many rows each table of the vectors holds: a loop over the rows of a file cut short, or written anew with fewer cases,
+/// passes without a word.
+const ROWS: [(&str, &[(&str, usize)]); 10] = [
+    ("windows.json", &[("windows", 8), ("shuts", 28), ("titles", 27), ("names", 3)]),
+    ("wallet.json", &[("wallets", 6), ("amounts", 36), ("to_wei", 13)]),
+    ("settings.json", &[("rules", 21), ("config", 29), ("base", 18), ("settle", 3)]),
+    ("review.json", &[("recs", 66), ("race_texts", 31)]),
+    (
+        "replay.json",
+        &[("sets", 10), ("cases", 16), ("found", 5), ("taps", 8), ("tapped", 18), ("for_chat", 13), ("picks", 15), ("ats", 9)],
+    ),
+    ("executions.json", &[("wei", 37), ("executions", 76), ("books", 82), ("orders", 13), ("records", 9)]),
+    ("presend.json", &[("runs", 22), ("units", 33)]),
+    ("presend-rust.json", &[("runs", 22), ("units", 33)]),
+    ("trial.json", &[("runs", 28), ("gates", 26), ("lasts", 7), ("reports", 19), ("units", 120)]),
+    ("trial-rust.json", &[("runs", 31), ("gates", 28), ("lasts", 7), ("reports", 19), ("units", 120)]),
+];
+
+fn rows(table: &Value) -> usize {
+    table.as_array().map(Vec::len).or_else(|| table.as_object().map(|o| o.len())).unwrap_or(0)
+}
+
 pub fn vectors(name: &str) -> Value {
     let path = format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
-    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))).unwrap()
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))).unwrap();
+    for (table, n) in ROWS.iter().filter(|(file, _)| *file == name).flat_map(|(_, tables)| *tables) {
+        assert_eq!(rows(&v[*table]), *n, "{name}: the rows of {table} (ROWS says how many it is made with)");
+    }
+    v
 }
 
 #[test]
@@ -21,7 +47,9 @@ fn windows_match_python() {
         .filter(|t| crate::rules::daily_break(*t) && !crate::rules::hour_break(*t))
         .count();
     // (a momentum rule is this version's alone: the frozen Python version has none — its windows are checked on their own)
-    for rule in RULES.iter().filter(|r| !r.momentum && !r.stock()) {
+    let shared: Vec<_> = RULES.iter().filter(|r| !r.momentum && !r.stock()).collect();
+    assert_eq!(shared.len(), rows(&v["windows"]), "a rule of the Python version's is checked by none here");
+    for rule in shared {
         let want: Vec<i64> = v["windows"][rule.key].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
         // (the holiday evenings' of the break rules: this version leaves them out — the rest is the same, window by window)
         let left_out = holiday_windows(rule, from, to);
@@ -274,6 +302,7 @@ fn review_matches_python() {
     assert_eq!(texts.len(), want.len());
     assert_eq!(crate::rules::race_summary(&rows), v["summary"].as_str().unwrap());
     let csv = crate::review::records_csv(&recs);
+    assert_eq!(csv.split("\r\n").count(), v["csv"].as_str().unwrap().split("\r\n").count(), "the csv's lines");
     for (i, (a, b)) in csv.split("\r\n").zip(v["csv"].as_str().unwrap().split("\r\n")).enumerate() {
         assert_eq!(a, b, "csv line {i}");
     }
@@ -369,6 +398,78 @@ fn exact(a: &Value, b: &Value, path: &str) -> Result<(), String> {
         }
         _ if a == b => Ok(()),
         _ => Err(format!("{path}: {a} vs {b}")),
+    }
+}
+
+/// The places where two JSON values are apart: (the path without its indices, the one, the other).
+fn apart(a: &Value, b: &Value, path: &str, out: &mut Vec<(String, Value, Value)>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let mut keys: Vec<&String> = x.keys().chain(y.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                apart(x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null), &format!("{path}.{k}"), out);
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            for i in 0..x.len().max(y.len()) {
+                apart(x.get(i).unwrap_or(&Value::Null), y.get(i).unwrap_or(&Value::Null), &format!("{path}[]"), out);
+            }
+        }
+        _ if a != b => out.push((path.to_string(), a.clone(), b.clone())),
+        _ => {}
+    }
+}
+
+/// The two vectors this version writes from what it does itself (presend-rust.json, trial-rust.json) hold it to nothing but
+/// itself: here they are held against the ones the frozen Python version keeps to, of the same runs — apart in the places
+/// named, and no others. One written anew after a change of behaviour nobody meant shows up as a place not on the list, or one too many.
+#[test]
+fn the_vectors_written_here_part_from_python_s_only_where_meant() {
+    let places = |python: &str, own: &str| -> (Vec<(String, usize)>, Vec<(String, Value, Value)>) {
+        let mut found = vec![];
+        apart(&vectors(python), &vectors(own), "", &mut found);
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        found.iter().for_each(|(at, _, _)| *counts.entry(at.clone()).or_default() += 1);
+        (counts.into_iter().collect(), found)
+    };
+    let named = |list: &[(&str, usize)]| -> Vec<(String, usize)> { list.iter().map(|(at, n)| (at.to_string(), *n)).collect() };
+    let number = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(i64::MIN);
+
+    // the pre-sent orders: signed for five minutes, not for hours (and so another hash); one still there after its lock is
+    // followed as a standing order is; the balance's word names the loss stop too
+    let (counts, found) = places("presend.json", "presend-rust.json");
+    assert_eq!(
+        counts,
+        named(&[
+            (".runs[].snaps[].bodies[].expiration", 39),
+            (".runs[].snaps[].bodies[].hash", 39),
+            (".runs[].snaps[].orders[][]", 7),
+            (".runs[].snaps[].word", 1),
+        ])
+    );
+    for (at, python, own) in &found {
+        assert!(!at.ends_with("expiration") || number(own) < number(python) - 4 * 3_600, "an expiry no earlier: {python} → {own}");
+    }
+
+    // the trial: the book read again before each burst (40 ms of its clock each time, and so its later orders' moments and
+    // hashes); two more reasons not to begin; three more runs
+    let (counts, found) = places("trial.json", "trial-rust.json");
+    assert_eq!(
+        counts,
+        named(&[
+            (".gates.down_first", 1),
+            (".gates.loss_stopped", 1),
+            (".reports[].found.steps[].orders[].hash", 15),
+            (".reports[].found.steps[].orders[].sent", 270),
+            (".runs[]", 3),
+            (".runs[].found.steps[].orders[].hash", 21),
+            (".runs[].found.steps[].orders[].sent", 327),
+        ])
+    );
+    for (at, python, own) in &found {
+        assert!(!at.ends_with("sent") || [40, 80].contains(&(number(own) - number(python))), "{at}: {python} → {own}");
     }
 }
 

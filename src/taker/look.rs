@@ -395,8 +395,6 @@ pub fn presign(t: &mut Taker, now: i64) {
     }
 }
 
-/// One look at a window: its market found as Predict lists it; its book (pushed, or read); the offers at the rule's price;
-/// matching's status read when there is something to buy and it has not opened; then the take.
 /// The window's watch saved when its look ends — after the order it led to is out, never on its way.
 struct WatchSave<'a> {
     me: &'a Me,
@@ -417,6 +415,8 @@ impl Drop for WatchSave<'_> {
     }
 }
 
+/// One look at a window: its market found as Predict lists it; its book (pushed, or read); the offers at the rule's price;
+/// matching's status read when there is something to buy and it has not opened; then the take.
 pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
     let saver = WatchSave { me, slug, w, due: std::cell::Cell::new(false) };
     let watch_due = &saver.due;

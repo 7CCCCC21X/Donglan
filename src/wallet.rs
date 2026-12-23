@@ -272,7 +272,6 @@ pub fn build_order(
 
 /// The signing key, and the account the orders are made for: the key's own address, or a Predict account it controls.
 pub struct Wallet {
-    pub chain_id: i64,
     pub addresses: Vec<(&'static str, &'static str)>,
     key: SigningKey,
     pub signer: String,
@@ -324,7 +323,6 @@ impl Wallet {
         // (the curve's precomputed tables made now, at the start, not at the first order)
         let _ = key.sign_prehash_recoverable(&[1u8; 32]);
         Ok(Wallet {
-            chain_id,
             addresses: book.to_vec(),
             key,
             signer,

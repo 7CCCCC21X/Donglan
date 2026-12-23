@@ -172,6 +172,7 @@ pub struct BookStream {
     pub conns: Vec<ConnState>,
     pub stopping: Event,
     /// the tests' stand-in for a live connection
+    #[cfg(test)]
     pub fake_alive: Cell<Option<bool>>,
     /// a busy stretch is on or near (the taker's word, each turn): a connection that is down is tried again within HURRY_S, not
     /// after the whole of its backoff
@@ -179,6 +180,7 @@ pub struct BookStream {
     /// the connections' loops that ended by themselves (a panic) and were started again
     pub ended: Cell<u64>,
     /// the tests' stand-in for the wallet's events (wallet_feed)
+    #[cfg(test)]
     pub fake_feed: RefCell<Option<Rc<WalletFeed>>>,
     /// the books written down as they arrive, for looking at a race afterwards (RULE_RECORD); None: not recorded
     pub recorder: RefCell<Option<Rc<crate::record::Recorder>>>,
@@ -229,9 +231,11 @@ impl BookStream {
                 .map(|_| ConnState { backoff: Cell::new(Self::BACKOFF.0), ..Default::default() })
                 .collect(),
             stopping: Event::new(),
+            #[cfg(test)]
             fake_alive: Cell::new(None),
             hurry: Cell::new(false),
             ended: Cell::new(0),
+            #[cfg(test)]
             fake_feed: RefCell::new(None),
             recorder: RefCell::new(None),
         }
@@ -262,6 +266,7 @@ impl BookStream {
     }
 
     pub fn alive(&self) -> bool {
+        #[cfg(test)]
         if let Some(v) = self.fake_alive.get() {
             return v;
         }
@@ -269,6 +274,7 @@ impl BookStream {
     }
 
     pub fn connected(&self) -> bool {
+        #[cfg(test)]
         if let Some(v) = self.fake_alive.get() {
             return v;
         }
@@ -425,13 +431,14 @@ impl BookStream {
         differed
     }
 
-    /// A pushed book: kept (one older than the book in hand dropped, a side left out keeps its own), the taker told when it
-    /// changed.
+    /// take_from(), the tests' connection the first.
+    #[cfg(test)]
     pub fn take(&self, mid: &str, data: &Value) {
         self.take_from(0, mid, data);
     }
 
-    /// A pushed book as connection ``n`` brought it.
+    /// A pushed book as connection ``n`` brought it: kept (one older than the book in hand dropped, a side left out keeps its
+    /// own), the taker told when it changed.
     pub fn take_from(&self, n: usize, mid: &str, data: &Value) {
         if !self.wanted.borrow().contains(mid) || !data.is_object() {
             return;
@@ -645,9 +652,11 @@ impl BookStream {
     /// The events of the wallet's own orders, on a connection of their own for as long as the feed is held (a test's stream:
     /// the feed it was given, else one with nothing behind it — never a connection).
     pub fn wallet_feed(&self, jwt: &str) -> Rc<WalletFeed> {
+        #[cfg(test)]
         if let Some(feed) = self.fake_feed.borrow().clone() {
             return feed;
         }
+        #[cfg(test)]
         if self.fake_alive.get().is_some() {
             return WalletFeed::detached("没有推送连接");
         }

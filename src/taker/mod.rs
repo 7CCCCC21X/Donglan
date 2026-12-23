@@ -30,15 +30,12 @@ use crate::config::{Config, Env, RuleSettings};
 use crate::console::{self, Saved};
 use crate::index::IndexFeed;
 use crate::predict::{Chain, PredictApi};
-use crate::rules::{
-    FINAL_STATES, NEVER_PLACED, PREFIX, Recs, Rule, day_pnl, is_final, mode_name, never_placed, orders as rec_orders, rid,
-    rule_of,
-};
+use crate::rules::{PREFIX, Recs, Rule, day_pnl, is_final, mode_name, never_placed, orders as rec_orders, rid, rule_of};
 use crate::store::Store;
 use crate::stream::BookStream;
 use crate::sync::Event;
 use crate::telegram::Telegram;
-use crate::util::{DAY_MS, Obj, Py, clean_error, day_of, jf, money, mono, now_ms};
+use crate::util::{DAY_MS, Obj, Py, Shared, clean_error, day_of, jf, money, mono, now_ms};
 use crate::wallet::{Wallet, from_wei};
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
@@ -79,14 +76,13 @@ pub const RULE_OFF_WORD: &str = "这条规则现在没开（市场开关关了�
 /// The pre-break premium: Binance's gold mark price over its index in the PREOPEN_MINUTES before CME's daily break (16:55-17:00
 /// New York, 05:55-06:00 Beijing in winter), the median of those minutes' closes — read once the break began (PREOPEN_AFTER_MS
 /// on, again each PREOPEN_RETRY_MS while it fails, to PREOPEN_UNTIL_MS), kept by day (control:preopen, PREOPEN_KEPT days).
-/// XAUUSDT 2026-05-08 … 12-16: under PREOPEN_LOW_BPS (8 mornings) the break's four windows went Up 56% — at PREOPEN_HIGH_BPS
+/// XAUUSDT 2026-05-08 … 12-16: under PREOPEN_LOW_BPS (8 mornings) the break's four windows went Up 56% — at rules::PREOPEN_HIGH_BPS
 /// or more (58) 91%, the first of them 58 times in 58.
 pub const PREOPEN_MINUTES: i64 = 5;
 pub const PREOPEN_AFTER_MS: i64 = 5_000;
 pub const PREOPEN_UNTIL_MS: i64 = 15 * 60_000;
 pub const PREOPEN_RETRY_MS: i64 = 30_000;
 pub const PREOPEN_LOW_BPS: f64 = crate::rules::PREOPEN_LOW_BPS;
-pub const PREOPEN_HIGH_BPS: f64 = crate::rules::PREOPEN_HIGH_BPS;
 pub const PREOPEN_KEPT: usize = 90;
 
 /// 黄金休市跌后买跌 (a momentum rule): its seconds around the start — from HEDGE_FROM_MS before it (to STOP_MS before it), and
@@ -299,7 +295,6 @@ pub fn mode_rank(mode: &str) -> i32 {
 /// A window the taker follows (the Python version's ``w`` dict): one object a window, shared by the steps that look at it.
 #[derive(Default)]
 pub struct Win {
-    pub id: u64,
     pub rule: &'static str,
     pub start: i64,
     pub market: Option<Obj>,
@@ -407,7 +402,7 @@ pub struct Taker {
     pub clock: Option<Rc<Cell<i64>>>,
     pub env_mode: String,
     pub base_env: Env,
-    pub settings: RuleSettings,
+    pub settings: Shared<RuleSettings>,
     pub loss_cap: f64,
     pub saved_settings: Saved,
     pub settings_dropped: Vec<String>,
@@ -491,7 +486,7 @@ pub struct Taker {
     /// hash -> slug while its request is out
     pub sending: HashMap<String, String>,
     /// ...and the settings its look decided it under
-    pub decided: HashMap<String, RuleSettings>,
+    pub decided: HashMap<String, Shared<RuleSettings>>,
     pub signed: Signed,
     pub presigned: u64,
     pub presign_hits: u64,
@@ -530,7 +525,6 @@ pub struct Taker {
     /// the US stock rule's last batches (stock.rs: control:stock) and its reads on their way
     pub stock_log: VecDeque<Obj>,
     pub stock_tasks: Vec<JoinHandle<()>>,
-    pub next_win: u64,
     /// how long an order with no journal line waits for its record to reach the disk (s)
     pub flush_wait_s: f64,
     /// the pause between the order test's looks for an order whose answer was lost (s)
@@ -700,7 +694,7 @@ impl Taker {
             clock,
             env_mode,
             base_env,
-            settings,
+            settings: settings.into(),
             loss_cap,
             saved_settings,
             settings_dropped,
@@ -796,7 +790,6 @@ impl Taker {
             preopen_tried: 0,
             stock_log,
             stock_tasks: vec![],
-            next_win: 0,
             flush_wait_s: 10.0,
             lookup_s: control::TEST_LOOKUP_S,
             feed_wait_s: trial::TRIAL_FEED_WAIT_S,
@@ -1124,7 +1117,8 @@ impl Taker {
         self.running && !self.stop.is_set()
     }
 
-    pub fn configure(&mut self, settings: RuleSettings) {
+    pub fn configure(&mut self, settings: impl Into<Shared<RuleSettings>>) {
+        let settings = settings.into();
         if (&settings.cme_early.days, &settings.cme_closed.days) != (&self.settings.cme_early.days, &self.settings.cme_closed.days) {
             crate::clock::configure(Some(settings.cme_early.days.clone()), Some(settings.cme_closed.days.clone()));
             self.cal_last = crate::clock::calendar().last_day();
@@ -1244,8 +1238,7 @@ impl Taker {
     }
 
     pub fn new_win(&mut self, rule: &'static str, start: i64) -> W {
-        self.next_win += 1;
-        Rc::new(RefCell::new(Win { id: self.next_win, rule, start, ..Default::default() }))
+        Rc::new(RefCell::new(Win { rule, start, ..Default::default() }))
     }
 
     // -- the gates --
@@ -1269,9 +1262,8 @@ impl Taker {
     }
 
     /// The day's loss stop, once reached, holds for the rest of the (Beijing) day: a profit settled afterwards does not lift
-    /// it — /resume does (another cap from the P&L then), and the next day. Latched and saved here: where the P&L or the
-    /// floor changes (a settlement, a saved setting) and at every turn.
-    /// True when it is reached now (latched here).
+    /// it — /resume does (another cap from the P&L then), and the next day. Latched and saved here, where the P&L or the floor
+    /// changes (a settlement, a saved setting) and at every turn: true when that is now.
     pub fn hold_loss_stop(&mut self) -> bool {
         let Some(floor) = self.loss_floor() else { return false };
         let today = day_of(self.now());
@@ -1615,20 +1607,4 @@ pub fn push_order(rec: &mut Obj, order: Obj) {
 pub fn clean(error: &crate::util::RemoteError) -> String {
     let text = clean_error(error);
     if text.is_empty() { "RemoteError".into() } else { text }
-}
-
-pub fn mono_now() -> f64 {
-    mono()
-}
-
-pub fn opt_f(x: Option<f64>) -> Value {
-    x.map(jf).unwrap_or(Value::Null)
-}
-
-pub fn final_states() -> &'static [&'static str] {
-    &FINAL_STATES
-}
-
-pub fn never_placed_states() -> &'static [&'static str] {
-    &NEVER_PLACED
 }

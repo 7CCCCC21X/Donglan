@@ -9,7 +9,7 @@
 use crate::cards::{CL, STOCKS, WindowCard, XAU};
 use crate::clock::{et_parts, market_shuts};
 use crate::config::RuleSettings;
-use crate::util::{DAY_MS, DUST, Obj, Py, bj, bj_clock, g, jf, jopt_f, jopt_i, median, round_to};
+use crate::util::{DUST, Obj, Py, bj, bj_clock, g, jf, jopt_f, jopt_i, median, round_to};
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -776,10 +776,6 @@ fn mid(xs: Vec<f64>) -> Value {
     jopt_f(median(&mut xs))
 }
 
-/// What the watches of a rule's windows saw since ``since_ms``.
-/// What the watches of a rule's windows saw since ``since_ms``. "offered" counts the windows that had an offer at the price in
-/// force when each was watched (its range: "cents_lo" … "cents_hi"); "best_in", those whose lowest offer seen was at or under
-/// ``cents_now`` — the price set now (0: not counted) — so a price changed since is judged on what was there.
 /// The pre-break premium's marks (taker::PREOPEN_*): under the first, the break's windows were a coin's toss (Up 56%, 8
 /// mornings since 2026-05); at the second or more, Up 91% (58 mornings), the first window every time.
 pub const PREOPEN_LOW_BPS: f64 = 3.0;
@@ -836,6 +832,9 @@ pub fn form_text(f: &Obj) -> String {
     )
 }
 
+/// What the watches of a rule's windows saw since ``since_ms``. "offered" counts the windows that had an offer at the price in
+/// force when each was watched (its range: "cents_lo" … "cents_hi"); "best_in", those whose lowest offer seen was at or under
+/// ``cents_now`` — the price set now (0: not counted) — so a price changed since is judged on what was there.
 pub fn watch_stats(recs: &Recs, rule: &str, mode: &str, since_ms: i64, cents_now: i64) -> Obj {
     let pairs: Vec<(&Obj, &Obj)> = recs
         .values()
@@ -1504,10 +1503,6 @@ pub fn course_speed(recs: &Recs, since_ms: i64) -> Option<Obj> {
     let best = *took.iter().min().unwrap_or(&0);
     let n = took.len();
     Some(crate::obj! {"orders" => n, "own" => mid_i(took), "best" => best})
-}
-
-pub fn since_days(now_ms: i64, days: i64) -> i64 {
-    now_ms - days * DAY_MS
 }
 
 #[cfg(test)]

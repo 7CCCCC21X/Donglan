@@ -226,6 +226,7 @@ impl Store {
         Ok(store)
     }
 
+    #[cfg(test)]
     pub fn memory() -> Store {
         Store::open(":memory:").expect("an in-memory store always opens")
     }
@@ -235,6 +236,7 @@ impl Store {
     }
 
     /// The tests' stand-in for a disk that refuses the writes.
+    #[cfg(test)]
     pub fn fail_for_test(&self, text: &str) {
         *held(&self.shared.error) = text.to_string();
     }

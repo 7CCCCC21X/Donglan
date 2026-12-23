@@ -43,6 +43,9 @@ const TIDY_EVERY_S: u64 = 3600;
 const IDLE_CLOSE_S: u64 = 600;
 /// How often the writer looks for lines to write (ms).
 const WAKE_MS: u64 = 20;
+/// ...and with nothing handed over for IDLE_AFTER, every this many ms: outside the races hours go by without a line
+const WAKE_IDLE_MS: u64 = 250;
+const IDLE_AFTER: Duration = Duration::from_secs(5);
 
 enum Msg {
     /// a file's name, the line to write onto its end
@@ -293,11 +296,13 @@ fn write_line(dir: &Path, open: &mut HashMap<String, Open>, name: String, line: 
 fn writer(dir: PathBuf, rx: Receiver<Msg>, keep_days: i64, cap_bytes: u64, shared: Arc<Shared>) {
     let mut open: HashMap<String, Open> = HashMap::new();
     let mut tidied = Instant::now();
+    let mut handed = Instant::now();
     tidy(&dir, keep_days, cap_bytes, &[]);
     loop {
         // (it looks every WAKE_MS and is never woken by a line: handing one over is no call into the kernel for the taker's
         // thread)
-        std::thread::sleep(Duration::from_millis(WAKE_MS));
+        let nap = if handed.elapsed() < IDLE_AFTER { WAKE_MS } else { WAKE_IDLE_MS };
+        std::thread::sleep(Duration::from_millis(nap));
         let mut waiting: Vec<Sender<()>> = vec![];
         let mut batch: Vec<Msg> = vec![];
         let gone = loop {
@@ -307,6 +312,9 @@ fn writer(dir: PathBuf, rx: Receiver<Msg>, keep_days: i64, cap_bytes: u64, share
                 Err(TryRecvError::Disconnected) => break true,
             }
         };
+        if !batch.is_empty() {
+            handed = Instant::now();
+        }
         shared.waiting.fetch_sub(batch.iter().filter(|m| !matches!(m, Msg::Flush(_))).count(), Ordering::Relaxed);
         for m in batch {
             let (name, line) = match m {

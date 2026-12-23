@@ -702,10 +702,6 @@ impl Http {
         rows.last().map(|(_, last)| mono() - last)
     }
 
-    pub fn pooled(&self, host: &str) -> usize {
-        self.pool.borrow().iter().filter(|(k, _)| k.0 == host).map(|(_, v)| v.len()).sum()
-    }
-
     pub fn net_of(&self, host: &str) -> Net {
         self.net.borrow().get(host).cloned().unwrap_or_default()
     }

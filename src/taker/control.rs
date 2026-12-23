@@ -1906,7 +1906,6 @@ impl Taker {
         out
     }
 
-    /// The control page's view of now.
     /// The last 30 days' order timing (rules::speed_stats) for the console, /status and /status.json: worked out again
     /// SPEED_HELD_MS after the last time at the soonest, and never in the race's seconds — the one held then (the console asks
     /// every 3 s while it is open: each time, 90 days of records looked through, the loop held up for milliseconds).
@@ -1921,6 +1920,7 @@ impl Taker {
         stats
     }
 
+    /// The control page's view of now.
     pub fn state(&self) -> Value {
         let now = self.now();
         let s = &self.settings;

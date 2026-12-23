@@ -327,7 +327,7 @@ impl Taker {
         }
     }
 
-    /// The wallet's events come since the last turn: each pre-sent order's fate as Predict tells it (presend_event). The
+    /// The wallet's events come since the last turn: each pre-sent order's fate as Predict tells it (presend_fate). The
     /// orders it can no longer tell (gone from their records, or done) let go of.
     fn take_events(&mut self, now: i64) {
         if let Some(feed) = self.presend_feed.clone() {
@@ -354,12 +354,9 @@ impl Taker {
     /// for anything but nothing on offer, the window's pre-sending over too (its next would be refused the same way). Events
     /// of other orders (a matched one's among them: it waits for none more), and the other events of these, are left to the
     /// reads.
-    pub fn presend_event(&mut self, data: &Value, now: i64) {
-        self.presend_fate(data, now_ms(), now);
-    }
-
-    /// presend_event(), the event come at ``arrived`` (wall ms): its window's recording keeps the fate at that moment —
-    /// "matched" (the shares Predict plans to fill), "gone" (not taken: why) —, for the replay to say how long each took.
+    ///
+    /// The event came at ``arrived`` (wall ms): its window's recording keeps the fate at that moment — "matched" (the shares
+    /// Predict plans to fill), "gone" (not taken: why) —, for the replay to say how long each took.
     pub fn presend_fate(&mut self, data: &Value, arrived: i64, now: i64) {
         let hash = data.s("orderHash").to_lowercase();
         let planned =

@@ -8,30 +8,33 @@
 //!             order endpoint answers this region (an empty order body: refused as invalid, never placed)
 //!   plan      no network: the rules' windows of the next two days in Beijing and New York time
 //!   settings  no network: the settings file's values that are not the ones in force, and its names the service does not know
-pub mod cards;
-pub mod clock;
-pub mod config;
-pub mod console;
-pub mod http;
-pub mod index;
+// (one thread, its state in RefCells: a borrow held while something is waited for would stop the service at the next one's — an
+// error to clippy, which GitHub runs on every push; the tests hold theirs where nothing else runs)
+#![cfg_attr(not(test), deny(clippy::await_holding_refcell_ref))]
+mod cards;
+mod clock;
+mod config;
+mod console;
+mod http;
+mod index;
 mod parity;
-pub mod peers;
-pub mod predict;
-pub mod record;
-pub mod replay;
-pub mod review;
-pub mod rules;
-pub mod server;
-pub mod store;
-pub mod stream;
-pub mod sync;
-pub mod taker;
-pub mod telegram;
+mod peers;
+mod predict;
+mod record;
+mod replay;
+mod review;
+mod rules;
+mod server;
+mod store;
+mod stream;
+mod sync;
+mod taker;
+mod telegram;
 #[cfg(test)]
 mod tests;
-pub mod util;
-pub mod wallet;
-pub mod ws;
+mod util;
+mod wallet;
+mod ws;
 
 use config::{Config, Env, load_env_file};
 use std::cell::RefCell;
