@@ -196,6 +196,15 @@ async fn addresses(host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)>
     Ok((addrs, true))
 }
 
+/// A connection to host:port not made in its time: the address that kept it waiting tried last from now on, and new ones asked
+/// for beside the next connection — which would else wait on the same one again.
+fn waited_in_vain(host: &str, port: u16) {
+    if let Some(k) = known().get_mut(&(host.to_string(), port)) {
+        k.addrs.rotate_left(1);
+        k.at = k.at.min(mono() - DNS_FRESH_S - 1.0);
+    }
+}
+
 /// A TCP (+ TLS) connection to host:port, TCP_NODELAY set; and how long the handshakes took (ms).
 pub async fn connect(https: bool, host: &str, port: u16, timeout: Duration, tls: &TlsConnector) -> io::Result<(Stream, f64)> {
     let began = mono();
@@ -208,7 +217,10 @@ pub async fn connect(https: bool, host: &str, port: u16, timeout: Duration, tls:
         }
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
+    .map_err(|_| {
+        waited_in_vain(host, port);
+        io::Error::new(io::ErrorKind::TimedOut, "timed out")
+    })??;
     tcp.set_nodelay(true)?;
     if !https {
         return Ok((Stream::Plain(tcp), (mono() - began) * 1000.0));
@@ -413,8 +425,8 @@ pub fn remote_error(host: &str, code: u16, retry_after: &str, raw: &[u8]) -> Rem
         }
         t
     } else {
-        if host.contains("binance") && (code == 418 || code == 429) {
-            retry = retry.max(if code == 418 { 120 } else { 30 });
+        if host.contains("binance") && code == 418 {
+            retry = retry.max(120); // (a ban; a 429's wait is what the answer says, 0 when it says none: IndexFeed::read's to judge)
         }
         hint(code).map(str::to_string).unwrap_or(if description.is_empty() {
             "接口请求失败".to_string()
@@ -1309,6 +1321,23 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
             let fresh = Http::new();
             assert_eq!(fresh.request(&url, Some(b"2"), 5.0, &[]).await.unwrap(), b"POST2");
             assert!(held().is_some_and(|(addrs, _, _)| addrs.contains(&good)));
+            // one that lets a connection wait, and says nothing (its queue is full): tried last from then on, new ones asked for
+            // at the next
+            let full = tokio::net::TcpSocket::new_v4().unwrap();
+            full.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let full = full.listen(1).unwrap();
+            let deaf = full.local_addr().unwrap();
+            let mut waiting = vec![];
+            while let Ok(Ok(one)) = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(deaf)).await {
+                waiting.push(one);
+                assert!(waiting.len() < 100, "a queue without an end");
+            }
+            put(vec![deaf, good], 1.0);
+            let https = TlsConnector::from(tls_config());
+            let late = connect(false, "localhost", port, Duration::from_millis(200), &https).await;
+            assert_eq!(late.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+            assert!(held().is_some_and(|(addrs, age, _)| addrs == [good, deaf] && age > DNS_FRESH_S), "{:?}", held());
+            assert!(connect(false, "localhost", port, Duration::from_secs(5), &https).await.is_ok());
         });
     }
 
@@ -1523,8 +1552,9 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
         assert_eq!(remote_error("api.predict.fun", 400, "", br#"{"error":{"message":"x"}}"#).code, "");
         let e = remote_error("api.predict.fun", 403, "", b"");
         assert!(e.msg.starts_with("HTTP 403: 访问被拒绝；请核对权限与服务地区（Predict 不向受限地区开放交易"));
-        let e = remote_error("fapi.binance.com", 429, "", b"");
-        assert_eq!(e.retry_after, 30);
+        // (Binance's: a limit's wait as its answer has it, none of ours put in its place; a ban's two minutes at the least)
+        let wait = |code: u16, header: &str| remote_error("fapi.binance.com", code, header, b"").retry_after;
+        assert_eq!((wait(429, ""), wait(429, "7"), wait(418, ""), wait(418, "600")), (0, 7, 120, 600));
         let e = remote_error(
             "api.telegram.org",
             429,

@@ -151,6 +151,12 @@ fn asks_first(command: &str, args: &str) -> Option<&'static str> {
     }
 }
 
+/// A command that only stops: run however late it comes — what was to stop while Telegram or the service could not be reached is
+/// still to stop, and one too many costs a /resume. (The others, late, are told and not run.)
+fn only_stops(command: &str, args: &str) -> bool {
+    command == "/pause" || (command == "/mode" && matches!(args.trim().to_lowercase().as_str(), "off" | "paper"))
+}
+
 fn button_command(cmd: &str) -> bool {
     matches!(cmd, "/status" | "/check" | "/speed" | "/replay" | "/pause" | "/mode off" | "/mode paper") || needs_yes(cmd)
 }
@@ -750,23 +756,40 @@ impl Telegram {
     }
 
     /// The admin's taps on buttons while the service took none in (stopped, Telegram out of reach): not run — what the button
-    /// showed may no longer hold, and a tap that did nothing was often made again —, told once.
+    /// showed may no longer hold, and a tap that did nothing was often made again —, told once. But for those that only stop:
+    /// the last of each is run, and told (the taps before it are the same wish).
     fn late_taps(self: &Rc<Self>, late: &[&Value]) {
+        let own = |q: &&Value| self.admin != 0 && q.get("from").map(|f| f.i("id")).unwrap_or(0) == self.admin;
+        let taps: Vec<&Value> = late.iter().filter_map(|u| u.get("callback_query")).filter(own).collect();
+        let stop = |q: &Value| {
+            let data = q.s("data");
+            let (command, args) = data.strip_prefix("c:")?.split_once(' ').unwrap_or((&data[2..], ""));
+            only_stops(command, args).then(|| (command.to_string(), args.to_string()))
+        };
+        let stops: Vec<Option<(String, String)>> = taps.iter().map(|q| stop(q)).collect();
         let mut told = false;
-        for query in late.iter().filter_map(|u| u.get("callback_query")) {
-            if self.admin == 0 || query.get("from").map(|f| f.i("id")).unwrap_or(0) != self.admin {
+        for (i, query) in taps.iter().enumerate() {
+            let (me, id) = (self.clone(), query.s("id"));
+            let msg = query.get("message").cloned().unwrap_or_default();
+            let chat = msg.get("chat").and_then(|c| c.get("id")).and_then(Value::as_i64).unwrap_or(self.admin);
+            let chat = (chat, msg.i("message_thread_id"));
+            if let Some((command, args)) = &stops[i] {
+                if stops[i + 1..].iter().flatten().any(|(later, _)| later == command) {
+                    spawn(async move { me.answer_button(&id, "").await });
+                    continue;
+                }
+                let name = format!("{command} {args}");
+                self.reply(
+                    &format!("服务没在收消息时（重启、断网）点的 {} 现在照做：停下来的命令多晚都算", name.trim()),
+                    chat,
+                );
+                self.on_button(query);
                 continue;
             }
-            let (me, id) = (self.clone(), query.s("id"));
             spawn(async move { me.answer_button(&id, "服务刚才没在收消息，这一下没有执行：还要的话再点一次").await });
             if !told {
                 told = true;
-                let msg = query.get("message").cloned().unwrap_or_default();
-                let chat = msg.get("chat").and_then(|c| c.get("id")).and_then(Value::as_i64).unwrap_or(self.admin);
-                self.reply(
-                    "服务没在收消息时（重启、断网）点的按钮没有执行：还要的话再点一次",
-                    (chat, msg.i("message_thread_id")),
-                );
+                self.reply("服务没在收消息时（重启、断网）点的按钮没有执行：还要的话再点一次", chat);
             }
         }
     }
@@ -799,11 +822,16 @@ impl Telegram {
         }
         let command = command.to_lowercase();
         let date = msg.i("date");
-        if date > 0 && date < self.started_s.get() {
+        let admin = self.admin != 0 && user == self.admin;
+        let age = (crate::util::now_ms() / 1000 - date).max(0);
+        let before = date > 0 && date < self.started_s.get();
+        let late = before || (date > 0 && age > LATE_S);
+        let stops = admin && only_stops(&command, args); // (run however late)
+        if before && !stops {
             // (sent before this process began: while the service was down, or the last before a restart — run at once then,
             // or not at all; told to the admin, who sends it again if still wanted)
             crate::info!("Telegram：用户 {user} 在服务启动前发的 {command} 不执行");
-            if self.admin != 0 && user == self.admin {
+            if admin {
                 self.reply(
                     &format!("服务启动前发的 {command} 没有执行（重启后不补做之前的命令）：还要的话再发一次"),
                     (chat, thread),
@@ -811,9 +839,7 @@ impl Telegram {
             }
             return;
         }
-        let admin = self.admin != 0 && user == self.admin;
-        let age = crate::util::now_ms() / 1000 - date;
-        if admin && date > 0 && age > LATE_S {
+        if admin && late && !stops {
             // (Telegram out of reach for a while: what was wanted then may not be now)
             crate::info!("Telegram：{age} 秒前发的 {command} 现在才收到，不执行");
             self.reply(&format!("{command} 是 {} 发的、现在才收到，没有执行：还要的话再发一次", ago(age)), (chat, thread));
@@ -862,6 +888,9 @@ impl Telegram {
         // each command in a task of its own: a self-check of a few seconds holds no other command (nor the polling) up
         let me = self.clone();
         let args = args.trim().to_string();
+        if late {
+            self.reply(&format!("{command} 是 {} 发的、现在才收到：停下来的命令多晚都照做", ago(age)), (chat, thread));
+        }
         spawn(async move {
             let first = under_way(&command, &args);
             if !first.is_empty() {

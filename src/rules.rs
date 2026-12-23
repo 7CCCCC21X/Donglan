@@ -714,36 +714,6 @@ pub fn claims(rec: &Obj) -> f64 {
     open_orders(rec).iter().map(|o| (o.f("shares") - o.f("filled")).max(0.0)).sum()
 }
 
-/// What the orders placed on a Beijing day cost in USDT, the mode's own records: the fills at their price, and the whole of an
-/// order whose word is not final at its limit (RULE_MAX_DAY_USD).
-pub fn spent_on<'a>(recs: impl IntoIterator<Item = &'a Obj>, day: &str, mode: &str) -> f64 {
-    let day = crate::util::day_span(day);
-    let mut total = 0.0;
-    for rec in recs {
-        if rec.sv("mode") != mode {
-            continue;
-        }
-        for o in orders(rec) {
-            // (an order over that bought nothing — most pre-sent ones — spent nothing)
-            let over = is_final(o.state());
-            if (over && o.f("filled") <= 0.0) || !day.contains(&o.i("at")) {
-                continue;
-            }
-            if over {
-                total += o.f("filled") * order_avg(o);
-            } else {
-                total += o.f("shares") * o.f("limit");
-            }
-        }
-    }
-    total
-}
-
-/// The real records' P&L settled on a Beijing day (RULE_MAX_DAILY_LOSS_USD).
-pub fn day_pnl(recs: &Recs, day: &str) -> f64 {
-    recs.values().filter(|r| r.s("mode") == "on" && r.s("settled_day") == day).map(|r| r.f("pnl")).sum()
-}
-
 /// The real records' money not yet settled: fills unsettled at their cost, orders not final at their limit.
 pub fn open_cost<'a>(recs: impl IntoIterator<Item = &'a Obj>) -> f64 {
     let mut total = 0.0;

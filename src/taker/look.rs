@@ -699,7 +699,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 let got = t.stream.held(&mid);
                 if let Some(got) = got.filter(|g| t.stream.alive() || asked - g.2 <= FAST_STALE_S) {
                     pushed = Some((got.0, got.1));
-                } else if asked - b.rest_at.unwrap_or(-1e9) < FAST_STALE_S {
+                } else if !rule.stock() && asked - b.rest_at.unwrap_or(-1e9) < FAST_STALE_S {
+                    // (a US stock window has this one look only: it reads its book itself, whoever tried a moment ago)
                     b.word = "每秒检查：等盘口（推送还没送到，REST 轮流读取中）".into();
                     return Ok(());
                 } else {

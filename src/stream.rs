@@ -100,11 +100,21 @@ const AHEAD_MS: i64 = 1_000;
 
 pub type OnChange = Rc<dyn Fn(&str) -> bool>;
 
+/// A request of a connection's not answered yet.
+struct Asked {
+    method: &'static str,
+    mid: String,
+    /// when (monotonic)
+    at: f64,
+    /// how many for the same subscription went unanswered before it, one after another
+    lost: u32,
+}
+
 #[derive(Default)]
 pub struct ConnState {
     pub subscribed: RefCell<BTreeSet<String>>,
-    /// request id -> what was asked, its market, when (monotonic): the requests not answered yet
-    pending: RefCell<HashMap<i64, (&'static str, String, f64)>>,
+    /// request id -> what was asked: the requests not answered yet
+    pending: RefCell<HashMap<i64, Asked>>,
     request_id: Cell<i64>,
     /// the requests answered on the connection as it is
     answered: Cell<u64>,
@@ -200,6 +210,10 @@ impl BookStream {
     /// A subscription neither answered nor followed by a book of its market within this long (s) is lost: asked for again — on
     /// a connection that has answered nothing at all, by opening it anew.
     pub const ANSWER_S: f64 = 5.0;
+    /// One asked for again and again in vain: twice as long each time, up to this (s) — with a busy stretch on or near, up to
+    /// ASK_HURRY_S.
+    pub const ASK_MOST_S: f64 = 60.0;
+    pub const ASK_HURRY_S: f64 = 10.0;
     /// The clocks told apart (clock_off) on this many pushed books at the least, of the last CLOCK_WITHIN_S seconds.
     pub const CLOCK_FEW: usize = 10;
     pub const CLOCK_WITHIN_S: f64 = 600.0;
@@ -782,12 +796,13 @@ impl BookStream {
         let wanted = self.wanted.borrow().clone();
         let add: Vec<String> = wanted.difference(&c.subscribed.borrow()).cloned().collect();
         for mid in add {
-            self.request(n, ws, "subscribe", &mid).await?;
+            self.request(n, ws, "subscribe", &mid, 0).await?;
             c.subscribed.borrow_mut().insert(mid);
         }
         let drop: Vec<String> = c.subscribed.borrow().difference(&wanted).cloned().collect();
         for mid in drop {
-            self.request(n, ws, "unsubscribe", &mid).await?;
+            c.pending.borrow_mut().retain(|_, p| p.mid != mid); // (a subscription still unanswered: not to be asked for again)
+            self.request(n, ws, "unsubscribe", &mid, 0).await?;
             c.subscribed.borrow_mut().remove(&mid);
             self.forget(&mid);
         }
@@ -801,29 +816,33 @@ impl BookStream {
         if pending.is_empty() || !self.answers.get() {
             return None;
         }
-        let oldest = pending.iter().filter(|(_, p)| p.0 == "subscribe").min_by(|a, b| a.1.2.total_cmp(&b.1.2));
-        oldest.map(|(id, p)| (p.2 + self.answer_s.get(), *id))
+        let most = if self.hurry.get() { Self::ASK_HURRY_S } else { Self::ASK_MOST_S };
+        let due = |p: &Asked| p.at + (self.answer_s.get() * f64::from(1u32 << p.lost.min(8))).min(most.max(self.answer_s.get()));
+        pending.iter().filter(|(_, p)| p.method == "subscribe").map(|(id, p)| (due(p), *id)).min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// The subscription of request ``id`` lost (unanswered): Err on a connection that has answered nothing — it is deaf, and
     /// serves no market: opened anew —; else asked for again, taken off first in case it does stand (a second one of a
-    /// market may be refused). The other markets of the connection are not disturbed.
+    /// market may be refused), its answer given twice as long each time (at most ASK_MOST_S). The other markets of the
+    /// connection are not disturbed.
     async fn ask_again(&self, n: usize, ws: &mut Ws, id: i64) -> Result<(), String> {
         let c = &self.conns[n];
-        let Some((_, mid, _)) = c.pending.borrow_mut().remove(&id) else { return Ok(()) };
+        let Some(Asked { mid, lost, at, .. }) = c.pending.borrow_mut().remove(&id) else { return Ok(()) };
         if c.answered.get() == 0 {
             return Err(format!("订阅 {} 秒没有应答", crate::util::g(self.answer_s.get())));
         }
-        crate::warn!("Predict 推送连接 {n}：市场 {mid} 的订阅 {} 秒没有应答，重新订阅", crate::util::g(self.answer_s.get()));
-        self.request(n, ws, "unsubscribe", &mid).await?;
-        self.request(n, ws, "subscribe", &mid).await
+        crate::warn!("Predict 推送连接 {n}：市场 {mid} 的订阅 {:.0} 秒没有应答，重新订阅（第 {} 次）", mono() - at, lost + 1);
+        c.pending.borrow_mut().retain(|_, p| p.mid != mid); // (its earlier requests' answers: nothing to wait for any more)
+        self.request(n, ws, "unsubscribe", &mid, 0).await?;
+        self.request(n, ws, "subscribe", &mid, lost + 1).await
     }
 
-    async fn request(&self, n: usize, ws: &mut Ws, method: &'static str, mid: &str) -> Result<(), String> {
+    /// ``lost``: how many requests for the same subscription, one after another, went unanswered before this one.
+    async fn request(&self, n: usize, ws: &mut Ws, method: &'static str, mid: &str, lost: u32) -> Result<(), String> {
         let c = &self.conns[n];
         let id = c.request_id.get() + 1;
         c.request_id.set(id);
-        c.pending.borrow_mut().insert(id, (method, mid.to_string(), mono()));
+        c.pending.borrow_mut().insert(id, Asked { method, mid: mid.to_string(), at: mono(), lost });
         let text = json!({"method": method, "requestId": id, "params": [format!("{TOPIC}{mid}")]}).to_string();
         ws.send_text(&text).await.map_err(|e| clean_error(&e))
     }
@@ -944,7 +963,7 @@ impl BookStream {
                     let subscribed = c.subscribed.borrow().contains(mid);
                     if !c.pending.borrow().is_empty() {
                         // (its books come: the subscription stands, whatever became of its answer)
-                        c.pending.borrow_mut().retain(|_, p| p.0 != "subscribe" || p.1 != mid);
+                        c.pending.borrow_mut().retain(|_, p| p.method != "subscribe" || p.mid != mid);
                     }
                     if subscribed {
                         self.take_from(n, mid, obj.get("data").unwrap_or(&Value::Null));
@@ -966,7 +985,7 @@ impl BookStream {
                     self.answers.set(true);
                     c.answered.set(c.answered.get() + 1);
                     let found = c.pending.borrow_mut().remove(&id);
-                    if let Some((method, mid, _)) = found {
+                    if let Some(Asked { method, mid, .. }) = found {
                         let success = obj.get("success");
                         let failed = matches!(success, Some(Value::Bool(false)))
                             || (matches!(success, None | Some(Value::Null))
@@ -1364,6 +1383,21 @@ mod tests {
             assert_eq!(s.conns[0].connects.get(), 2, "{:?} after {:.2} s", heard.borrow(), mono() - began);
             assert!(!heard.borrow().iter().any(|h| h.1 == "unsubscribe"));
             assert_eq!(*s.conns[0].error.borrow(), "订阅 0.2 秒没有应答");
+            s.stop();
+            task.await.unwrap();
+            // one market never answered on a connection that answers the others: asked for less and less often — and not at all
+            // once it is wanted no more
+            let (port, heard) = serve(|_, _, mid| mid == "m1").await;
+            let (s, task) = watch(port);
+            let asks = || heard.borrow().iter().filter(|h| h.1 == "subscribe" && h.2 == "m2").count();
+            crate::sync::sleep(2.5).await;
+            assert_eq!(asks(), 4, "{:?}", heard.borrow()); // (at 0, 0.2, 0.6 and 1.4 s; the next at 3.0)
+            assert_eq!(s.conns[0].connects.get(), 1);
+            assert!(s.conns[0].pending.borrow().len() <= 2, "requests of the past still waited for");
+            s.want(&BTreeSet::from(["m1".to_string()]));
+            assert!(within(2.0, || heard.borrow().last().is_some_and(|h| h.1 == "unsubscribe" && h.2 == "m2")).await);
+            crate::sync::sleep(1.0).await;
+            assert_eq!(asks(), 4, "asked for a market nobody wants: {:?}", heard.borrow());
             s.stop();
             task.await.unwrap();
             // no request ever answered: nothing to measure a lost one by — left as it is

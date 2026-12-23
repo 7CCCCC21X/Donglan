@@ -360,7 +360,6 @@ fn the_status_begins_with_whether_it_buys_the_day_s_money_and_what_is_wrong() {
             for (key, rec) in [("a:on", lost), ("b:on", out)] {
                 t.recs.insert(key.into(), rec.as_object().cloned().unwrap());
             }
-            t.pnl_epoch += 1;
             t.note("读盘口失败");
         }
         let said = lines(&r);

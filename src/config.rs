@@ -932,8 +932,9 @@ impl Config {
             (true, false) => (plain, "settings"),
             (false, false) if kept.eq_ignore_ascii_case(&plain) => (kept, "both"),
             _ => {
-                return Err("设置文件里的 PREDICT_PRIVATE_KEY 和加密保存的私钥不是同一把：要换成设置文件里这把，运行 \
-                            bash deploy/gcp/rt.sh edit 存一次（会把它收进加密保存）；不换就删掉设置文件里那一行"
+                // (the one way to another key: checked on chain before it is kept — the file's line goes either way)
+                return Err("设置文件里的 PREDICT_PRIVATE_KEY 和加密保存的私钥不是同一把：把设置文件里那一行删掉。要换私钥，\
+                            运行 bash deploy/gcp/rt.sh key 再粘贴新的（核对过才换，照样加密保存）"
                     .into());
             }
         };
@@ -1234,7 +1235,8 @@ mod key_tests {
         assert_eq!((c.private_key.as_str(), c.key_kept), (a.as_str(), "both"));
         // two different keys: refused, whichever way round
         let other = "1".repeat(64);
-        assert!(load(&[("PREDICT_PRIVATE_KEY", &other)], true, A).unwrap_err().contains("不是同一把"));
+        let said = load(&[("PREDICT_PRIVATE_KEY", &other)], true, A).unwrap_err();
+        assert!(said.contains("不是同一把") && said.contains("rt.sh key") && !said.contains(&other), "{said}");
         assert!(load(&[("PREDICT_PRIVATE_KEY", A)], true, &other).unwrap_err().contains("不是同一把"));
         // a kept "key" that is none: refused, and said to be the kept one
         assert!(load(&[], true, "0x12").unwrap_err().contains("加密保存的私钥"));

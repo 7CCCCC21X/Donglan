@@ -399,6 +399,19 @@ impl Taker {
                 }
                 _ => "｜没设日亏损停机线".to_string(),
             };
+            let (stuck, usd) = self.stuck();
+            if !stuck.is_empty() {
+                let name = |key: &String| self.recs.get(key).map(|r| r.s("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| key.clone());
+                let names: Vec<String> = stuck.iter().take(3).map(name).collect();
+                money_line += &format!(
+                    "｜⚠️ {} 场一直没结算（{}{}），成本 ${}{}：到 Predict 网站核对过，发 /resume 就不再算进来",
+                    stuck.len(),
+                    names.join("、"),
+                    if stuck.len() > names.len() { "…" } else { "" },
+                    comma(usd, 2),
+                    if self.loss_cap != 0.0 { "，每天都占着停机额度" } else { "" }
+                );
+            }
         }
         // (what stops every order is the first line's already)
         let told = |name: &str| match name {
@@ -477,9 +490,9 @@ impl Taker {
             head += &format!(
                 "｜日亏损停机线 {}（今天已结算 {}{}{}）",
                 money(floor),
-                money(day_pnl(recs, &today)),
+                money(self.today_pnl()),
                 if open > 0.0 {
-                    format!("，没结算的 ${}，全亏的话 {}", comma(open, 2), money(day_pnl(recs, &today) - open))
+                    format!("，没结算的 ${}，全亏的话 {}", comma(open, 2), money(self.today_pnl() - open))
                 } else {
                     String::new()
                 },

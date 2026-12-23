@@ -92,7 +92,7 @@ fn resume(me: &Me) -> String {
         }
         let floor = t.loss_floor();
         let today = day_of(t.now());
-        let pnl = day_pnl(&t.recs, &today);
+        let pnl = t.today_pnl();
         let held = t.loss_stop.s("day") == today;
         if held {
             t.loss_stop = Obj::new();
@@ -112,6 +112,17 @@ fn resume(me: &Me) -> String {
                     g(t.loss_cap)
                 ));
             }
+        }
+        // (told of by an alarm and in /status: windows that will not settle, looked at by now)
+        let (stuck, usd) = t.stuck();
+        for key in &stuck {
+            if let Some(rec) = t.recs.get_mut(key) {
+                rec.insert("set_aside".into(), json!(true));
+            }
+            t.save_key(key);
+        }
+        if !stuck.is_empty() {
+            parts.push(format!("{} 场一直没结算的（成本 ${}）不再占用停机额度，以后结算了照样记账", stuck.len(), comma(usd, 2)));
         }
         format!("▶️ {}｜现在：{}", if parts.is_empty() { "本来就没有暂停".to_string() } else { parts.join("；") }, t.mode_text())
     }

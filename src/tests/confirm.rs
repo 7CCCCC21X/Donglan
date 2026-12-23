@@ -49,15 +49,54 @@ fn what_lets_more_be_risked_is_said_and_what_tightens_is_not() {
             &[("RULE_GOLD_SHARES", "150"), ("RULE_PRESEND_MS", "50"), ("RULE_PRESEND_SHARES", "100"), ("RULE_PRESEND_OVER_SHARES", "300")],
             "黄金一场最多可能买到：250 → 450 份|原油一场最多可能买到：150 → 250 份",
         ),
-        (&[("RULE_PRESEND_MS", "0")], &[("RULE_PRESEND_MS", "50")], "打开预发单（卖单出现之前就发市价买单）"),
-        (&[("RULE_PRESEND_MS", "50")], &[("RULE_PRESEND_MS", "0")], ""),
+        (
+            &[("RULE_PRESEND_MS", "0"), ("RULE_LEAD_MINUTES", "300")],
+            &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")],
+            "打开预发单（卖单出现之前就发市价买单）",
+        ),
+        (
+            &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")],
+            &[("RULE_PRESEND_MS", "0"), ("RULE_LEAD_MINUTES", "300")],
+            "",
+        ),
+        // (no makers' moment, no pre-sent orders: given one, they begin)
+        (
+            &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "0")],
+            &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")],
+            "打开预发单（卖单出现之前就发市价买单）",
+        ),
+        (&[("RULE_LEAD_MINUTES", "0")], &[("RULE_LEAD_MINUTES", "0"), ("RULE_PRESEND_MS", "50")], ""),
+        (&[("RULE_LEAD_MINUTES", "0")], &[("RULE_LEAD_MINUTES", "300")], ""),
+        (
+            &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "300")],
+            &[("RULE_PRESEND_MS", "50"), ("RULE_LEAD_MINUTES", "0")],
+            "",
+        ),
         (&[("RULE_INDEX_HOLD_S", "3")], &[("RULE_INDEX_HOLD_S", "0")], "信号要保持的时间缩短：3 → 0 秒"),
         (&[("RULE_STOCK", "paper")], &[("RULE_STOCK", "on")], "美股规则开始真买：最高 53¢，每场 25 份"),
         (&[("RULE_STOCK", "off")], &[("RULE_STOCK", "paper")], ""),
         (
             &[("RULE_STOCK", "on"), ("RULE_STOCK_SYMBOLS", "AVGO")],
             &[("RULE_STOCK", "on"), ("RULE_STOCK_SYMBOLS", "AVGO,TSM")],
-            "美股多做：TSM",
+            "美股多做（真买）：TSM",
+        ),
+        // (one symbol's rule recorded only, put on real orders — and the other way; one not bought at all is nothing)
+        (
+            &[("RULE_STOCK", "on"), ("RULE_PAPER_RULES", "stock_nvda,stock_tsm")],
+            &[("RULE_STOCK", "on"), ("RULE_PAPER_RULES", "stock_tsm")],
+            "美股多做（真买）：NVDA",
+        ),
+        (&[("RULE_STOCK", "on")], &[("RULE_STOCK", "on"), ("RULE_PAPER_RULES", "stock_nvda")], ""),
+        (
+            &[("RULE_STOCK", "on"), ("RULE_PAPER_RULES", "stock_nvda"), ("RULE_STOCK_SYMBOLS", "AVGO")],
+            &[("RULE_STOCK", "on"), ("RULE_STOCK_SYMBOLS", "AVGO")],
+            "",
+        ),
+        (&[("RULE_PAPER_RULES", "stock_nvda")], &[], ""),
+        (
+            &[("RULE_STOCK", "on"), ("RULE_PAPER_RULES", "stock_tsm"), ("RULE_STOCK_SYMBOLS", "AVGO")],
+            &[("RULE_STOCK", "on"), ("RULE_PAPER_RULES", "stock_tsm"), ("RULE_STOCK_SYMBOLS", "AVGO,TSM")],
+            "",
         ),
         (&[("RULE_STOCK", "on")], &[("RULE_STOCK", "on"), ("RULE_STOCK_CENTS", "55")], "美股：最高 53¢ → 55¢"),
         (&[("RULE_STOCK", "on")], &[("RULE_STOCK", "on"), ("RULE_STOCK_SHARES", "50")], "美股每场：25 → 50 份"),
@@ -286,6 +325,10 @@ fn the_page_saves_what_loosens_only_when_sure() {
         let said = post(r#"{"values":{"RULE_GOLD_SHUT_CENTS":"60"},"sure":true}"#).await;
         assert!(said["ok"] == true && said.get("confirm").is_none() && price() == 60, "{said}");
         assert!(r.me.borrow().settings_epoch > epoch, "the page reads the settings again");
+        // (a restart too, its settings another file's by then: no number of the run before comes again)
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let next = rig(start() - 3_600_000, &[]);
+        assert!(next.me.borrow().settings_epoch > r.me.borrow().settings_epoch);
         // tighter: at once; a value refused says why, never a question
         assert_eq!(post(r#"{"values":{"RULE_GOLD_SHUT_CENTS":"50"}}"#).await["ok"], true);
         assert_eq!(price(), 50);
@@ -355,7 +398,6 @@ fn the_day_s_loss_stop_is_told_once_however_many_windows_settle_after_it() {
             let rec = json!({"slug": key, "mode": "on", "rule": "gold_shut", "side": "up", "pnl": pnl, "orders": [],
                              "settled_day": day_of(day), "start_ms": day});
             t.recs.insert(key.into(), rec.as_object().cloned().unwrap());
-            t.pnl_epoch += 1;
             t.check_loss_stop("");
         };
         lose("a", -6.0);
@@ -380,7 +422,6 @@ fn the_day_s_loss_stop_is_told_once_however_many_windows_settle_after_it() {
             let rec = json!({"slug": "a", "mode": "on", "rule": "gold_shut", "side": "up", "pnl": -20.0, "orders": [],
                              "settled_day": day_of(day), "start_ms": day});
             t.recs.insert("a".into(), rec.as_object().cloned().unwrap());
-            t.pnl_epoch += 1;
         }
         assert!(control::command(&r.me, "/set", "RULE_MAX_DAILY_LOSS_USD 10").await.contains("✅"));
         assert!(tg.queue.borrow().iter().any(|m| m.text.contains("⛔ 改了设置后，规则吃单今日已结算 −$20.00")), "{:?}", tg.queue.borrow());
@@ -418,10 +459,18 @@ fn a_tap_made_while_the_service_took_nothing_in_is_not_run() {
             json!({"update_id": id, "callback_query": {"id": format!("q{id}"), "data": data, "from": {"id": from},
                    "message": {"message_id": 7, "chat": {"id": 42}}}})
         };
-        // the first answer: a full batch of what waited while the service was down, then the rest of it, then a tap made now
-        let old: Vec<Value> = (1..=100).map(|id| press(id, "c:/pause", 42)).collect();
-        let rest = json!([press(101, "c:/mode paper", 42), press(102, "c:/pause", 9)]);
-        let answers = VecDeque::from([Value::Array(old), rest, json!([press(103, "c:/status", 42)])]);
+        // the first answer: a full batch of what waited while the service was down, then the rest of it — the menu's stops among
+        // it, tapped again and again, a stranger's too —, then a tap made now
+        let old: Vec<Value> = (1..=100).map(|id| press(id, "c:/check", 42)).collect();
+        let rest = json!([
+            press(101, "c:/pause", 42),
+            press(102, "c:/mode paper", 42),
+            press(103, "c:/mode off", 42),
+            press(104, "c:/speed", 42),
+            press(105, "c:/pause", 42),
+            press(106, "c:/mode paper", 9)
+        ]);
+        let answers = VecDeque::from([Value::Array(old), rest, json!([press(107, "c:/status", 42)])]);
         let fake = Rc::new(Polled { answers: RefCell::new(answers), waits: RefCell::new(vec![]), sent: RefCell::new(vec![]) });
         let tg = Rc::new(crate::telegram::Telegram::new("", &[], 42, true, true, "222:c", fake.clone()));
         let ran = Rc::new(RefCell::new(vec![]));
@@ -432,14 +481,21 @@ fn a_tap_made_while_the_service_took_nothing_in_is_not_run() {
         }));
         let task = tokio::task::spawn_local(tg.clone().run());
         crate::sync::sleep(0.2).await;
-        assert_eq!(*ran.borrow(), vec!["/status ".to_string()], "only the tap made while it listens");
+        // the tap made while it listens, and of those before only what stops: the last of each
+        assert_eq!(*ran.borrow(), vec!["/mode off".to_string(), "/pause ".into(), "/status ".into()]);
         assert_eq!(*fake.waits.borrow(), vec![0, 0, 25, 25], "what waited is fetched without a long poll");
         tg.drain(3.0).await;
         let sent = fake.sent.borrow();
         let told = sent.iter().filter(|(m, b)| m == "sendMessage" && b["text"].as_str().unwrap().contains("点的按钮没有执行")).count();
         assert_eq!(told, 2, "once a batch");
-        let answered = sent.iter().filter(|(m, b)| m == "answerCallbackQuery" && b["text"].as_str().unwrap_or("").contains("没有执行"));
-        assert_eq!(answered.count(), 101, "each of the admin's own");
+        let answered = |word: &str| {
+            let said = |b: &Value| b["text"].as_str().unwrap_or("").contains(word);
+            sent.iter().filter(|(m, b)| m == "answerCallbackQuery" && said(b)).count()
+        };
+        assert_eq!((answered("没有执行"), answered("")), (101, 106), "each of the admin's own, those not run as such");
+        let stopped: Vec<&str> =
+            sent.iter().filter(|(m, _)| m == "sendMessage").filter_map(|(_, b)| b["text"].as_str()).filter(|t| t.contains("现在照做")).collect();
+        assert!(stopped.len() == 2 && stopped[0].contains("点的 /mode off 现在照做") && stopped[1].contains("点的 /pause 现在照做"), "{stopped:?}");
         drop(sent);
         tg.stop();
         let _ = task.await;
@@ -448,16 +504,67 @@ fn a_tap_made_while_the_service_took_nothing_in_is_not_run() {
         let (tg, fake) = bot(&r, &[]);
         tg.started_s.set(0);
         let now = crate::util::now_ms() / 1000;
-        let at = |date: i64| json!({"update_id": 1, "message": {"text": "/pause", "date": date, "chat": {"id": 42}, "from": {"id": 42}}});
-        tg.on_update(&at(now - 300));
+        let at = |text: &str, date: i64| json!({"update_id": 1, "message": {"text": text, "date": date, "chat": {"id": 42}, "from": {"id": 42}}});
+        let shares = |r: &Rig| r.me.borrow().settings.shares.iter().find(|(market, _)| market == "gold").unwrap().1;
+        let before = shares(&r);
+        tg.on_update(&at("/set RULE_GOLD_SHARES 7", now - 300));
         settle_tasks().await;
         tg.drain(1.0).await;
-        assert!(r.me.borrow().paused.is_empty());
         let said = fake.last("sendMessage");
-        assert!(said["text"].as_str().unwrap().contains("/pause 是 5 分钟前 发的"), "{said}");
-        tg.on_update(&at(now - 20));
+        assert!(said["text"].as_str().unwrap().contains("/set 是 5 分钟前 发的、现在才收到，没有执行"), "{said}");
+        assert_eq!(shares(&r), before);
+        tg.on_update(&at("/set RULE_GOLD_SHARES 7", now - 20));
         settle_tasks().await;
-        assert!(!r.me.borrow().paused.is_empty());
+        assert_eq!(shares(&r), 7);
+    });
+}
+
+#[test]
+fn a_command_that_only_stops_is_run_however_late_it_comes() {
+    run(async {
+        // typed while Telegram could not be reached, or before this process began: stopped all the same, and told so
+        for (text, started) in [("/pause", false), ("/mode off", false), ("/mode paper", false), ("/pause", true), ("/mode OFF ", true)] {
+            let r = rig(start() - 3_600_000, &[]);
+            let (tg, fake) = bot(&r, &[]);
+            let now = crate::util::now_ms() / 1000;
+            tg.started_s.set(if started { now } else { 0 });
+            let of = |user: i64| json!({"update_id": 1, "message": {"text": text, "date": now - 300, "chat": {"id": user}, "from": {"id": user}}});
+            let stopped = |r: &Rig| {
+                let t = r.me.borrow();
+                (!t.paused.is_empty(), t.settings.mode.clone())
+            };
+            // (nobody's but the admin's)
+            tg.on_update(&of(9));
+            settle_tasks().await;
+            assert_eq!(stopped(&r), (false, "on".to_string()), "{text}");
+            tg.on_update(&of(42));
+            settle_tasks().await;
+            tg.drain(1.0).await;
+            let want = match text {
+                "/pause" => (true, "on".to_string()),
+                "/mode paper" => (false, "paper".into()),
+                _ => (false, "off".into()),
+            };
+            assert_eq!(stopped(&r), want, "{text}");
+            let said: Vec<String> =
+                fake.calls.borrow().iter().filter(|(m, _)| m == "sendMessage").map(|(_, b)| b["text"].as_str().unwrap().to_string()).collect();
+            let command = text.split(' ').next().unwrap();
+            assert!(said.iter().any(|t| t.contains(&format!("{command} 是 5 分钟前 发的、现在才收到：停下来的命令多晚都照做"))), "{said:?}");
+        }
+        // what starts, late: not even asked about
+        for text in ["/resume", "/mode on", "/mode"] {
+            let r = rig(start() - 3_600_000, &[]);
+            let (tg, fake) = bot(&r, &[]);
+            tg.started_s.set(0);
+            r.me.borrow_mut().paused = "手动".into();
+            let now = crate::util::now_ms() / 1000;
+            tg.on_update(&json!({"update_id": 1, "message": {"text": text, "date": now - 300, "chat": {"id": 42}, "from": {"id": 42}}}));
+            settle_tasks().await;
+            tg.drain(1.0).await;
+            let said = fake.last("sendMessage");
+            assert!(said["text"].as_str().unwrap().contains("没有执行"), "{text}: {said}");
+            assert_eq!(r.me.borrow().paused, "手动");
+        }
     });
 }
 

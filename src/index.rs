@@ -639,7 +639,7 @@ mod tests {
             let seen = asked.clone();
             let getter: Getter = Rc::new(move |_, _| {
                 seen.set(seen.get() + 1);
-                Box::pin(async { Err(crate::util::RemoteError::retry("HTTP 429: Too many requests", 7)) })
+                Box::pin(async { Err(crate::http::remote_error("fapi.binance.com", 429, "7", b"")) })
             });
             *f.getter.borrow_mut() = Some(getter);
             assert!(f.read_price("XAUUSDT").await.is_err());
@@ -665,7 +665,7 @@ mod tests {
             // no wait stated: the others' till the clock's minute is over, by which Binance counts
             free();
             let getter: Getter =
-                Rc::new(|_, _| Box::pin(async { Err(crate::util::RemoteError::new("HTTP 429: Too many requests")) }));
+                Rc::new(|_, _| Box::pin(async { Err(crate::http::remote_error("fapi.binance.com", 429, "", b"")) }));
             *f.getter.borrow_mut() = Some(getter);
             assert!(f.last_trade("AAPLUSDT", 1_000, &[1_000]).await.is_err());
             assert!(left(For::Stock) > LIMITED_WAIT_S - 1.0);

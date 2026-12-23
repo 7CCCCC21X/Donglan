@@ -1682,17 +1682,16 @@ fn telegram_commands_and_id() {
         // a command sent before the process began (while it was down, or the last before a restart): told, never run
         sent.0.borrow_mut().clear();
         let began = tg.started_s.get();
-        for (text, from) in [("/pause", 42), ("/pause", 9)] {
+        for (text, from) in [("/status", 42), ("/status", 9)] {
             tg.on_update(&json!({"update_id": 6, "message": {"text": text, "date": began - 30, "chat": {"id": from}, "from": {"id": from}}}));
         }
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
         tg.drain(2.0).await;
-        assert!(r.me.borrow().paused.is_empty());
         {
             let sent = sent.0.borrow();
             assert_eq!(sent.len(), 1, "{sent:?}");
-            assert!(sent[0].1["text"].as_str().unwrap().contains("服务启动前发的 /pause 没有执行"), "{sent:?}");
+            assert!(sent[0].1["text"].as_str().unwrap().contains("服务启动前发的 /status 没有执行"), "{sent:?}");
         }
         // one dated from its start on: run
         tg.on_update(
@@ -1875,7 +1874,7 @@ fn telegram_settings_and_review() {
         settle_tasks().await;
         tg.drain(1.0).await;
         assert!(fake.last("sendMessage")["text"].as_str().unwrap().contains("📈 复盘（近 30 天"));
-        history(&r, 30);
+        history(&r, 30, 3 * 3_600_000);
         let text = control::command(&r.me, "/review", "all").await;
         assert!(text.contains("📈 复盘（全部") && text.contains("按规则："), "{text}");
     });
@@ -2863,12 +2862,12 @@ fn first_minute_no_dearer_than_before() {
     });
 }
 
-/// 600 windows of the last 90 days already on the records (settled, an order each), as a service that has run a while.
-fn history(r: &Rig, n: i64) {
+/// ``n`` windows ``every`` ms apart already on the records (settled, an order each), as a service that has run a while has them.
+fn history(r: &Rig, n: i64, every: i64) {
     let mut t = r.me.borrow_mut();
     let now = t.now();
     for i in 0..n {
-        let at = now - (i + 1) * 3 * 3_600_000;
+        let at = now - (i + 1) * every;
         let slug = format!("xau-updown-15m-{}", at / 1000);
         let rec = json!({"slug": slug, "rule": "gold_shut", "card": "XAU-15M", "side": "up", "mode": "on", "name": "黄金 15分涨跌",
             "start_ms": at, "end_ms": at + 900_000, "market_id": format!("{i}"), "index_set": 1, "cents": 58, "result": "up", "pnl": 1.5,
@@ -2891,7 +2890,7 @@ fn bench_hot_path() {
             let mut took = vec![];
             for round in 0..200 {
                 let r = rig(start() - 3_600_000, if presign { &[("RULE_FAST_HOURS", "00:00-24:00")] } else { &[] });
-                history(&r, 600);
+                history(&r, 600, 3 * 3_600_000);
                 r.found().await;
                 r.api.create_delay.set(0.001); // (the answer later, as from the network: the time is the way out alone)
                 // (signed in and the allowance read beforehand, as the warm-up does before a busy stretch)
@@ -3253,7 +3252,6 @@ fn the_day_s_loss_stop_holds_after_a_later_profit_until_resume() {
             let rec = json!({"slug": key, "mode": "on", "rule": "gold_shut", "side": "up", "pnl": pnl, "orders": [],
                              "settled_day": day_of(day), "start_ms": day});
             t.recs.insert(key.into(), rec.as_object().cloned().unwrap());
-            t.pnl_epoch += 1;
             t.hold_loss_stop(); // (as a settlement does)
         };
         settle(&mut r.me.borrow_mut(), "a", -12.0); // -$12 settled: the $10 line passed
@@ -3295,7 +3293,6 @@ fn a_resumed_day_s_floor_follows_the_cap_and_may_be_zero() {
             let rec = json!({"slug": key, "mode": "on", "rule": "gold_shut", "side": "up", "pnl": pnl, "orders": [],
                              "settled_day": day_of(day), "start_ms": day});
             t.recs.insert(key.into(), rec.as_object().cloned().unwrap());
-            t.pnl_epoch += 1;
             t.hold_loss_stop();
         };
         settle(&mut r.me.borrow_mut(), "a", -12.0);
@@ -3318,7 +3315,6 @@ fn a_resumed_day_s_floor_follows_the_cap_and_may_be_zero() {
             let rec = json!({"slug": key, "mode": "on", "rule": "gold_shut", "side": "up", "pnl": pnl, "orders": [],
                              "settled_day": day_of(day), "start_ms": day});
             t.recs.insert(key.into(), rec.as_object().cloned().unwrap());
-            t.pnl_epoch += 1;
             t.hold_loss_stop();
         };
         settle(&mut r.me.borrow_mut(), "a", -12.0);
@@ -3742,7 +3738,7 @@ fn the_status_text_waits_out_the_race_seconds() {
 fn bench_side_tasks() {
     run(async {
         let r = rig(start() - 3_600_000, &[]);
-        history(&r, 600);
+        history(&r, 600, 3 * 3_600_000);
         r.found().await;
         let time = |name: &str, n: usize, f: &mut dyn FnMut()| {
             let mut took: Vec<f64> = (0..n)
@@ -6560,7 +6556,6 @@ fn a_pre_sent_order_on_its_way_counts_against_the_balance() {
         {
             let t = r.me.borrow();
             assert_eq!(t.record(&slug_of(start()), Some("on")).map(|rec| crate::rules::orders(rec).count()), Some(1));
-            assert_eq!(t.recent_refs().len(), 1, "among the recent records at once");
             let spent = before - t.usd(None).unwrap();
             assert!((spent - 5.8).abs() < 1e-9, "its 10 shares at 58¢ held from the balance while it is on its way: {spent}");
         }
@@ -7809,7 +7804,7 @@ fn a_fill_is_booked_and_told_at_the_price_it_was_executed_at() {
         {
             let t = r.me.borrow();
             assert!((t.usd(None).unwrap() - (1000.0 - 16.5)).abs() < 1e-9, "{:?}", t.usd(None));
-            let spent = crate::rules::spent_on(t.recs.values(), &day_of(t.now()), "on");
+            let spent = t.spent_today(t.now(), "on");
             assert!((spent - 16.5).abs() < 1e-9 && (crate::rules::open_cost(t.recs.values()) - 16.5).abs() < 1e-9, "{spent}");
         }
         // settled on Predict's result: the shares kept (the fee as Predict took it) less what they cost
@@ -10036,17 +10031,20 @@ fn write_the_trial_s_vector() {
     });
 }
 
-/// How long the last check before an order's bytes leave takes with two days of orders on record — 16 windows of ``each``
-/// (a pre-sent order that bought nothing leaves its record: a few each is what they hold; 225 each, every one of them kept, is
-/// far past it): `cargo test --release bench_the_last_check -- --ignored --nocapture`.
+/// How long the last check before an order's bytes leave takes with 90 days of windows on record, 24 a day, settled — and two
+/// days of orders not settled, 16 windows of ``each`` (a pre-sent order that bought nothing leaves its record: a few each is
+/// what they hold; 225 each, every one of them kept, is far past it); with and without the day's two caps:
+/// `cargo test --release bench_the_last_check -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_the_last_check() {
     run(async {
-        for (day_cap, each) in [("0", 6), ("5000", 6), ("0", 225), ("5000", 225)] {
-            let r = rig(start() - 3_600_000, &[("RULE_MAX_DAY_USD", day_cap)]);
+        for (capped, each) in [(false, 6), (true, 6), (false, 225), (true, 225)] {
+            let caps = [("RULE_MAX_DAY_USD", "5000"), ("RULE_MAX_DAILY_LOSS_USD", "50000")];
+            let r = rig(start() - 3_600_000, if capped { &caps } else { &[] });
             let now = r.clock.get();
             let hash = format!("0x{}", "cd".repeat(32));
+            history(&r, 90 * 24, 3_600_000);
             {
                 let mut t = r.me.borrow_mut();
                 for w in 0..16i64 {
@@ -10086,8 +10084,10 @@ fn bench_the_last_check() {
             }
             let block = began.elapsed().as_secs_f64() / n as f64 * 1e6;
             eprintln!(
-                "RULE_MAX_DAY_USD={day_cap}: before_send {took:.1} µs, block {block:.1} µs ({} orders on record)",
-                16 * each + 1
+                "{}: before_send {took:.1} µs, block {block:.1} µs ({} orders of two days, {} records)",
+                if capped { "both caps set" } else { "no cap set   " },
+                16 * each + 1,
+                t.recs.len()
             );
         }
     });

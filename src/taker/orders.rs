@@ -5,7 +5,7 @@ use crate::predict::{
     DOWN_WORDS, MATCH_HASHES, Resolution, UP_WORDS, order_execution, order_fill, order_final, predict_resolution, won_index_set,
 };
 use crate::rules::{book_execution, cost, filled, in_flight, net, order_avg, pay_of, price_wanted, untold, word_of};
-use crate::util::{DUST, Res, bj, g, round_to};
+use crate::util::{DUST, Res, bj, comma, g, round_to};
 
 /// Whether an order may have a rest on the book that is to be withdrawn: Predict gave it an id, and its record was open (or its
 /// answer lost) when last looked at — not a pre-sent one's (a MARKET order: Predict ends it itself), nor one whose withdrawal
@@ -784,7 +784,6 @@ pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>,
             if new != old {
                 rec.insert("pnl".into(), jf(new));
                 t.repriced.pnl += new - old;
-                t.pnl_epoch += 1;
             }
         }
     }
@@ -880,6 +879,54 @@ pub fn settle_every(since_end_ms: i64) -> i64 {
     }
 }
 
+/// How long after its end a window that bought may still be to settle before that is told (Predict settles in minutes).
+pub const STUCK_MS: i64 = 6 * 3_600_000;
+
+/// A real window that bought and will not settle: not STUCK_MS past its end, or in words not understood. Its whole cost counts
+/// against the day's loss allowance, day after day, until it does (Taker::open_risk) — or until the operator, told of it once
+/// (tell_stuck()), has looked and sets it aside (/resume).
+pub fn stuck(rec: &Obj, now: i64) -> bool {
+    rec.sv("mode") == "on"
+        && rec.none("pnl")
+        && !rec.t("set_aside")
+        && filled(rec) > DUST
+        && (rec.t("settle_alarmed") || now - rec.i("end_ms") >= STUCK_MS)
+}
+
+impl Taker {
+    /// The windows that will not settle (stuck()): their ids, and what they cost together.
+    pub fn stuck(&self) -> (Vec<String>, f64) {
+        let now = self.now();
+        let all: Vec<(&String, &Obj)> = self.recs.open().into_iter().filter(|(_, r)| stuck(r, now)).collect();
+        (all.iter().map(|(k, _)| k.to_string()).collect(), all.iter().map(|(_, r)| cost(r)).sum())
+    }
+
+    /// One of them told, once: what is known of it, and what it holds of the day's loss allowance.
+    fn tell_stuck(&mut self, key: &str) {
+        let now = self.now();
+        let capped = self.loss_cap != 0.0;
+        let Some(rec) = self.recs.get(key).filter(|r| stuck(r, now) && !r.t("stuck_told")) else { return };
+        let (name, error, usd) = (if rec.t("name") { rec.s("name") } else { rec.s("slug") }, rec.s("settle_error"), cost(rec));
+        let what = if rec.t("settle_alarmed") {
+            format!("已结算，但盈亏算不出（{error}）")
+        } else {
+            let why = if error.is_empty() { "Predict 还没给结果".into() } else { format!("读结果出错：{error}") };
+            format!("结束 {} 小时了还没结算（{why}）", (now - rec.i("end_ms")) / 3_600_000)
+        };
+        if let Some(rec) = self.recs.get_mut(key) {
+            rec.insert("stuck_told".into(), json!(true));
+        }
+        self.alarm(&format!(
+            "⚠️ 规则吃单：{name} {what}：请到 Predict 网站核对{}",
+            if capped {
+                format!("。它的成本 ${} 每天都按全亏占着停机额度：核对过发 /resume 就不再占用（以后结算了照样记账）", comma(usd, 2))
+            } else {
+                String::new()
+            }
+        ));
+    }
+}
+
 /// A window that bought nothing and not yet told which way it settled, to be reviewed: a follow rule's (its record has "lean"),
 /// or one whose offer at the rule's price showed and went to others (its watch's offer_ms) — set beside the ones bought: did
 /// the offers this taker missed settle better or worse than those it got?
@@ -946,6 +993,7 @@ pub async fn settle(me: &Me) {
                 if let Some(rec) = t.recs.get_mut(&key) {
                     rec.insert("settle_error".into(), json!(clean(&e)));
                 }
+                t.tell_stuck(&key);
                 t.save_key(&key);
                 continue;
             }
@@ -956,6 +1004,10 @@ pub async fn settle(me: &Me) {
                     (res, won, up.map(|o| o.index_set).unwrap_or(0))
                 }
                 None => {
+                    if let Some(rec) = t.recs.get_mut(&key) {
+                        rec.shift_remove("settle_error"); // (read well this time: no result yet)
+                    }
+                    t.tell_stuck(&key);
                     t.save_key(&key);
                     continue;
                 }
@@ -982,14 +1034,12 @@ pub async fn settle(me: &Me) {
             let first = !rec.t("settle_alarmed");
             rec.insert("settle_error".into(), json!(format!("结果名称认不出：{}", res.name)));
             rec.insert("settle_alarmed".into(), json!(true));
-            let name = if rec.t("name") { rec.s("name") } else { rec.s("slug") };
-            t.save_key(&key);
-            if first {
-                t.alarm(&format!(
-                    "⚠️ 规则吃单：{name} 已结算，但认不出结果（{}），这一场的盈亏算不出、不计入今天的亏损停机线：请到 Predict 网站核对",
-                    res.name
-                ));
+            let (paper, name) = (rec.sv("mode") != "on", if rec.t("name") { rec.s("name") } else { rec.s("slug") });
+            if paper && first {
+                t.alarm(&format!("⚠️ 规则吃单：{name}（只记录）已结算，但认不出结果（{}），这一场的盈亏算不出", res.name));
             }
+            t.tell_stuck(&key);
+            t.save_key(&key);
             continue;
         };
         let up = if res.split || rec.s("side") == "up" { pay } else { 1.0 - pay };
@@ -1008,7 +1058,6 @@ pub async fn settle(me: &Me) {
         rec.insert("settled_ms".into(), json!(now));
         rec.insert("settled_day".into(), json!(day_of(now)));
         let (mode, rule_key, side, bought, rec_name) = (rec.s("mode"), rec.s("rule"), rec.s("side"), filled(rec), rec.s("name"));
-        t.pnl_epoch += 1;
         t.save_key(&key);
         if mode == "on" {
             t.check_form(&rule_key);

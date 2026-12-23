@@ -821,7 +821,9 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
     if a.index_hold_s < b.index_hold_s {
         say(format!("信号要保持的时间缩短：{} → {} 秒", g(b.index_hold_s), g(a.index_hold_s)));
     }
-    if a.presend.ms > 0.0 && b.presend.ms <= 0.0 {
+    // (sent around the makers' moment: with RULE_LEAD_MINUTES 0 there is none, whatever RULE_PRESEND_MS says)
+    let blind = |s: &RuleSettings| s.presend.ms > 0.0 && s.lead_minutes > 0;
+    if blind(a) && !blind(b) {
         say("打开预发单（卖单出现之前就发市价买单）".into());
     }
     if a.stock.mode == "on" {
@@ -840,9 +842,12 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
             } else if was.most_usd > 0.0 && now.most_usd > was.most_usd {
                 say(format!("美股同一时刻合计：${} → ${}", g(was.most_usd), g(now.most_usd)));
             }
-            let more: Vec<&str> = now.symbols.iter().filter(|s| !was.symbols.contains(s)).copied().collect();
+            // (a symbol added, or one recorded only until now: RULE_PAPER_RULES)
+            let bought = |s: &RuleSettings, r: &Rule| s.stock.has(r.card.coin) && real(s, r);
+            let more: Vec<&str> =
+                RULES.iter().filter(|r| r.stock() && bought(a, r) && !bought(b, r)).map(|r| r.card.coin).collect();
             if !more.is_empty() {
-                say(format!("美股多做：{}", more.join("、")));
+                say(format!("美股多做（真买）：{}", more.join("、")));
             }
             if was.sides != "both" && now.sides != was.sides {
                 say("美股买的方向改了".into());

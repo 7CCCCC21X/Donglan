@@ -2,7 +2,7 @@
 //! sent, fills Predict names late, the day's spending with the operator's own tests in it.
 use super::*;
 use crate::taker::journal;
-use crate::util::{DAY_MS, Kind};
+use crate::util::{DAY_MS, Kind, g};
 
 /// A rig on a store of its own at ``path``, pre-sending at ``after_ms`` past the soonest window's makers' moment, its wallet's
 /// events subscribed; ``pairs`` over that.
@@ -115,8 +115,54 @@ fn a_pre_sent_order_let_go_is_looked_for_once_more_and_booked_when_it_bought_aft
             row.insert("status".into(), json!("FILLED"));
             row.insert("amountFilled".into(), json!(row.s("amount")));
         }
+        r.advance(taker::FILL_READ_MS);
         orders::follow(&r.me).await;
         assert_eq!((r.order(0).state(), r.order(0).f("filled")), ("final", shares));
+        // (its record and the match events agree: nothing more to tell)
+        assert!(told(&fake, &tg, "请到 Predict 网站核对这一场的持仓").await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+/// Predict's record of an order: cancelled, nothing filled.
+fn says_nothing_filled(r: &Rig, hash: &str) {
+    let mut orders = r.api.orders.borrow_mut();
+    let row = orders.get_mut(hash).unwrap();
+    row.insert("status".into(), json!("CANCELLED"));
+    row.insert("amountFilled".into(), json!("0"));
+}
+
+#[test]
+fn an_order_taken_back_is_read_to_its_end_and_never_let_go_again() {
+    run(async {
+        let (dir, path) = store_at("taken-back");
+        let api = FakePredict::new();
+        let r = presend_at(&path, api.clone(), 2_000, &[]).await;
+        let (fake, tg) = notices(&r);
+        presend_turn(&r).await;
+        let (hash, shares) = (r.order(0).s("hash"), r.order(0).f("shares"));
+        r.me.borrow_mut().presend_event(&gone_event(&hash), 0);
+        r.clock.set(r.me.borrow().let_go[&hash].due_ms);
+        // the match events have it, Predict's record of the order goes on saying that nothing of it was filled
+        *r.api.match_rows.borrow_mut() = Some(vec![match_event(&hash, (shares * 1e18) as u128, 55 * WEI / 100, 200)]);
+        says_nothing_filled(&r, &hash);
+        for _ in 0..(taker::FILL_READ_MS + taker::LATE_FILL_MS) / 1_000 + 5 {
+            let_go_checked(&r).await;
+            orders::follow(&r.me).await;
+            assert_eq!((hashes_of(&r), r.me.borrow().let_go.len()), (vec![hash.clone()], 0));
+            r.advance(1_000);
+        }
+        assert_eq!((r.order(0).state(), r.order(0).f("filled"), match_reads(&r)), ("final", 0.0, 1));
+        // told once that it was taken back, and once at its end that the two do not agree
+        assert_eq!(told(&fake, &tg, "后来又有它的成交").await.len(), 1);
+        let said = told(&fake, &tg, "请到 Predict 网站核对这一场的持仓").await;
+        assert!(said.len() == 1 && said[0].contains(&format!("写着 {} 份，订单上只有 0 份", g(shares))), "{said:?}");
+        // a restart leaves it there too, though the journal has the line of its having been let go
+        assert!(r.me.borrow().store.flush(10.0));
+        assert!(std::fs::read_to_string(r.me.borrow().journal_path()).unwrap().contains("\"gone\""));
+        drop(r);
+        let again = rig_with(moment() + 60_000, Store::open(&path).unwrap(), api, &[("RULE_LEAD_MINUTES", "300")]);
+        assert_eq!((hashes_of(&again), again.me.borrow().let_go.len()), (vec![hash], 0));
         let _ = std::fs::remove_dir_all(dir);
     });
 }
@@ -132,7 +178,15 @@ fn a_let_go_order_s_match_told_late_takes_it_back_at_once() {
         assert!(hashes_of(&r).is_empty());
         r.me.borrow_mut().presend_event(&matched, 0);
         assert_eq!((hashes_of(&r), r.me.borrow().let_go.len()), (vec![hash.clone()], 0));
-        assert_eq!(r.order(0).state(), "unknown");
+        assert_eq!((r.order(0).state(), r.order(0).f("matched")), ("unknown", shares));
+        // matched: the window's pre-sending is over, as with any match — and Predict's record of it still behind, cancelled with
+        // nothing filled, frees none of its shares
+        assert!(r.me.borrow().track.get(&slug_of(start())).unwrap().borrow().presend_over);
+        says_nothing_filled(&r, &hash);
+        r.advance(taker::PRESEND_READ_MS);
+        orders::follow(&r.me).await;
+        assert_eq!((hashes_of(&r), r.order(0).state()), (vec![hash.clone()], "closing"));
+        assert_eq!(held(r.me.borrow().record(&slug_of(start()), Some("on")).unwrap()), shares);
         // (a match of nothing, or of an order never this taker's: nothing taken back)
         r.me.borrow_mut().presend_event(&json!({"type": "orderMarketMatchPlan", "orderHash": "0xother", "plannedFill": "5"}), 0);
         assert_eq!(hashes_of(&r), vec![hash]);
@@ -319,7 +373,7 @@ fn a_journal_that_could_not_be_read_is_never_emptied() {
         let (dir, path) = store_at("journal-shut");
         let file = format!("{path}{}", journal::JOURNAL_SUFFIX);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&file, "what an earlier run left\n").unwrap();
+        std::fs::write(&file, "what an earlier run le").unwrap(); // (its last line cut short)
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
         if std::fs::read(&file).is_err() {
             // (root reads everything: nothing to see for it; the service, its tests on the VM and GitHub's are no root)
@@ -335,7 +389,7 @@ fn a_journal_that_could_not_be_read_is_never_emptied() {
             r.me.borrow_mut().empty_journal();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
             let kept = std::fs::read_to_string(&file).unwrap();
-            assert!(kept.starts_with("what an earlier run left\n") && kept.lines().count() == 2, "{kept}");
+            assert!(kept.starts_with("what an earlier run le\n{") && kept.lines().count() == 2, "{kept}");
         }
         let _ = std::fs::remove_dir_all(dir);
     });
@@ -638,5 +692,70 @@ fn an_order_for_a_window_replaced_meanwhile_is_not_sent() {
         r.me.borrow_mut().track.clear();
         looking.await.unwrap().unwrap();
         assert!(old.borrow().market.is_none() && r.me.borrow().by_market.is_empty());
+    });
+}
+
+// -- windows that do not settle --
+
+#[test]
+fn a_window_that_never_settles_is_told_once_and_set_aside_by_a_resume() {
+    run(async {
+        let r = rig(start(), &[("RULE_MAX_DAILY_LOSS_USD", "40")]);
+        let (fake, tg) = notices(&r);
+        let end = start() - orders::STUCK_MS + 60_000;
+        {
+            // $5.50 each: one Predict has no result for, one whose market does not read, one only recorded, one settled in words
+            // not understood (its record without the outcome it bought)
+            let mut t = r.me.borrow_mut();
+            bought(&mut t, "slow", "up", 1, end, "m2");
+            bought(&mut t, "unread", "up", 1, end, "m3");
+            bought(&mut t, "paper", "up", 1, end, "m2");
+            t.recs.get_mut("paper").unwrap().insert("mode".into(), json!("paper"));
+            bought(&mut t, "words", "up", 0, start() - 60 * 60_000, "m1");
+        }
+        r.api.markets.borrow_mut().insert("m1".into(), settled("m1", ["Up or Flat", "Down"], 1));
+        r.api.markets.borrow_mut().insert("m2".into(), market_of("m2", "slow", "CLOSED"));
+        let left = |r: &Rig| r.me.borrow().risk_left(None).unwrap();
+        orders::settle(&r.me).await;
+        // not six hours past their end: only the one that is settled and does not read is told
+        let said = told(&fake, &tg, "占着停机额度").await;
+        assert!(said.len() == 1 && said[0].contains("words 已结算，但盈亏算不出（结果名称认不出：Up or Flat）"), "{said:?}");
+        assert!((left(&r) - (40.0 - 3.0 * 5.5)).abs() < 1e-9, "{}", left(&r));
+        let shown = r.me.borrow().status();
+        assert!(shown.contains("⚠️ 1 场一直没结算（words），成本 $5.50，每天都占着停机额度"), "{shown}");
+        // past them: each told once, however often it is read after that
+        for _ in 0..4 {
+            r.advance(3_600_000);
+            orders::settle(&r.me).await;
+        }
+        let said = told(&fake, &tg, "占着停机额度").await;
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said.iter().any(|t| t.contains("slow 结束 6 小时了还没结算（Predict 还没给结果）") && t.contains("它的成本 $5.50")), "{said:?}");
+        assert!(said.iter().any(|t| t.contains("unread 结束 6 小时了还没结算（读结果出错：")), "{said:?}");
+        assert!(told(&fake, &tg, "paper").await.is_empty());
+        let shown = r.me.borrow().status();
+        assert!(shown.contains("⚠️ 3 场一直没结算（slow、unread、words），成本 $16.50"), "{shown}");
+        // looked at: a /resume sets them aside — the day's allowance whole again, nothing of them shown or told any more
+        let reply = control::command(&r.me, "/resume", "").await;
+        assert!(reply.contains("3 场一直没结算的（成本 $16.50）不再占用停机额度，以后结算了照样记账"), "{reply}");
+        assert_eq!(left(&r), 40.0);
+        assert!(!r.me.borrow().status().contains("一直没结算"));
+        assert!(control::command(&r.me, "/resume", "").await.contains("本来就没有暂停"));
+        // … and one that settles after all is booked, on the day it does
+        r.api.markets.borrow_mut().insert("m2".into(), settled("m2", ["Up", "Down"], 2));
+        r.advance(3_600_000);
+        orders::settle(&r.me).await;
+        assert_eq!((r.me.borrow().recs["slow"].f("pnl"), r.me.borrow().today_pnl(), left(&r)), (-5.5, -5.5, 34.5));
+        assert_eq!(told(&fake, &tg, "占着停机额度").await.len(), 3);
+        // without a loss cap nothing of the day's allowance is held: only that it is to be looked at
+        let r = rig(start(), &[]);
+        let (fake, tg) = notices(&r);
+        bought(&mut r.me.borrow_mut(), "slow", "up", 1, start() - orders::STUCK_MS, "m2");
+        r.api.markets.borrow_mut().insert("m2".into(), market_of("m2", "slow", "CLOSED"));
+        orders::settle(&r.me).await;
+        let said = told(&fake, &tg, "还没结算").await;
+        assert!(said.len() == 1 && said[0].ends_with("请到 Predict 网站核对"), "{said:?}");
+        let shown = r.me.borrow().status();
+        assert!(shown.contains("1 场一直没结算（slow），成本 $5.50：到 Predict 网站核对过"), "{shown}");
     });
 }

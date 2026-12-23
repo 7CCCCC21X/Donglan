@@ -30,7 +30,7 @@ use crate::config::{Config, Env, RuleSettings};
 use crate::console::{self, Saved};
 use crate::index::IndexFeed;
 use crate::predict::{Chain, PredictApi};
-use crate::rules::{PREFIX, Recs, Rule, day_pnl, is_final, mode_name, never_placed, orders as rec_orders, rid, rule_of};
+use crate::rules::{PREFIX, Recs, Rule, is_final, mode_name, never_placed, orders as rec_orders, rid, rule_of};
 use crate::store::Store;
 use crate::stream::BookStream;
 use crate::sync::Event;
@@ -512,8 +512,6 @@ pub struct Taker {
     pub exec_batch: usize,
     /// The fills told at one price and booked at another since: gathered for one line.
     pub repriced: Repriced,
-    pub pnl_epoch: u64,
-    pub pnl_held: RefCell<Option<((String, u64, usize), f64)>>,
     /// The rule each window key is (rules::rule_for_key), kept: a key's rule never changes
     pub key_rules: RefCell<HashMap<String, Option<&'static str>>>,
     /// The rules whose recent form is under their price's break-even, alarmed once each until it is not (check_form)
@@ -698,7 +696,7 @@ impl Taker {
             loss_cap,
             saved_settings,
             settings_dropped,
-            settings_epoch: 0,
+            settings_epoch: crate::util::now_ms() as u64, // (no number of an earlier run's: a page left open reads the settings anew)
             review_held: HashMap::new(),
             speed_held: RefCell::new(None),
             wallet,
@@ -781,8 +779,6 @@ impl Taker {
             pricing: Default::default(),
             exec_batch: crate::predict::MATCH_HASHES,
             repriced: Repriced::default(),
-            pnl_epoch: 0,
-            pnl_held: RefCell::new(None),
             key_rules: RefCell::new(HashMap::new()),
             form_alarmed: std::collections::BTreeSet::new(),
             preopen,
@@ -960,18 +956,15 @@ impl Taker {
         key
     }
 
-    /// The records with orders of the last two days' windows (every order placed today or yesterday is on one of them).
-    pub fn recent_refs(&self) -> Vec<&Obj> {
-        self.recs.placed(self.now() - RECENT_MS)
-    }
-
-    /// What the orders placed today (Beijing) cost, those of ``mode``: the rules' own — and with the real ones, the operator's
-    /// tests that bought (RULE_MAX_DAY_USD).
+    /// What the orders placed today (Beijing) cost in USDT, those of ``mode`` — the fills at their price, and the whole of an
+    /// order whose word is not final at its limit —: the rules' own, and with the real ones the operator's tests that bought
+    /// (RULE_MAX_DAY_USD). (Every order placed today is on the record of a window of the last two days, or of one to come.)
     pub fn spent_today(&self, now: i64, mode: &str) -> f64 {
-        let today = day_of(now);
-        let day = crate::util::day_span(&today);
+        let day = crate::util::day_span(&day_of(now));
         let tests: f64 = self.tests.values().filter(|(at, _)| mode == "on" && day.contains(at)).map(|(_, usd)| usd).sum();
-        crate::rules::spent_on(self.recent_refs(), &today, mode) + tests
+        let recent = self.recs.since(now - RECENT_MS);
+        let placed = recent.iter().filter(|c| c.mode == mode).flat_map(|c| &c.orders).filter(|o| day.contains(&o.at));
+        placed.fold(0.0, |sum, o| sum + o.cost()) + tests
     }
 
     /// One of the operator's tests (its record's key) counted in the day's spending; one more than two days old is not.
@@ -1004,15 +997,9 @@ impl Taker {
         ));
     }
 
-    /// The real records' P&L settled today (Beijing): summed again after a settlement, a new record, a new day.
+    /// The real records' P&L settled today (Beijing).
     pub fn today_pnl(&self) -> f64 {
-        let mark = (day_of(self.now()), self.pnl_epoch, self.recs.len());
-        let mut held = self.pnl_held.borrow_mut();
-        if held.as_ref().map(|(m, _)| *m != mark).unwrap_or(true) {
-            let pnl = day_pnl(&self.recs, &mark.0);
-            *held = Some((mark, pnl));
-        }
-        held.as_ref().map(|(_, p)| *p).unwrap_or(0.0)
+        self.recs.settled_on(&day_of(self.now()))
     }
 
     pub fn note(&mut self, text: &str) {
@@ -1069,29 +1056,15 @@ impl Taker {
         let usdt = self.usdt?;
         let since = self.balance_asked_ms - BALANCE_LAG_MS;
         let mut spent = 0.0;
-        for rec in self.recs.placed(since - DAY_MS) {
-            if rec.sv("mode") != "on" {
-                continue;
-            }
-            for o in rec_orders(rec) {
-                // (an order over that bought nothing — most pre-sent ones — counts nothing: passed over at once, before the
-                // fields the others are weighed by are read)
-                let state = o.state();
-                if is_final(state) && o.f("filled") <= 0.0 {
-                    continue;
-                }
-                if excluding.is_some_and(|h| !h.is_empty() && o.sv("hash") == h) || o.t("paper") || never_placed(state) {
-                    continue;
-                }
-                let unseen = o.i("at") >= since || o.i("filled_ms") >= since;
-                let expired = o.i("expires") > 0 && since >= o.i("expires") * 1000 + GIVE_UP_MS;
-                spent += match (is_final(state) || expired, unseen) {
-                    (true, true) => o.f("filled") * crate::rules::order_avg(o),
-                    (true, false) => 0.0,
-                    (false, true) => o.f("shares") * o.f("limit"),
-                    (false, false) => (o.f("shares") - o.f("filled")).max(0.0) * o.f("limit"),
-                };
-            }
+        for o in self.recs.since(since - DAY_MS).iter().flat_map(|c| c.real(excluding)) {
+            let unseen = o.at >= since || o.filled_ms >= since;
+            let expired = o.expires_ms > 0 && since >= o.expires_ms + GIVE_UP_MS;
+            spent += match (o.over || expired, unseen) {
+                (true, true) => o.spent,
+                (true, false) => 0.0,
+                (false, true) => o.whole,
+                (false, false) => o.rest,
+            };
         }
         Some(from_wei(usdt) - spent)
     }
@@ -1292,24 +1265,11 @@ impl Taker {
         }
     }
 
-    /// The real windows' money still at stake (not settled, however long that takes): their fills at cost, their orders not
-    /// final at their limit (``excluding`` an order's hash — the one being judged — and orders over that bought nothing). Lost
-    /// whole at worst.
+    /// The real windows' money still at stake (not settled, however long that takes — but for those the operator set aside:
+    /// orders::stuck): their fills at cost, their orders not final at their limit (``excluding`` an order's hash — the one being
+    /// judged — and orders over that bought nothing). Lost whole at worst.
     pub fn open_risk(&self, excluding: Option<&str>) -> f64 {
-        let mut total = 0.0;
-        for (_, rec) in self.recs.open() {
-            if rec.sv("mode") != "on" || !rec.none("pnl") {
-                continue;
-            }
-            for o in rec_orders(rec) {
-                let state = o.state();
-                if o.t("paper") || never_placed(state) || excluding.is_some_and(|h| !h.is_empty() && o.sv("hash") == h) {
-                    continue;
-                }
-                total += if is_final(state) { o.f("filled") * crate::rules::order_avg(o) } else { o.f("shares") * o.f("limit") };
-            }
-        }
-        total
+        self.recs.unsettled().iter().flat_map(|c| c.real(excluding)).fold(0.0, |sum, o| sum + o.cost())
     }
 
     /// RULE_MAX_DAILY_LOSS_USD by the worst case: what may still go on new orders today — the day's settled P&L, less all the

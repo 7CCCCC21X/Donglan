@@ -363,7 +363,7 @@ impl Taker {
             if data.sv("type") == "orderMarketMatchPlan" { wei_units(data.get("plannedFill")).unwrap_or(0.0) } else { 0.0 };
         let Some(key) = self.presend_live.get(&hash).cloned() else {
             if planned > DUST {
-                self.take_back(&hash, planned); // (one let go already, matched after all)
+                self.take_back(&hash, planned, false); // (one let go already, matched after all)
             }
             return;
         };

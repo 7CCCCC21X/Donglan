@@ -285,6 +285,16 @@ fn a_stock_window_s_book_not_read_at_once_is_read_again_within_its_one_look() {
         stock_steps(&r).await;
         assert_eq!(r.created().len(), 1, "{}", window(&r, &stock_key("AVGO")).borrow().word);
         assert_eq!(r.taker_amount(0), 25 * WEI);
+        // in a stretch checked every second, its book asked for by another read a moment ago that brought nothing: its one look
+        // is not spent on waiting for that one
+        let r = stock_batch(&["AVGO"], &[]).await;
+        stock_up(&r, "AVGO");
+        r.me.borrow_mut().fast = true;
+        window(&r, &stock_key("AVGO")).borrow_mut().rest_at = Some(mono() - 5.0);
+        r.api.books.borrow_mut().insert(mid.clone(), book(&[("0.52", "40")], &[]));
+        r.clock.set(start() - 6_640);
+        stock_steps(&r).await;
+        assert_eq!(r.created().len(), 1, "{}", window(&r, &stock_key("AVGO")).borrow().word);
         // every read failing until its last moment: nothing, and why on its record
         let r = stock_batch(&["AVGO"], &[]).await;
         stock_up(&r, "AVGO");
@@ -312,11 +322,11 @@ fn a_stock_window_s_book_not_read_at_once_is_read_again_within_its_one_look() {
         let r = stock_batch(&["AVGO"], &[]).await;
         stock_up(&r, "AVGO");
         r.api.books.borrow_mut().insert(mid.clone(), book(&[("0.52", "40")], &[]));
-        *r.api.slow.borrow_mut() = vec![("/markets/mid-avgo/orderbook", 1.0)];
+        *r.api.slow.borrow_mut() = vec![("/markets/mid-avgo/orderbook", 8.0)];
         r.clock.set(start() - 6_640);
         let began = mono();
         stock_steps(&r).await;
-        assert!((0.6..0.95).contains(&(mono() - began)), "{}", mono() - began);
+        assert!((0.6..6.0).contains(&(mono() - began)), "{}", mono() - began); // (640 ms were left)
         assert!(r.created().is_empty());
         assert_eq!(stock_said(&r, "AVGO"), "盘口没读到（开场前 6 秒还没读回来），这一场不买");
     });

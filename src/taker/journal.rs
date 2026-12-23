@@ -179,7 +179,8 @@ impl Taker {
             let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
         } else {
             self.journal.lines = lines.len() as u64;
-            self.journal.cut = !text.is_empty() && !text.ends_with('\n');
+            // (unread, it may end in the middle of a line too)
+            self.journal.cut = problem.is_some() || (!text.is_empty() && !text.ends_with('\n'));
         }
         match options.open(&path) {
             Ok(f) => {
@@ -215,9 +216,11 @@ impl Taker {
     }
 
     /// The pre-sent orders let go (they bought nothing) whose record was written with them and not again before the restart:
-    /// taken off now, as they were then.
+    /// taken off now, as they were then. (Not one taken back since.)
     fn recover_gone(&mut self, gone: &HashSet<String>) {
-        let let_go = |o: &Obj| o.t("presend") && o.f("filled") <= 0.0 && gone.contains(&o.s("hash").to_lowercase());
+        let let_go = |o: &Obj| {
+            o.t("presend") && !o.t("matched") && o.f("filled") <= 0.0 && gone.contains(&o.s("hash").to_lowercase())
+        };
         let keys: Vec<String> = self.recs.iter().filter(|(_, r)| rec_orders(r).any(let_go)).map(|(k, _)| k.clone()).collect();
         for key in keys {
             let Some(rec) = self.recs.get_mut(&key) else { continue };
@@ -270,23 +273,31 @@ impl Taker {
         crate::warn!("规则吃单：订单日志里有一张记录里没有的单（{}），按哈希核对", &hash[..hash.len().min(12)]);
     }
 
-    /// A pre-sent order let go that Predict filled all the same (its match events, or its word come late): on its record again,
-    /// read by its hash for its fills — its shares held meanwhile — and told.
-    pub fn take_back(&mut self, hash: &str, shares: f64) {
+    /// A pre-sent order let go that Predict filled all the same (its match events — ``executed`` —, or its word come late): on
+    /// its record again as a matched one — never let go of again, however long Predict's record of it stays at nothing filled —,
+    /// its shares held until it is read to its end, the window's pre-sending over; and told. ``shares``: how many are named (0:
+    /// an event of it that does not read).
+    pub fn take_back(&mut self, hash: &str, shares: f64, executed: bool) {
+        let now = self.now();
         let Some(LetGo { key, mut order, .. }) = self.let_go.shift_remove(hash) else { return };
         let Some(rec) = self.recs.get_mut(&key) else { return };
         order.insert("state".into(), json!("unknown"));
+        order.insert("matched".into(), if shares > DUST { jf(shares) } else { json!(true) });
+        if executed && shares > DUST {
+            order.insert("exec_over".into(), jf(shares)); // (its record still short of them at its end: told, orders::tell_over)
+        }
         order.insert("error".into(), json!("Predict 先说它没碰到卖单，后来又有它的成交：按哈希核对"));
-        order.insert("next_ms".into(), json!(0));
+        order.insert("next_ms".into(), json!(now + FILL_READ_MS));
         push_order(rec, order);
         let count = (rec.i("presend_gone") - 1).max(0);
         rec.insert("presend_gone".into(), json!(count));
-        let name = if rec.t("name") { rec.s("name") } else { rec.s("slug") };
+        let (name, slug) = (if rec.t("name") { rec.s("name") } else { rec.s("slug") }, rec.s("slug"));
         self.presend_matched += 1;
+        self.presend_stop(&slug, "");
         self.save_key(&key);
         self.alarm(&format!(
-            "⚠️ 规则吃单：{name} 有一张预发单，Predict 先说没碰到卖单，后来又有它的成交（{} 份）：已经记回这一场，正在核对",
-            g(shares)
+            "⚠️ 规则吃单：{name} 有一张预发单，Predict 先说没碰到卖单，后来又有它的成交（{}）：已经记回这一场，正在核对",
+            if shares > DUST { format!("{} 份", g(shares)) } else { "份数读不出来".into() }
         ));
     }
 }
@@ -327,7 +338,7 @@ async fn look_for_let_go(me: Me, hashes: Vec<String>) {
     for hash in &hashes {
         let exec = order_execution(&rows, hash);
         if exec.shares > DUST || exec.unread > 0 {
-            t.take_back(hash, exec.shares);
+            t.take_back(hash, exec.shares, true);
             continue;
         }
         let Some(go) = t.let_go.get_mut(hash) else { continue };
