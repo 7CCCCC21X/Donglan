@@ -65,6 +65,9 @@ details.more>summary{cursor:pointer;color:var(--acc);margin:6px 0}
 .chart .on{fill:none;stroke:var(--acc);stroke-width:2}.chart .paper{fill:none;stroke:var(--mut);stroke-width:1.6;stroke-dasharray:5 4}
 .legend{display:flex;gap:14px;font-size:12px;color:var(--mut);margin-top:4px}.legend i{display:inline-block;width:18px;height:0;border-top:2px solid var(--acc);vertical-align:middle;margin-right:4px}.legend i.p{border-top:2px dashed var(--mut)}
 .hide{display:none!important}
+#stale{max-width:1180px;margin:0 auto;padding:8px 16px;color:var(--bad);font-weight:600}
+main.stale{opacity:.5}
+.unsaved{color:var(--warn);font-size:12px}
 .empty{color:var(--mut);padding:8px 0}
 </style>
 </head>
@@ -75,8 +78,8 @@ details.more>summary{cursor:pointer;color:var(--acc);margin:6px 0}
   <span class="spacer"></span>
   <span class="tiny" id="clock"></span>
   <button class="b" id="theme" type="button" title="深色 / 浅色">◐</button>
-</div></header>
-<main>
+</div><div id="stale" class="hide" role="alert"></div></header>
+<main id="main">
 <section id="p-console">
   <div class="grid" id="summary"></div>
   <div class="card" style="margin-top:14px">
@@ -153,9 +156,15 @@ function show(t){tab=t;$("p-console").classList.toggle("hide",t!=="console");$("
 $("t-console").onclick=()=>show("console");$("t-review").onclick=()=>show("review");
 
 // ---------- 控制台 ----------
-let state=null,settingsShown=false;
-let loading=false;
-async function loadState(){if(loading)return;loading=true;try{state=await api("api/state");renderState(state);$("clock").textContent="更新于 "+bjs(Date.now()).slice(0,8)+"（北京时间）"}catch(e){$("clock").textContent="读不到状态："+e.message}finally{loading=false}}
+let state=null,settingsEpoch=null; // (the settings drawn: state.settings_epoch then)
+let loading=false,fresh=0;
+// (nothing new to be had: what stands on the page is the last seen, said in red and greyed — never taken for now)
+function stale(why){const on=!!why;$("main").classList.toggle("stale",on);$("stale").classList.toggle("hide",!on);
+  if(on){$("stale").textContent="⚠️ 读不到状态："+why+(fresh?"。下面是 "+bjs(fresh).slice(0,8)+" 的旧数据，不是现在的":"");$("clock").textContent=""}}
+async function loadState(){if(loading)return;loading=true;
+  try{state=await api("api/state");fresh=Date.now();stale("");renderState(state);$("clock").textContent="更新于 "+bjs(fresh).slice(0,8)+"（北京时间）"}catch(e){stale(e.message)}finally{loading=false}
+  // (the settings with their explanations: read when they changed — here, by the bot — not every three seconds; not while one is typed into)
+  if(state&&state.settings_epoch!==settingsEpoch&&!$("settings").contains(document.activeElement))await refreshSettings()}
 function renderState(s){
   const a=s.account||{},t=s.today||{},st=s.stream||{},f=s.fast||{},idle=!st.connected&&st.wanted===0;
   const blocked=s.mode==="on"?(s.blocked||""):"";
@@ -176,7 +185,7 @@ function renderState(s){
   $("modehint").textContent=(s.env_mode!=="on"?"部署设置 RULE_TAKER="+s.env_mode+"：这里最多调到 "+MODE[s.env_mode]+"。":"")+(s.not_ready?"未就绪："+s.not_ready:"")+(s.trading_allowed?"":"｜LIVE_TRADING_ALLOWED 不是 on：不会真实下单");
   const held=!!(s.paused||s.loss_stop),pb=$("pause");pb.textContent=held?"恢复":"暂停";pb.className="b"+(held?" pri":"");
   pb.onclick=async()=>{if(s.loss_stop){if(confirm(s.loss_stop+"\n\n恢复会从现在的盈亏起再给一个 RULE_MAX_DAILY_LOSS_USD 的额度"+(s.paused?"（暂停也一起解除）":"")+"，确定？"))await act({action:"resume"})}
-    else if(s.paused)await act({action:"resume"});else if(confirm("暂停开新单？挂着的单会当场撤掉"))await act({action:"pause",arg:"控制台"})};
+    else if(s.paused){if(confirm("恢复开新单？"+(s.mode==="on"?"现在是真实吃单：恢复后会真实下单":"")))await act({action:"resume"})}else if(confirm("暂停开新单？挂着的单会当场撤掉"))await act({action:"pause",arg:"控制台"})};
   $("withdraw").onclick=async()=>{if(confirm("撤掉规则吃单所有挂着的单？"))await act({action:"withdraw"})};
   // the rules' next windows
   $("next").replaceChildren(h("thead",{},h("tr",{},["规则","买","价格","下一场（北京）","对手挂单时刻","现在"].map(x=>h("th",{},x)))),
@@ -195,7 +204,7 @@ function renderState(s){
   lines.push("预先签好 "+p.presigned+" 张，下单时用上 "+p.presign_hits+" 张；推送当场处理 "+p.first_ticks+" 次"+(s.fast_line?"｜"+s.fast_line:""));
   $("speed").replaceChildren(...lines.map(x=>h("div",{class:"line"},x)));
   $("errors").replaceChildren(...((s.errors||[]).length?s.errors.map(e=>h("div",{class:"line"},h("span",{class:"tiny"},bj(e.at)+" "),e.text)):[h("div",{class:"empty"},"没有")]));
-  if(!settingsShown){renderSettings(s.settings||[],s.settings_dropped||[]);settingsShown=true}}
+}
 async function act(body){try{const r=await post("api/control",body);toast(r.message||"好了",!r.ok)}catch(e){toast(e.message,true)}await loadState()}
 async function report(action,busy){const box=$("report");box.classList.remove("hide");box.textContent=busy;
   for(const id of["check","test"])$(id).disabled=true;
@@ -204,7 +213,14 @@ async function report(action,busy){const box=$("report");box.classList.remove("h
 $("check").onclick=()=>report("check","🔎 自检中，几秒后出结果…");
 $("test").onclick=()=>{if(confirm("挂单测试：在一个撮合已开启的市场挂一张约 $1、远低于市价的买单（不会成交），查到后马上撤掉。继续？"))report("test","🧪 挂单测试中…")};
 function fmtv(f,v){if(f.kind==="choice")return(f.presets.find(o=>o[0]===v)||[v,v])[1];if(v==="0"&&f.zero)return"0（"+f.zero+"）";if(f.unit==="$")return"$"+v;return v+(f.unit?" "+f.unit:"")}
-async function saveField(body){try{const r=await post("api/settings",body);toast(r.message,!r.ok);if(r.ok||r.applied)await refreshSettings()}catch(e){toast(e.message,true)}}
+// what is typed and not saved yet, by field: kept when the fields are drawn again (another one saved)
+const drafts={};
+async function saveField(body){try{let r=await post("api/settings",body);
+  // (one that lets more be risked: the service says what, and saves it only once it is sent again as sure)
+  if(r.confirm){if(!confirm("这样改会放宽：\n· "+r.confirm.join("\n· ")+"\n\n确定要改吗？"))return;r=await post("api/settings",{...body,sure:true})}
+  toast(r.message,!r.ok);
+  if(r.ok||r.applied){const done=body.reset==="all"?Object.keys(drafts):body.reset||Object.keys(body.values||{});for(const k of done)delete drafts[k];await refreshSettings()}}
+  catch(e){toast(e.message,true)}}
 function renderSettings(groups,dropped){
   const box=$("settings");box.replaceChildren();
   if(dropped.length)box.append(h("p",{class:"warn"},"启动时这些网页保存的值和设置文件冲突，已删掉："+dropped.join("、")));
@@ -212,6 +228,10 @@ function renderSettings(groups,dropped){
     const grid=h("div",{class:"fields"});
     for(const f of g.fields){
       const input=f.kind==="choice"?null:h("input",{value:f.value,inputmode:f.kind==="number"?"decimal":null,"aria-label":f.label});
+      const mark=h("span",{class:"unsaved hide"},"改了还没保存");
+      const marked=()=>mark.classList.toggle("hide",!(f.key in drafts));
+      if(input){if(f.key in drafts){if(drafts[f.key]===f.value)delete drafts[f.key];else input.value=drafts[f.key]}
+        input.oninput=()=>{if(input.value===f.value)delete drafts[f.key];else drafts[f.key]=input.value;marked()};marked()}
       const presets=f.kind==="choice"?f.presets.map(o=>h("button",{type:"button",class:o[0]===f.value?"sel":null,onclick:()=>saveField({values:{[f.key]:o[0]}})},o[1]))
         :f.presets.map(v=>h("button",{type:"button",class:v===f.value?"sel":null,onclick:()=>saveField({values:{[f.key]:v}})},fmtv(f,v)));
       const reset=f.saved?h("button",{class:"b",type:"button",onclick:()=>saveField({reset:[f.key]})},"恢复部署设置"):null;
@@ -219,12 +239,12 @@ function renderSettings(groups,dropped){
         h("div",{class:"fh"},h("b",{},f.label),h("span",{class:"tiny"},"现在"),h("span",{class:"cur"},fmtv(f,f.value)),
           h("span",{class:"pill"+(f.saved?" warn":"")},f.saved?"网页保存":"部署设置")),
         h("div",{class:"presets"},presets),
-        input||reset?h("div",{class:"row"},input,input?h("button",{class:"b",type:"button",onclick:()=>saveField({values:{[f.key]:input.value}})},"保存"):null,reset):null,
+        input||reset?h("div",{class:"row"},input,input?h("button",{class:"b",type:"button",onclick:()=>saveField({values:{[f.key]:input.value}})},"保存"):null,reset,mark):null,
         h("details",{},h("summary",{},"说明"),h("p",{},f.help))))}
     box.append(h("h3",{},g.group),grid)}
   if(groups.some(g=>g.fields.some(f=>f.saved)))box.append(h("div",{class:"row",style:"margin-top:12px"},
     h("button",{class:"b danger",type:"button",onclick:()=>{if(confirm("所有网页保存的设置都回到设置文件里的值？"))saveField({reset:"all"})}},"全部恢复部署设置")))}
-async function refreshSettings(){try{const s=await api("api/state");state=s;renderState(s);renderSettings(s.settings||[],s.settings_dropped||[])}catch(e){toast(e.message,true)}}
+async function refreshSettings(){try{const s=await api("api/settings");settingsEpoch=s.epoch;renderSettings(s.groups||[],s.dropped||[])}catch(e){toast(e.message,true)}}
 
 // ---------- 复盘 ----------
 let range="30";

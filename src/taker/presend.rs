@@ -150,13 +150,6 @@ impl Taker {
         (slice * Decimal::from(p.part.max(1))).min(Decimal::from(most))
     }
 
-    /// The most a window of ``shares`` may come to, its pre-sent orders all meeting one large offer (presend_ceiling()), or by
-    /// its own order.
-    fn presend_most(&self, shares: i64) -> i64 {
-        let slice = Decimal::from(self.settings.presend.shares.min(shares));
-        shares.max(dec_f64(self.presend_ceiling(shares, slice)) as i64)
-    }
-
     /// The dense pre-sent orders' real pace: how many of a window's may be on their way at once — by RULE_PRESEND_PART, the
     /// ceiling and the money left (clamp()) —, and the ms between two that leaves, each holding its shares PRESEND_FLIGHT_MS
     /// until its fate is known. By the first of the rules that pre-send now; None without one.
@@ -198,7 +191,7 @@ impl Taker {
             let most: Vec<(&str, i64)> = ["gold", "oil"]
                 .into_iter()
                 .filter(|m| s.on(m))
-                .map(|m| (crate::rules::market_name(m), self.presend_most(s.shares_of(m))))
+                .map(|m| (crate::rules::market_name(m), s.window_most(s.shares_of(m))))
                 .collect();
             let said = match most.as_slice() {
                 [(_, a), (_, b)] if a != b => most.iter().map(|(n, m)| format!("{n} {m} 份")).collect::<Vec<_>>().join("、"),

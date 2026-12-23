@@ -585,6 +585,16 @@ impl RuleSettings {
     pub fn shares_for(&self, rule: &crate::rules::Rule) -> i64 {
         if rule.momentum && self.hedge_shares > 0 { self.hedge_shares } else { self.shares_of(rule.market) }
     }
+    /// The most a window of ``shares`` may come to: its own shares — or, its pre-sent orders all meeting one large offer,
+    /// RULE_PRESEND_PART of them at RULE_PRESEND_SHARES each, RULE_PRESEND_OVER_SHARES past the window's shares at the most.
+    pub fn window_most(&self, shares: i64) -> i64 {
+        let p = &self.presend;
+        if p.ms <= 0.0 || p.shares <= 0 {
+            return shares;
+        }
+        let most = shares.saturating_add(p.over.unwrap_or(shares));
+        shares.max(p.shares.min(shares).saturating_mul(p.part.max(1)).min(most))
+    }
     pub fn with_mode(&self, mode: &str) -> RuleSettings {
         RuleSettings { mode: mode.to_string(), ..self.clone() }
     }

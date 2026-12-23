@@ -4,11 +4,13 @@
 //!   GET  /healthz            "ok" while the taker's loop runs (no key)
 //!   GET  /status             the status in text, what /rules said in huice
 //!   GET  /status.json        a summary in numbers
-//!   GET  /api/state          the control page's data
+//!   GET  /api/state          the control page's data (its settings_epoch moves when the settings change)
+//!   GET  /api/settings       the settings the page shows, each with its value, presets and help
 //!   GET  /api/review?days=30 the review page's data (7 / 30 / 90 / all)
 //!   GET  /api/records.csv    every order of every window
 //!   POST /api/control        {"action": "pause" | "resume" | "mode" | "withdraw" | "check" | "test" | "trial", "arg": ...}
-//!   POST /api/settings       {"values": {"RULE_GOLD_SHUT_CENTS": "60", ...}} or {"reset": ["RULE_…"] (empty: all)}
+//!   POST /api/settings       {"values": {"RULE_GOLD_SHUT_CENTS": "60", ...}} or {"reset": ["RULE_…"]} / {"reset": "all"}; one
+//!                            that lets more be risked (console::loosened) is answered with what, and saved with "sure": true
 //!   POST /pause  /resume  /mode?to=off|paper|on   (rt.sh)
 //!
 //! With STATUS_KEY set every path but / and /healthz needs it (?key=… or the X-Status-Key header). Every POST also needs the
@@ -23,7 +25,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-pub const PAGE: &str = include_str!("../web/console.html");
+pub const PAGE: &str = include_str!("../web/index.html");
 pub const MAX_BODY: usize = 65_536;
 /// Requests served at once (more are closed at once), and the pause after a failed accept.
 pub const MAX_CONNECTIONS: usize = 32;
@@ -156,6 +158,10 @@ pub async fn route(
             }
             "/status.json" => json_reply(200, me.borrow().summary()),
             "/api/state" => json_reply(200, me.borrow().state()),
+            "/api/settings" => {
+                let t = me.borrow();
+                json_reply(200, json!({"epoch": t.settings_epoch, "groups": t.settings_view(), "dropped": t.settings_dropped}))
+            }
             "/api/review" => {
                 let raw = query.get("days").cloned().unwrap_or_else(|| "30".into());
                 let days = if raw == "all" {
@@ -172,7 +178,7 @@ pub async fn route(
                 reply(200, "text/csv; charset=utf-8", format!("\u{feff}{}", crate::review::records_csv(&me.borrow().recs)))
             }
             _ => {
-                let post_only = ["/pause", "/resume", "/mode", "/api/control", "/api/settings"].contains(&path);
+                let post_only = ["/pause", "/resume", "/mode", "/api/control"].contains(&path);
                 let api_like = ["/pause", "/resume", "/mode", "/api/"].iter().any(|p| path.starts_with(p));
                 reply(if post_only { 405 } else { 404 }, TEXT, if api_like { "use POST" } else { "not found" })
             }
@@ -218,15 +224,28 @@ pub async fn route(
             }
         }
         "/api/settings" => {
+            // (one that lets more be risked is asked about first: "confirm" has what, in words — sent again with "sure": true)
+            let sure = data.get("sure") == Some(&Value::Bool(true));
+            let ask = |what: Vec<String>| json_reply(200, json!({"ok": false, "confirm": what, "message": "这次改动会放宽，确认后再改"}));
             if let Some(reset) = data.get("reset") {
-                match reset_keys(reset) {
-                    Ok(None) => control::reset_settings(me, None).await,
-                    Ok(Some(keys)) => control::reset_settings(me, Some(&keys)).await,
+                let keys = match reset_keys(reset) {
+                    Ok(keys) => keys,
                     Err(why) => return json_reply(400, json!({"ok": false, "message": why})),
+                };
+                let looser = me.borrow().reset_loosens(keys.as_deref());
+                if !sure && !looser.is_empty() {
+                    return ask(looser);
                 }
+                control::reset_settings(me, keys.as_deref(), control::By::Page).await
             } else {
                 match data.get("values").and_then(Value::as_object) {
-                    Some(values) if !values.is_empty() => control::save_settings(me, values).await,
+                    Some(values) if !values.is_empty() => {
+                        let looser = me.borrow().save_loosens(values);
+                        if !sure && !looser.is_empty() {
+                            return ask(looser);
+                        }
+                        control::save_settings(me, values, control::By::Page).await
+                    }
                     _ => return json_reply(400, json!({"ok": false, "message": "没有要保存的值"})),
                 }
             }

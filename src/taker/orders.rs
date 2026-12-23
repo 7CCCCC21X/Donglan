@@ -405,8 +405,30 @@ async fn ask_withdrawn(me: &Me, api: &Rc<PredictApi>, resting: &[(String, String
 }
 
 /// Every real order of this taker still on the book asked to be withdrawn now (the pause, a stop); one whose answer went
-/// missing looked for by its hash, after them. The line for the reply; "" when there is no real order out.
+/// missing looked for by its hash, after them. The line for the reply — with the pre-sent orders still on their way, which
+/// nothing withdraws —; "" when there is no real order out.
 pub async fn withdraw_all(me: &Me, why: &str) -> String {
+    let under_way = {
+        let t = me.borrow();
+        let now = t.now();
+        let real = t.recs.values().filter(|rec| rec.sv("mode") == "on");
+        real.flat_map(rec_orders).filter(|o| !o.t("paper") && !is_final(o.state()) && young_presend(o, now)).count()
+    };
+    let line = withdraw_resting(me, why).await;
+    if under_way == 0 {
+        return line;
+    }
+    let also = format!("{under_way} 张预发单刚发出、还在路上：撤不了，1 秒内出结果，碰上卖单的那张照样成交");
+    if line.is_empty() { also } else { format!("{line}\n另有 {also}") }
+}
+
+/// A pre-sent order within PRESEND_READ_MS of going out: a MARKET one Predict ends itself — never resting, and its removal
+/// maybe still locked: never asked beside the resting ones, whose withdrawal it could take down with it.
+fn young_presend(o: &Obj, now: i64) -> bool {
+    o.t("presend") && now - o.i("at") < PRESEND_READ_MS
+}
+
+async fn withdraw_resting(me: &Me, why: &str) -> String {
     {
         // (an order a process gone left "placing" — on its way no more, its answer never to come —: looked for by its hash
         // as one whose answer was lost, as follow() takes it — never left out as "still on its way")
@@ -437,11 +459,7 @@ pub async fn withdraw_all(me: &Me, why: &str) -> String {
                 continue;
             }
             for o in rec_orders(rec) {
-                // (a pre-sent order within PRESEND_READ_MS of going out: a MARKET one Predict ends itself — never resting, and
-                // its removal maybe still locked: never asked beside the resting ones, whose withdrawal it could take down
-                // with it)
-                let young_presend = o.t("presend") && now - o.i("at") < PRESEND_READ_MS;
-                if !o.t("paper") && !is_final(o.state()) && !young_presend {
+                if !o.t("paper") && !is_final(o.state()) && !young_presend(o, now) {
                     out.push((key.clone(), o.s("hash"), o.s("id"), o.state().to_string()));
                 }
             }
@@ -640,13 +658,7 @@ pub async fn executions(me: &Me) {
         }
         // (a P&L worked out again at the prices read may reach the day's loss stop: latched now, as a settlement's — a profit
         // settled later in this turn does not lift it)
-        if t.hold_loss_stop() {
-            let today = t.today_pnl();
-            t.alarm(&format!(
-                "⛔ 按 Predict 的实际成交价重算后，规则吃单今日已结算 {}，到了 RULE_MAX_DAILY_LOSS_USD 的停机线：今天不再开新单（明天自动恢复；/resume 从现在的盈亏起再给一个额度）",
-                money(today)
-            ));
-        }
+        t.check_loss_stop("按 Predict 的实际成交价重算后，");
     }
     let mut t = me.borrow_mut();
     tell_fills(&mut t);
@@ -1005,16 +1017,7 @@ pub async fn settle(me: &Me) {
             }
         ));
         if mode == "on" {
-            if let Some(floor) = t.loss_floor() {
-                let today = day_pnl(&t.recs, &day_of(now));
-                if today <= floor {
-                    t.hold_loss_stop();
-                    t.alarm(&format!(
-                        "⛔ 规则吃单今日已结算 {}，到了 RULE_MAX_DAILY_LOSS_USD 的停机线：今天不再开新单（明天自动恢复；/resume 从现在的盈亏起再给一个额度）",
-                        money(today)
-                    ));
-                }
-            }
+            t.check_loss_stop("");
         }
     }
 }

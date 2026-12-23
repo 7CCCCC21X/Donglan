@@ -13,8 +13,10 @@ use base64::Engine;
 use futures_util::future::LocalBoxFuture;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+
+mod confirm;
 
 pub const KEY: &str = "0x4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c";
 pub const TOKEN_UP: &str = "1111111111111111111111";
@@ -1389,7 +1391,9 @@ fn status_text_and_state() {
         let state = r.me.borrow().state();
         assert_eq!(state["mode"], "on");
         assert_eq!(state["rules"].as_array().unwrap().len(), 9);
-        assert!(state["settings"].as_array().unwrap().len() == 5); // (gold, oil, the limits, the pre-sent orders, the US stocks)
+        assert!(state.get("settings").is_none()); // (read apart, when settings_epoch moves: not every 3 s)
+        let view = r.me.borrow().settings_view();
+        assert_eq!(view.as_array().unwrap().len(), 5); // (gold, oil, the limits, the pre-sent orders, the US stocks)
         let summary = r.me.borrow().summary();
         assert_eq!(summary["windows"][0]["slug"], slug_of(start()));
     });
@@ -1532,13 +1536,13 @@ fn settings_save_check_reset_and_mode() {
         let r = rig(start() - 3_600_000, &[("RULE_TAKER", "paper")]);
         let mut values = serde_json::Map::new();
         values.insert("RULE_GOLD_SHUT_CENTS".into(), json!("61"));
-        assert!(matches!(control::save_settings(&r.me, &values).await, control::SaveResult::Done(m) if m.contains("已保存")));
+        assert!(matches!(control::save_settings(&r.me, &values, control::By::Page).await, control::SaveResult::Done(m) if m.contains("已保存")));
         assert_eq!(r.me.borrow().settings.price("gold_shut"), 61);
         values.insert("RULE_GOLD_SHUT_CENTS".into(), json!("99"));
-        assert!(matches!(control::save_settings(&r.me, &values).await, control::SaveResult::Refused(_)));
+        assert!(matches!(control::save_settings(&r.me, &values, control::By::Page).await, control::SaveResult::Refused(_)));
         assert_eq!(r.me.borrow().settings.price("gold_shut"), 61);
         assert!(
-            matches!(control::reset_settings(&r.me, None).await, control::SaveResult::Done(m) if m.contains("已恢复部署设置"))
+            matches!(control::reset_settings(&r.me, None, control::By::Page).await, control::SaveResult::Done(m) if m.contains("已恢复部署设置"))
         );
         assert_eq!(r.me.borrow().settings.price("gold_shut"), 58);
         // the mode never above the settings file's RULE_TAKER
@@ -1812,7 +1816,7 @@ fn telegram_settings_and_review() {
         settle_tasks().await;
         assert_eq!(r.me.borrow().loss_cap, 50.0);
         assert_eq!(fake.last("answerCallbackQuery")["text"], "这个按钮已经过时，重新打开设置");
-        // back to the settings file's value
+        // back to the settings file's value (nothing wired to say what it loosens: done at once — tests/confirm.rs has the asking)
         tg.on_update(&tap("r:RULE_MAX_DAILY_LOSS_USD"));
         settle_tasks().await;
         assert_eq!(r.me.borrow().loss_cap, 0.0);
@@ -3070,7 +3074,7 @@ fn a_mode_switched_while_a_save_waits_for_the_disk_stays() {
         let save = tokio::task::spawn_local(async move {
             let mut values = serde_json::Map::new();
             values.insert("RULE_GOLD_SHUT_CENTS".into(), json!("61"));
-            control::save_settings(&me, &values).await
+            control::save_settings(&me, &values, control::By::Page).await
         });
         crate::sync::sleep(0.05).await;
         let me = r.me.clone();
@@ -3100,9 +3104,8 @@ fn a_save_the_disk_did_not_take_is_never_told_as_saved() {
         let q = HashMap::new();
         let mut h = HashMap::new();
         h.insert("x-rt".to_string(), "1".to_string());
-        let reply =
-            crate::server::route(&r.me, "", "POST", "/api/settings", &q, &h, br#"{"values":{"RULE_GOLD_SHUT_CENTS":"62"}}"#)
-                .await;
+        let body = br#"{"values":{"RULE_GOLD_SHUT_CENTS":"62"},"sure":true}"#;
+        let reply = crate::server::route(&r.me, "", "POST", "/api/settings", &q, &h, body).await;
         let v: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(v["ok"], false, "{v}");
         assert_eq!(v["applied"], true, "{v}");
@@ -3281,11 +3284,11 @@ fn a_resumed_day_s_floor_follows_the_cap_and_may_be_zero() {
         // the cap tightened to $5 the same day: counted from the P&L at the resume, -$17 — under it now, stopped at once
         let mut values = serde_json::Map::new();
         values.insert("RULE_MAX_DAILY_LOSS_USD".into(), json!("5"));
-        assert!(matches!(control::save_settings(&r.me, &values).await, control::SaveResult::Done(_)));
+        assert!(matches!(control::save_settings(&r.me, &values, control::By::Page).await, control::SaveResult::Done(_)));
         assert_eq!(r.me.borrow().loss_floor(), Some(-17.0));
         assert!(r.me.borrow().block(0.0, None).contains("停机线"), "{}", r.me.borrow().block(0.0, None));
         // and back to the deploy's $10: -$22 again (the stop reached meanwhile holds until /resume)
-        assert!(matches!(control::reset_settings(&r.me, None).await, control::SaveResult::Done(_)));
+        assert!(matches!(control::reset_settings(&r.me, None, control::By::Page).await, control::SaveResult::Done(_)));
         assert_eq!(r.me.borrow().loss_floor(), Some(-22.0));
     });
     // the console's button resumes a loss stop as well as a pause, asked first
@@ -3589,7 +3592,7 @@ fn a_reset_of_the_wrong_shape_resets_nothing() {
         let mut values = serde_json::Map::new();
         values.insert("RULE_GOLD_SHUT_CENTS".into(), json!("61"));
         values.insert("RULE_MAX_DAY_USD".into(), json!("100"));
-        assert!(matches!(control::save_settings(&r.me, &values).await, control::SaveResult::Done(_)));
+        assert!(matches!(control::save_settings(&r.me, &values, control::By::Page).await, control::SaveResult::Done(_)));
         let q = HashMap::new();
         let mut h = HashMap::new();
         h.insert("x-rt".to_string(), "1".to_string());
@@ -3611,7 +3614,7 @@ fn a_reset_of_the_wrong_shape_resets_nothing() {
             crate::server::route(&r.me, "", "POST", "/api/settings", &q, &h, br#"{"reset":["RULE_GOLD_SHUT_CENTS"]}"#).await;
         assert_eq!(reply.status, 200, "{}", reply.body);
         assert_eq!((r.me.borrow().saved_settings.len(), r.me.borrow().settings.max_day_usd), (1, 100.0));
-        let reply = crate::server::route(&r.me, "", "POST", "/api/settings", &q, &h, br#"{"reset":"all"}"#).await;
+        let reply = crate::server::route(&r.me, "", "POST", "/api/settings", &q, &h, br#"{"reset":"all","sure":true}"#).await;
         assert_eq!(reply.status, 200, "{}", reply.body);
         assert!(r.me.borrow().saved_settings.is_empty());
     });
@@ -5255,7 +5258,7 @@ fn a_market_switched_off_sends_nothing_more_at_once() {
         let r = presend_rig(2_000, &[]).await;
         presend_turn(&r).await;
         assert_eq!(r.created().len(), 1, "{}", r.word());
-        assert!(matches!(control::save_settings(&r.me, &off).await, control::SaveResult::Done(_)));
+        assert!(matches!(control::save_settings(&r.me, &off, control::By::Page).await, control::SaveResult::Done(_)));
         assert!(!r.me.borrow().settings.on("gold"));
         assert!(r.me.borrow().track.get(&slug_of(start())).is_none(), "let go at once, not at the next plan");
         for _ in 0..5 {
@@ -5266,7 +5269,7 @@ fn a_market_switched_off_sends_nothing_more_at_once() {
         // switched back on: followed again there and then
         let mut on = serde_json::Map::new();
         on.insert("RULE_GOLD".into(), json!("on"));
-        assert!(matches!(control::save_settings(&r.me, &on).await, control::SaveResult::Done(_)));
+        assert!(matches!(control::save_settings(&r.me, &on, control::By::Page).await, control::SaveResult::Done(_)));
         assert!(r.me.borrow().track.get(&slug_of(start())).is_some());
         // the pre-sending's own check: a window followed still when the switch went off (as a save without the plan made);
         // and the order signed ahead for it, the same
@@ -5676,10 +5679,9 @@ fn the_pre_sent_orders_settings_are_changed_while_the_service_runs() {
         {
             assert!(listed.contains(key), "{key}: {listed}");
         }
-        let state = r.me.borrow().state();
+        let view = r.me.borrow().settings_view();
         let field = |key: &str| -> Value {
-            state["settings"]
-                .as_array()
+            view.as_array()
                 .unwrap()
                 .iter()
                 .flat_map(|g| g["fields"].as_array().unwrap().iter())
@@ -5695,7 +5697,7 @@ fn the_pre_sent_orders_settings_are_changed_while_the_service_runs() {
             (field("RULE_PRESEND_TAIL_MS")["value"].as_str(), field("RULE_PRESEND_TAIL_MS")["saved"].as_bool()),
             (Some("200"), Some(false))
         );
-        assert_eq!(state["presend"]["every_ms"].as_f64(), Some(40.0));
+        assert_eq!(r.me.borrow().state()["presend"]["every_ms"].as_f64(), Some(40.0));
         // back to the settings file's (none there: off) — no more orders, the wallet's events let go of at the next turn's upkeep
         assert!(control::command(&r.me, "/reset", "RULE_PRESEND_MS").await.contains("✅"));
         assert_eq!(r.me.borrow().settings.presend.ms, 0.0);
@@ -9688,23 +9690,32 @@ fn the_trial_is_asked_for_from_the_console_the_script_and_telegram() {
         let said = crate::server::route(&r.me, "", "POST", "/api/control", &q, &h, br#"{"action":"trial","arg":"last"}"#).await;
         assert_eq!(serde_json::from_str::<Value>(&said.body).unwrap(), json!({"ok": true, "message": told}));
         assert_eq!(r.created().len(), sent);
-        // Telegram: a trial that sends orders says at once that it is under way; one asked for the last result, or mistyped,
-        // is answered and no more
+        // Telegram: a trial that sends orders asks first, and says at once that it is under way when its yes is tapped; one
+        // asked for the last result, or mistyped, is answered and no more
         let fake = FakeTelegram::new(|_| Ok(br#"{"ok":true,"result":true}"#.to_vec()));
         let tg = Rc::new(crate::telegram::Telegram::new("", &[], 42, true, true, "222:commands", fake.clone()));
         *tg.handler.borrow_mut() = Some(Rc::new(|c: String, a: String| Box::pin(async move { format!("答复 {c}[{a}]") })));
         for (n, text) in ["/trial last", "/trial", "/trial  Buy ", "/trial sell"].iter().enumerate() {
             tg.on_update(&json!({"update_id": n + 1, "message": {"text": text, "chat": {"id": 42}, "from": {"id": 42}}}));
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
+            settle_tasks().await;
             tg.drain(2.0).await;
+            let yes = fake.last("sendMessage")["reply_markup"]["inline_keyboard"][0][0]["callback_data"].clone();
+            if yes.is_string() {
+                tg.on_update(&json!({"update_id": 9, "callback_query": {"id": "q", "data": yes, "from": {"id": 42},
+                                     "message": {"message_id": 70 + n, "chat": {"id": 42}}}}));
+                settle_tasks().await;
+                tg.drain(2.0).await;
+            }
         }
         let texts: Vec<String> =
             fake.calls.borrow().iter().filter(|(m, _)| m == "sendMessage").map(|(_, b)| b.s("text")).collect();
+        let asked: Vec<&String> = texts.iter().filter(|t| t.contains("确定要做小单实测")).collect();
+        assert!(asked.len() == 2 && asked[1].contains("真实买入约 $1"), "{asked:?}");
+        let texts: Vec<&String> = texts.iter().filter(|t| !t.contains("确定要做小单实测")).collect();
         let under_way = "🧪 小单实测中（约 21 张 $1 的市价买单，每张最高 1¢，不会成交；/trial buy 另外真实买入约 $1），约半分钟后发来结果…";
         assert_eq!(
             texts,
-            ["答复 /trial[last]", under_way, "答复 /trial[]", under_way, "答复 /trial[Buy]", "答复 /trial[sell]"],
+            ["答复 /trial[last]", under_way, "答复 /trial[]", under_way, "答复 /trial[buy]", "答复 /trial[sell]"],
             "{texts:?}"
         );
     });

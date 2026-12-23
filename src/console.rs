@@ -6,6 +6,7 @@
 //! here — it has its own switch, never above the settings file's RULE_TAKER; nor are the keys, the wallet or the chain.
 use crate::clock::day_spans_text;
 use crate::config::{Env, RULE_LIVE_KEYS, RULE_SETTING_KEYS, RuleSettings, bounded};
+use crate::rules::{RULES, Rule, live_price_of, market_name};
 use crate::util::g;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -688,6 +689,121 @@ pub fn build(base: &Env, saved: &Saved, mode: &str) -> Result<(RuleSettings, f64
     let settings = RuleSettings::parse(&merged, Some(mode))?;
     let cap = bounded(&merged, "RULE_MAX_DAILY_LOSS_USD", 0.0, 0.0, 1_000_000.0, false)?;
     Ok((settings, cap))
+}
+
+/// What a change of the settings lets the taker risk more than now, in words — [] for one that only tightens, or changes
+/// nothing of the kind: a day's limit raised or taken away, a rule put on real orders, a higher price, more shares a window, a
+/// weaker signal enough. What a tapped button, or a click on the page, asks a "yes" for (one that tightens is in force at once).
+/// Judged on the settings themselves, before and after (each with its daily loss stop): never on the text of a value.
+pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Vec<String> {
+    let ((b, b_cap), (a, a_cap)) = (before, after);
+    let mut out: Vec<String> = vec![];
+    let mut say = |line: String| {
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    };
+    for (name, was, now) in [("每天最多花", b.max_day_usd, a.max_day_usd), ("今日亏损停机线", b_cap, a_cap)] {
+        if was > 0.0 && now <= 0.0 {
+            say(format!("{name}：${} → 不限", g(was)));
+        } else if was > 0.0 && now > was {
+            say(format!("{name}：${} → ${}", g(was), g(now)));
+        }
+    }
+    let real = |s: &RuleSettings, r: &Rule| s.on(r.market) && !s.paper_rule(r.key);
+    // (a rule's prices before its windows: one, or 黄金休市 4 档's four)
+    let prices = |s: &RuleSettings, r: &Rule| -> Vec<i64> {
+        if !real(s, r) {
+            return vec![0; if r.key == "gold_shut" { 4 } else { 1 }];
+        }
+        if r.key != "gold_shut" {
+            return vec![s.price(r.key)];
+        }
+        s.shut_each.iter().map(|own| own.unwrap_or_else(|| s.price(r.key))).collect()
+    };
+    let raised = |was: i64, now: i64| if was == 0 { format!("开始真买，最高 {now}¢") } else { format!("最高 {was}¢ → {now}¢") };
+    for rule in RULES.iter().filter(|r| !r.stock()) {
+        let pairs: Vec<(i64, i64)> = prices(b, rule).into_iter().zip(prices(a, rule)).collect();
+        if pairs.iter().all(|p| *p == pairs[0]) {
+            let (was, now) = pairs[0];
+            if now > was {
+                say(format!("{}：{}", rule.name, raised(was, now)));
+            }
+        } else {
+            for (slot, (was, now)) in pairs.iter().enumerate().filter(|(_, (was, now))| now > was) {
+                say(format!("{}第 {} 场：{}", rule.name, slot + 1, raised(*was, *now)));
+            }
+        }
+        let live = |s: &RuleSettings| if real(s, rule) { live_price_of(s, rule) } else { 0 };
+        if live(a) > live(b) {
+            say(format!("{}盘中：{}", rule.name, raised(live(b), live(a))));
+        }
+        // (its shares: what a window may come to at the most, the pre-sent orders' overbuying with them)
+        let bought = |s: &RuleSettings| prices(s, rule).iter().any(|c| *c > 0) || live(s) > 0;
+        let blind = !rule.follow && !rule.momentum;
+        let most = |s: &RuleSettings| if blind { s.window_most(s.shares_for(rule)) } else { s.shares_for(rule) };
+        if bought(b) && bought(a) && most(a) > most(b) {
+            let who = if rule.momentum { rule.name } else { market_name(rule.market) };
+            say(format!("{who}一场最多可能买到：{} → {} 份", most(b), most(a)));
+        }
+        if rule.follow && bought(a) {
+            let (was, now) = (&b.follow, &a.follow);
+            for (what, was, now) in [("开场前", was.bps, now.bps), ("盘中", was.live_bps, now.live_bps)] {
+                if now < was {
+                    say(format!("{}{what}的门槛降低：{} → {} 基点", rule.name, g(was), g(now)));
+                }
+            }
+            if now.from_s > was.from_s {
+                say(format!("{}提早开始买：开场前 {} → {} 秒", rule.name, g(was.from_s), g(now.from_s)));
+            }
+            if now.mid_bps != was.mid_bps {
+                say(format!("{}的中性点改了（会改变选涨还是选跌）：{} → {} 基点", rule.name, g(was.mid_bps), g(now.mid_bps)));
+            }
+        }
+        if rule.market == "gold" && !rule.momentum && live(a) > 0 {
+            let (was, now) = (&b.gold_live, &a.gold_live);
+            if was.by_premium() && !now.by_premium() {
+                say("黄金盘中改回按“指数领先”判断（买得更多，准的比例低一些）".into());
+            } else if now.by_premium() && was.by_premium() && now.bps < was.bps {
+                say(format!("黄金盘中的门槛降低：{} → {} 基点", g(was.bps), g(now.bps)));
+            }
+            if now.by_premium() && was.by_premium() && now.mid_bps != was.mid_bps {
+                say(format!("黄金盘中的中性点改了：{} → {} 基点", g(was.mid_bps), g(now.mid_bps)));
+            }
+        }
+    }
+    if a.index_hold_s < b.index_hold_s {
+        say(format!("信号要保持的时间缩短：{} → {} 秒", g(b.index_hold_s), g(a.index_hold_s)));
+    }
+    if a.presend.ms > 0.0 && b.presend.ms <= 0.0 {
+        say("打开预发单（卖单出现之前就发市价买单）".into());
+    }
+    if a.stock.mode == "on" {
+        let (was, now) = (&b.stock, &a.stock);
+        if was.mode != "on" {
+            say(format!("美股规则开始真买：最高 {}¢，每场 {} 份", now.cents, now.shares));
+        } else {
+            if now.cents > was.cents {
+                say(format!("美股：最高 {}¢ → {}¢", was.cents, now.cents));
+            }
+            if now.shares > was.shares {
+                say(format!("美股每场：{} → {} 份", was.shares, now.shares));
+            }
+            let more: Vec<&str> = now.symbols.iter().filter(|s| !was.symbols.contains(s)).copied().collect();
+            if !more.is_empty() {
+                say(format!("美股多做：{}", more.join("、")));
+            }
+            if was.sides != "both" && now.sides != was.sides {
+                say("美股买的方向改了".into());
+            }
+            for (what, was, now) in [("D", was.d_bps, now.d_bps), ("S", was.s_bps, now.s_bps)] {
+                if now < was {
+                    say(format!("美股 {what} 的门槛降低：{} → {} 基点", g(was), g(now)));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// At a start: the saved values that still parse over this settings file (it may have changed since); the others dropped one by

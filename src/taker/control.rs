@@ -182,7 +182,7 @@ async fn set_command(me: &Me, args: &str) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    match save_settings(me, &values).await {
+    match save_settings(me, &values, By::Bot).await {
         SaveResult::Done(_) if many => format!("✅ 已保存 {} 项：\n{}", pairs.len(), shown.join("\n")),
         SaveResult::Done(m) => format!("✅ {m}"),
         SaveResult::NotOnDisk(m) => format!("⚠️ {m}"),
@@ -231,7 +231,7 @@ async fn reset_command(me: &Me, args: &str) -> String {
     if keys.is_empty() {
         return RESET_USAGE.into();
     }
-    match reset_settings(me, Some(&keys)).await {
+    match reset_settings(me, Some(&keys), By::Bot).await {
         SaveResult::Done(m) => format!("✅ {m}"),
         SaveResult::NotOnDisk(m) => format!("⚠️ {m}"),
         SaveResult::Refused(m) => format!("❌ 没改：{m}"),
@@ -1635,6 +1635,13 @@ pub enum SaveResult {
     Refused(String),
 }
 
+/// Who changed a setting: the page, or the bot — whose reply already tells the admin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Page,
+    Bot,
+}
+
 /// The wait for a change of the operator's to reach the disk; the line to add when it did not.
 async fn on_disk(me: &Me, what: &str, back: &str) -> String {
     let waiter = {
@@ -1655,7 +1662,7 @@ async fn on_disk(me: &Me, what: &str, back: &str) -> String {
 /// nothing), in force at once — in the same step as the check, so nothing (a mode switched meanwhile, another save) can come
 /// between them — and saved; the windows planned again with it at the next tick. The reply waits for the disk and says so
 /// when the write did not get there.
-pub async fn save_settings(me: &Me, values: &serde_json::Map<String, Value>) -> SaveResult {
+pub async fn save_settings(me: &Me, values: &serde_json::Map<String, Value>, by: By) -> SaveResult {
     let values = match console::clean(values) {
         Ok(v) => v,
         Err(e) => return SaveResult::Refused(e),
@@ -1677,21 +1684,25 @@ pub async fn save_settings(me: &Me, values: &serde_json::Map<String, Value>) -> 
         t.loss_cap = cap;
         t.store.put(console::SAVED, &Value::Object(as_json));
         t.configure(settings);
-        t.hold_loss_stop();
+        t.check_loss_stop("改了设置后，");
         // (each with what 0 means where it is not plain, and what was in force before)
         values.iter().map(|(k, v)| console::receipt(k, v, before.get(k))).collect::<Vec<_>>().join("、")
     };
     let late = on_disk(me, "设置", "回到改之前的值").await;
     if !late.is_empty() {
-        me.borrow().alarm(&format!("⚙️ 规则吃单设置已改（控制台）：{names}\n{late}"));
+        me.borrow().alarm(&format!("⚙️ 规则吃单设置已改：{names}\n{late}"));
         return SaveResult::NotOnDisk(format!("{names}：{late}"));
     }
-    me.borrow().notify(&format!("⚙️ 规则吃单设置已改（控制台）：{names}"));
+    match by {
+        By::Page => me.borrow().notify(&format!("⚙️ 规则吃单设置已改（控制台）：{names}")),
+        // (the bot's own reply says it to the admin: told a second time to the other chats alone)
+        By::Bot => me.borrow().notify_others(&format!("⚙️ 规则吃单设置已改（机器人）：{names}")),
+    }
     SaveResult::Done(format!("已保存：{names}"))
 }
 
 /// Back to the settings file's value for these fields (``None``: all of them) — in force at once, as a save is.
-pub async fn reset_settings(me: &Me, keys: Option<&[String]>) -> SaveResult {
+pub async fn reset_settings(me: &Me, keys: Option<&[String]>, by: By) -> SaveResult {
     let names = {
         let mut held = me.borrow_mut();
         let t = &mut *held;
@@ -1711,13 +1722,17 @@ pub async fn reset_settings(me: &Me, keys: Option<&[String]>) -> SaveResult {
         t.loss_cap = cap;
         t.store.put(console::SAVED, &Value::Object(as_json));
         t.configure(settings);
-        t.hold_loss_stop();
+        t.check_loss_stop("改了设置后，");
         keys.iter().filter(|k| console::field(k).is_some()).map(|k| console::label(k)).collect::<Vec<_>>().join("、")
     };
     let names = if names.is_empty() { "（没有网页保存的值）".to_string() } else { names };
     let late = on_disk(me, "恢复部署设置", "回到网页保存的值").await;
     if !late.is_empty() {
         return SaveResult::NotOnDisk(format!("已恢复部署设置：{names}\n{late}"));
+    }
+    match by {
+        By::Page => me.borrow().notify(&format!("⚙️ 规则吃单设置恢复成设置文件的值（控制台）：{names}")),
+        By::Bot => me.borrow().notify_others(&format!("⚙️ 规则吃单设置恢复成设置文件的值（机器人）：{names}")),
     }
     SaveResult::Done(format!("已恢复部署设置：{names}"))
 }
@@ -1763,6 +1778,37 @@ impl Taker {
 
     pub fn settings_view(&self) -> Value {
         console::view(&self.settings, self.loss_cap, &self.saved_settings)
+    }
+
+    /// What saving these values would let it risk more than now, in words (console::loosened): [] when it only tightens — and
+    /// for values that would be refused (the save says why).
+    pub fn save_loosens(&self, values: &serde_json::Map<String, Value>) -> Vec<String> {
+        let Ok(values) = console::clean(values) else { return vec![] };
+        let mut saved = self.saved_settings.clone();
+        saved.extend(values);
+        self.loosens(&saved)
+    }
+
+    /// The same for a reset to the settings file's values (None: every one saved).
+    pub fn reset_loosens(&self, keys: Option<&[String]>) -> Vec<String> {
+        let gone = |k: &String| keys.is_none_or(|keys| keys.contains(k));
+        let saved: Saved = self.saved_settings.iter().filter(|(k, _)| !gone(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.loosens(&saved)
+    }
+
+    /// The same for one field's button on the bot: put to ``value``, or (None) back to the settings file's.
+    pub fn button_loosens(&self, key: &str, value: Option<&str>) -> Vec<String> {
+        match value {
+            Some(value) => self.save_loosens(&[(key.to_string(), json!(value))].into_iter().collect()),
+            None => self.reset_loosens(Some(&[key.to_string()])),
+        }
+    }
+
+    fn loosens(&self, saved: &Saved) -> Vec<String> {
+        match console::build(&self.base_env, saved, &self.settings.mode) {
+            Ok((settings, cap)) => console::loosened((&self.settings, self.loss_cap), (&settings, cap)),
+            Err(_) => vec![],
+        }
     }
 
     /// The review page's numbers, kept 30 s; not worked out in the race's seconds — the one kept is given then.
@@ -1894,7 +1940,7 @@ impl Taker {
                         "native_signing": true, "presigned": self.presigned, "presign_hits": self.presign_hits,
                         "first_ticks": self.first_ticks, "eager": true, "python": "", "runtime": "rust"},
             "errors": self.errors.iter().rev().take(12).map(|(at, text)| json!({"at": at, "text": text})).collect::<Vec<_>>(),
-            "settings": self.settings_view(), "settings_dropped": self.settings_dropped,
+            "settings_epoch": self.settings_epoch, "settings_dropped": self.settings_dropped,
             "fast_line": self.fast_line(now),
         })
     }

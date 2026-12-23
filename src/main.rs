@@ -200,6 +200,8 @@ async fn run_service(config: Config, env: Env) -> i32 {
         *telegram.menu_head.borrow_mut() = Some(Rc::new(move || me3.borrow().menu_head()));
         let me4 = me.clone();
         *telegram.settings_view.borrow_mut() = Some(Rc::new(move || me4.borrow().settings_view()));
+        let me5 = me.clone();
+        *telegram.loosens.borrow_mut() = Some(Rc::new(move |key: &str, value: Option<&str>| me5.borrow().button_loosens(key, value)));
     }
     let stop = me.borrow().stop.clone();
     {

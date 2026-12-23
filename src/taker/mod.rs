@@ -408,6 +408,8 @@ pub struct Taker {
     pub loss_cap: f64,
     pub saved_settings: Saved,
     pub settings_dropped: Vec<String>,
+    /// counted up at every change of the settings: the page reads them again when it moved
+    pub settings_epoch: u64,
     pub review_held: HashMap<i64, (i64, Value)>,
     /// the last 30 days' order timing as last worked out (when, what): speed_30d
     pub speed_held: RefCell<Option<(i64, Option<Obj>)>>,
@@ -690,6 +692,7 @@ impl Taker {
             loss_cap,
             saved_settings,
             settings_dropped,
+            settings_epoch: 0,
             review_held: HashMap::new(),
             speed_held: RefCell::new(None),
             wallet,
@@ -985,6 +988,16 @@ impl Taker {
         }
     }
 
+    /// The same for what the admin was already told by the bot's own reply: to the other chats alone.
+    pub fn notify_others(&self, text: &str) {
+        crate::info!("{text}");
+        if let Some(t) = &self.telegram {
+            if self.config.notify {
+                t.send_others(text);
+            }
+        }
+    }
+
     /// A problem the operator must see: pushed whatever RULE_NOTIFY says, and kept until Telegram takes it.
     pub fn alarm(&self, text: &str) {
         crate::warn!("{text}");
@@ -1058,6 +1071,7 @@ impl Taker {
 
     pub fn configure(&mut self, settings: RuleSettings) {
         self.settings = settings;
+        self.settings_epoch += 1;
         self.signed.clear();
         // (planned again at once: the windows of a rule switched off — its market's switch, its price — let go now, not at
         // the next turn, which a look waiting on Predict may hold up for seconds)
@@ -1210,6 +1224,18 @@ impl Taker {
             return true;
         }
         false
+    }
+
+    /// The day's loss stop, told when it latches (hold_loss_stop()) — once, however many windows settle after it. ``why``:
+    /// what moved the P&L or the line, "" for a settlement.
+    pub fn check_loss_stop(&mut self, why: &str) {
+        if self.hold_loss_stop() {
+            let today = self.today_pnl();
+            self.alarm(&format!(
+                "⛔ {why}规则吃单今日已结算 {}，到了 RULE_MAX_DAILY_LOSS_USD 的停机线：今天不再开新单（明天自动恢复；/resume 从现在的盈亏起再给一个额度）",
+                money(today)
+            ));
+        }
     }
 
     /// The real windows' money still at stake (not settled): their fills at cost, their orders not final at their limit

@@ -1265,7 +1265,7 @@ pub async fn turn(me: &Me) {
     let (order, warm) = {
         let mut t = me.borrow_mut();
         t.ticks += 1;
-        t.hold_loss_stop();
+        t.check_loss_stop("");
         let now = t.now();
         t.feed_upkeep(now);
         t.watch_troubles(now);

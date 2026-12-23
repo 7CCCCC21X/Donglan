@@ -20,6 +20,10 @@ use std::rc::Rc;
 pub const API: &str = "https://api.telegram.org";
 pub const LIMIT: usize = 3900;
 pub const CONFIRM_S: i64 = 60;
+/// What was typed or tapped this long before it came here (the service stopped, Telegram out of reach) is not run any more.
+pub const LATE_S: i64 = 60;
+/// The most updates Telegram gives in one answer.
+const UPDATES_MOST: usize = 100;
 /// whoever is not the admin is answered (their /id, that the bot is the admin's) this far apart at the most, all of them
 /// together (s): many never fill the queue the alarms wait in, nor hold them up
 pub const STRANGER_GAP_S: f64 = 10.0;
@@ -60,6 +64,10 @@ pub struct Outgoing {
 }
 /// The control page's settings (console::view): the groups and their fields, each with its value, presets and help.
 pub type SettingsView = Rc<dyn Fn() -> Value>;
+
+/// What a setting put to a value (None: back to the settings file's) lets the taker risk more than now, in words; [] when
+/// nothing (console::loosened).
+pub type Loosens = Rc<dyn Fn(&str, Option<&str>) -> Vec<String>>;
 
 /// The settings' fields, every group's in turn.
 fn fields(view: &Value) -> Vec<Value> {
@@ -124,9 +132,23 @@ pub fn hint(text: &str) -> &'static str {
     }
 }
 
-/// The commands a button may run: those that start real orders again only after a "yes".
+/// The commands a button may run: those that send real orders, or let them go again, only after a "yes".
 fn needs_yes(cmd: &str) -> bool {
-    matches!(cmd, "/resume" | "/mode on" | "/test")
+    matches!(cmd, "/resume" | "/mode on" | "/test" | "/trial" | "/trial buy")
+}
+
+/// A typed command that needs the same "yes" (a command's name in a message is a link: one tap sends it), as needs_yes() names
+/// it — whatever is written after a command that takes nothing. None: run at once.
+fn asks_first(command: &str, args: &str) -> Option<&'static str> {
+    let args = args.trim().to_lowercase();
+    match (command, args.as_str()) {
+        ("/resume", _) => Some("/resume"),
+        ("/test", _) => Some("/test"),
+        ("/mode", "on") => Some("/mode on"),
+        ("/trial", "") => Some("/trial"),
+        ("/trial", "buy") => Some("/trial buy"),
+        _ => None,
+    }
 }
 
 fn button_command(cmd: &str) -> bool {
@@ -147,18 +169,40 @@ fn under_way(command: &str, args: &str) -> &'static str {
     }
 }
 
+/// "3 分钟前" of a time that many seconds ago.
+fn ago(seconds: i64) -> String {
+    match seconds {
+        s if s < 120 => format!("{s} 秒前"),
+        s if s < 7200 => format!("{} 分钟前", s / 60),
+        s => format!("{} 小时前", s / 3600),
+    }
+}
+
 /// The card asking for the "yes" (valid CONFIRM_S seconds).
 pub fn confirm_card(cmd: &str, now_s: i64) -> (String, Value) {
     let (what, why) = match cmd {
         "/resume" => ("恢复开新单", "恢复后按现在的模式继续：真实吃单模式下会真实下单。"),
         "/mode on" => ("切到真实吃单", "盘口出现规则价以下的卖单就真实下单（不会高于设置文件的 RULE_TAKER）。"),
         "/test" => ("做一次挂单测试", "挂一张约 $1、远低于市价的真实买单，查到后马上撤掉。"),
+        "/trial" => ("做小单实测", "发约 21 张 $1 的真实市价买单，每张最高 1¢，不会成交。"),
+        "/trial buy" => ("做小单实测（带一次真实买入）", "发约 21 张不会成交的 $1 市价买单，另外真实买入约 $1。"),
         _ => ("执行这个操作", ""),
     };
     (
         format!("确定要{what}吗？\n{why}\n（{CONFIRM_S} 秒内点“确定”有效）"),
         json!({"inline_keyboard": [[{"text": "✅ 确定", "callback_data": format!("y:{now_s}:{cmd}")},
                                     {"text": "取消", "callback_data": "m:"}]]}),
+    )
+}
+
+/// The card asking for the "yes" to a setting that lets more be risked (``what``, in words): ``data`` is the button's own that
+/// was tapped ("s:KEY:VALUE", "r:KEY"), run by the yes as it stands.
+fn loosen_card(data: &str, key: &str, what: &[String], now_s: i64) -> (String, Value) {
+    let lines: Vec<String> = what.iter().map(|w| format!("· {w}")).collect();
+    (
+        format!("⚠️ 这样改会放宽：\n{}\n确定要改吗？\n（{CONFIRM_S} 秒内点“确定”有效；收紧的改动不用确认）", lines.join("\n")),
+        json!({"inline_keyboard": [[{"text": "✅ 确定", "callback_data": format!("y:{now_s}:{data}")},
+                                    {"text": "取消", "callback_data": format!("f:{key}")}]]}),
     )
 }
 
@@ -210,6 +254,7 @@ pub struct Telegram {
     pub handler: RefCell<Option<Handler>>,
     pub menu_head: RefCell<Option<MenuHead>>,
     pub settings_view: RefCell<Option<SettingsView>>,
+    pub loosens: RefCell<Option<Loosens>>,
     pub enabled: bool,
     pub queue: RefCell<VecDeque<Outgoing>>,
     wake: Event,
@@ -263,6 +308,7 @@ impl Telegram {
             handler: RefCell::new(None),
             menu_head: RefCell::new(None),
             settings_view: RefCell::new(None),
+            loosens: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
             wake: Event::new(),
             sent: Cell::new(0),
@@ -346,6 +392,12 @@ impl Telegram {
     /// not to be reached — nothing of it is lost but by the service ending.
     pub fn alarm(&self, text: &str) {
         self.enqueue(text, None, "", true);
+    }
+
+    /// To the notifications' chats but the admin's own, which has the bot's reply already.
+    pub fn send_others(&self, text: &str) {
+        let others: Vec<Chat> = self.chats.iter().filter(|(chat, _)| *chat != self.admin).copied().collect();
+        self.enqueue(text, Some(&others), "", false);
     }
 
     /// An answer to a command: back through the bot the command came to.
@@ -652,11 +704,16 @@ impl Telegram {
             self.bot_name.borrow(),
             if self.admin != 0 { format!("管理员 {}", self.admin) } else { "ADMIN_USER_ID 没填：只回 /id".into() }
         );
+        let mut polled = f64::NEG_INFINITY; // (mono s: when the updates were last asked for and came)
         while !self.stopping.is_set() {
+            // nothing taken in for LATE_S (the start, Telegram not to be reached): what waits there now was tapped before —
+            // asked for at once (no long poll: a tap made while it waits is a new one) and no tap in it is run
+            let behind = mono() - polled > LATE_S as f64;
+            let wait = if behind { 0 } else { 25 };
             let updates = match self
                 .call(
                     "getUpdates",
-                    json!({"offset": self.offset.get(), "timeout": 25, "allowed_updates": ["message", "callback_query"]}),
+                    json!({"offset": self.offset.get(), "timeout": wait, "allowed_updates": ["message", "callback_query"]}),
                     35.0,
                     &token,
                 )
@@ -676,9 +733,40 @@ impl Telegram {
                     continue;
                 }
             };
-            for update in updates.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            let updates = updates.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let (late, now): (Vec<&Value>, Vec<&Value>) =
+                updates.iter().partition(|u| behind && u.get("callback_query").is_some_and(Value::is_object));
+            for update in updates {
                 self.offset.set(self.offset.get().max(update.i("update_id") + 1));
+            }
+            self.late_taps(&late);
+            for update in now {
                 self.on_update(update);
+            }
+            if updates.len() < UPDATES_MOST {
+                polled = mono(); // (a full batch: more of the old ones wait)
+            }
+        }
+    }
+
+    /// The admin's taps on buttons while the service took none in (stopped, Telegram out of reach): not run — what the button
+    /// showed may no longer hold, and a tap that did nothing was often made again —, told once.
+    fn late_taps(self: &Rc<Self>, late: &[&Value]) {
+        let mut told = false;
+        for query in late.iter().filter_map(|u| u.get("callback_query")) {
+            if self.admin == 0 || query.get("from").map(|f| f.i("id")).unwrap_or(0) != self.admin {
+                continue;
+            }
+            let (me, id) = (self.clone(), query.s("id"));
+            spawn(async move { me.answer_button(&id, "服务刚才没在收消息，这一下没有执行：还要的话再点一次").await });
+            if !told {
+                told = true;
+                let msg = query.get("message").cloned().unwrap_or_default();
+                let chat = msg.get("chat").and_then(|c| c.get("id")).and_then(Value::as_i64).unwrap_or(self.admin);
+                self.reply(
+                    "服务没在收消息时（重启、断网）点的按钮没有执行：还要的话再点一次",
+                    (chat, msg.i("message_thread_id")),
+                );
             }
         }
     }
@@ -724,6 +812,13 @@ impl Telegram {
             return;
         }
         let admin = self.admin != 0 && user == self.admin;
+        let age = crate::util::now_ms() / 1000 - date;
+        if admin && date > 0 && age > LATE_S {
+            // (Telegram out of reach for a while: what was wanted then may not be now)
+            crate::info!("Telegram：{age} 秒前发的 {command} 现在才收到，不执行");
+            self.reply(&format!("{command} 是 {} 发的、现在才收到，没有执行：还要的话再发一次", ago(age)), (chat, thread));
+            return;
+        }
         if command == "/id" {
             if !admin && !self.stranger_may_be_told() {
                 return;
@@ -757,6 +852,10 @@ impl Telegram {
         }
         if command == "/settings" && self.settings_view.borrow().is_some() {
             self.send_card((chat, thread), self.settings_card());
+            return;
+        }
+        if let Some(cmd) = asks_first(&command, args) {
+            self.send_card((chat, thread), confirm_card(cmd, crate::util::now_ms() / 1000));
             return;
         }
         let Some(handler) = self.handler.borrow().clone() else { return };
@@ -809,30 +908,7 @@ impl Telegram {
                     return;
                 }
                 "s" | "r" => {
-                    let (key, value) = rest.split_once(':').unwrap_or((rest, ""));
-                    let field = fields(&me.view()).into_iter().find(|f| f.s("key") == key);
-                    let fine = match (&field, kind) {
-                        (Some(f), "s") => preset_values(f).iter().any(|v| v == value),
-                        (Some(f), _) => f.t("saved"),
-                        _ => false,
-                    };
-                    if !fine {
-                        me.answer_button(&id, "这个按钮已经过时，重新打开设置").await;
-                        me.edit_card(chat, message_id, me.settings_card()).await;
-                        return;
-                    }
-                    me.answer_button(&id, "收到").await;
-                    let (command, args) =
-                        if kind == "s" { ("/set", format!("{key} {value}")) } else { ("/reset", key.to_string()) };
-                    let handler = me.handler.borrow().clone();
-                    if let Some(handler) = handler {
-                        let reply = handler(command.to_string(), args).await;
-                        if !reply.is_empty() {
-                            me.reply(&reply, (chat, thread));
-                        }
-                    }
-                    let card = me.field_card(key).unwrap_or_else(|| me.settings_card());
-                    me.edit_card(chat, message_id, card).await;
+                    me.on_setting(&id, &data, (chat, thread), message_id, false).await;
                     return;
                 }
                 "v" => {
@@ -859,9 +935,11 @@ impl Telegram {
                 "y" => {
                     let (at, cmd) = rest.split_once(':').unwrap_or(("0", ""));
                     let age = crate::util::now_ms() / 1000 - at.parse::<i64>().unwrap_or(0);
-                    if !button_command(cmd) || !(0..=CONFIRM_S).contains(&age) {
+                    let setting = cmd.starts_with("s:") || cmd.starts_with("r:");
+                    if !(setting || button_command(cmd)) || !(0..=CONFIRM_S).contains(&age) {
                         me.answer_button(&id, "确认已过期，请重新点一次").await;
-                        me.edit_card(chat, message_id, me.menu_card()).await;
+                        let field = cmd.split(':').nth(1).filter(|_| setting).and_then(|key| me.field_card(key));
+                        me.edit_card(chat, message_id, field.unwrap_or_else(|| me.menu_card())).await;
                         return;
                     }
                     let card = (chat, message_id, rest.to_string());
@@ -878,6 +956,10 @@ impl Telegram {
                     };
                     if seen {
                         me.answer_button(&id, "已经确认过，正在执行或已执行完").await;
+                        return;
+                    }
+                    if setting {
+                        me.on_setting(&id, cmd, (chat, thread), message_id, true).await;
                         return;
                     }
                     cmd.to_string()
@@ -908,11 +990,55 @@ impl Telegram {
             me.edit_card(chat, message_id, me.menu_card()).await;
         });
     }
+
+    /// A field's button (``data``: "s:KEY:VALUE" one of its own presets, "r:KEY" back to the settings file's value): in force at
+    /// once when it only tightens; one that lets more be risked asks first (loosen_card()), unless ``sure``: its yes was tapped.
+    async fn on_setting(&self, id: &str, data: &str, chat: Chat, message_id: i64, sure: bool) {
+        let (kind, rest) = data.split_once(':').unwrap_or((data, ""));
+        let (key, value) = rest.split_once(':').unwrap_or((rest, ""));
+        let field = fields(&self.view()).into_iter().find(|f| f.s("key") == key);
+        let fine = match (&field, kind) {
+            (Some(f), "s") => preset_values(f).iter().any(|v| v == value),
+            (Some(f), "r") => f.t("saved"),
+            _ => false,
+        };
+        if !fine {
+            self.answer_button(id, "这个按钮已经过时，重新打开设置").await;
+            self.edit_card(chat.0, message_id, self.settings_card()).await;
+            return;
+        }
+        let loosens = self.loosens.borrow().clone();
+        let looser = loosens.filter(|_| !sure).map(|f| f(key, (kind == "s").then_some(value))).unwrap_or_default();
+        if !looser.is_empty() {
+            self.answer_button(id, "").await;
+            let card = loosen_card(data, key, &looser, crate::util::now_ms() / 1000);
+            self.edit_card(chat.0, message_id, card).await;
+            return;
+        }
+        self.answer_button(id, "收到").await;
+        let (command, args) = if kind == "s" { ("/set", format!("{key} {value}")) } else { ("/reset", key.to_string()) };
+        let handler = self.handler.borrow().clone();
+        if let Some(handler) = handler {
+            let reply = handler(command.to_string(), args).await;
+            if !reply.is_empty() {
+                self.reply(&reply, chat);
+            }
+        }
+        let card = self.field_card(key).unwrap_or_else(|| self.settings_card());
+        self.edit_card(chat.0, message_id, card).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Silent;
+    impl Transport for Silent {
+        fn request(&self, _req: Req) -> LocalBoxFuture<'_, Res<Vec<u8>>> {
+            Box::pin(async { Err(RemoteError::new("no network")) })
+        }
+    }
 
     #[test]
     fn chunking() {
@@ -937,7 +1063,10 @@ mod tests {
         for args in ["last", " Last ", "sell", "buy now"] {
             assert_eq!(under_way("/trial", args), "", "{args}");
         }
-        assert!(!button_command("/trial") && !button_command("/trial buy") && !needs_yes("/trial"));
+        // (and asked about before it is run, typed or not: a command's name in a message is a link, one tap sends it)
+        assert_eq!((asks_first("/trial", ""), asks_first("/trial", " BUY ")), (Some("/trial"), Some("/trial buy")));
+        assert_eq!((asks_first("/trial", "last"), asks_first("/mode", "paper"), asks_first("/pause", "")), (None, None, None));
+        assert!(!Telegram::new("", &[], 1, true, true, "x", Rc::new(Silent)).menu_card().1.to_string().contains("/trial"));
         // (the others say so whatever comes after them)
         assert!(under_way("/check", "x").starts_with("🔎") && under_way("/test", "last").starts_with("🧪 挂单测试中"));
         assert!(under_way("/speed", "last").starts_with("📶"));
