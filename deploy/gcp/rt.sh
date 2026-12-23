@@ -33,6 +33,8 @@
 #                                         06:45 黄金）打印那一场对手挂单时刻前 10 秒到后 2 分钟的时间线——卖单每次变化是谁先看到的
 #                                         （推送每条连接、REST）、Predict 自己的时间戳、这边几毫秒后收到，和我们的发单、应答、成交；
 #                                         --at 05:14:40 改看那个时刻前后，--all 整场，--raw 原始记录（rt.sh replay 06:45 --raw > 文件）
+#   bash deploy/gcp/rt.sh backup [文件夹]  把虚拟机上最近一份数据库备份（服务每天自动做一份，留 7 天）拷到这里（默认 ~/ruletaker-backup）：
+#                                         记录、盈亏和机器人里改过的设置，没有任何密钥
 #   bash deploy/gcp/rt.sh pause|resume    暂停 / 恢复开新单
 #   bash deploy/gcp/rt.sh mode off|paper|on   运行中切换模式（不会高于设置文件里的 RULE_TAKER）
 #   bash deploy/gcp/rt.sh restart|stop|start|ssh
@@ -588,6 +590,28 @@ case "$cmd" in
     done
     vm_has "\$($RUN_ON_VM) --help 2>&1 | grep -q replay" || die "虚拟机上的版本还没有盘口录制：先运行 bash deploy/gcp/rt.sh update"
     remote "cd / && sudo -u ruletaker env STATE_DB=/var/lib/ruletaker/ruletaker.sqlite3 \$($RUN_ON_VM) replay --env /etc/ruletaker/ruletaker.env$words"
+    ;;
+  backup)
+    # The newest of the state database's daily copies on the VM (made by the service in a quiet hour: backup/ beside it), brought
+    # here: the records, the P&L and the settings saved in the bot — no key is in it. It takes its name here only once its
+    # SHA-256 is the one there. Read-only on the VM.
+    dir="${1:-$HOME/ruletaker-backup}"
+    there=/var/lib/ruletaker/backup
+    said="$(remote "sudo ls -1 $there 2>/dev/null | grep -E '^ruletaker-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.sqlite3\$' | tail -n 1 | sed 's/^/newest /'; echo reached" | tr -d '\r' || true)"
+    [[ "$said" == *reached* ]] || die "连不上虚拟机 $VM（原因见上面 gcloud / SSH 的报错）"
+    name="$(printf '%s\n' "$said" | sed -n 's/^newest \(ruletaker-[0-9-]*\.sqlite3\)$/\1/p')"
+    [ -n "$name" ] || die "虚拟机上还没有备份：新版本的服务每天北京时间 08:00 之后空闲时自动做一份（/check 的“记录”一行会写）"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    want="$(remote "sudo sha256sum $there/$name" | tr -d '\r' | grep -oE '^[0-9a-f]{64}' || true)"
+    (umask 077; remote "sudo cat $there/$name" > "$dir/$name.part") || true
+    got="$(sha256sum "$dir/$name.part" 2>/dev/null | cut -d' ' -f1)"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+      rm -f "$dir/$name.part"
+      die "没拷完整（两边的校验值不一样），没有留下文件：再运行一次"
+    fi
+    mv "$dir/$name.part" "$dir/$name"
+    echo "✅ 备份已拷到 $dir/$name（$(du -h "$dir/$name" | cut -f1)）。要用它恢复，见 README“记录、恢复与风控”里的“每日备份”"
     ;;
   restart|stop|start) remote "sudo systemctl $cmd ruletaker && sudo systemctl --no-pager --lines=5 status ruletaker || true" ;;
   ssh) ssh_to "$VM" "$ZONE" ;;
