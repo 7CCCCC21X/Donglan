@@ -525,6 +525,8 @@ pub struct Taker {
     pub trialing: bool,
     /// a recording read for /replay (one at a time: each takes a few times its size in memory while it is worked out)
     pub replaying: bool,
+    /// a /peers comparison under way (one at a time: each is pages of match events)
+    pub comparing: bool,
     /// a self-check under way (one at a time)
     pub checking: bool,
     /// the last day of the CME holiday calendar (CME_CLOSED_DAYS / CME_EARLY_DAYS, as set at the start), and the Beijing day
@@ -761,6 +763,7 @@ impl Taker {
             speeding: false,
             trialing: false,
             replaying: false,
+            comparing: false,
             checking: false,
             cal_last: crate::clock::calendar().last_day(),
             cal_told: String::new(),

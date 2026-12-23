@@ -369,6 +369,15 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "不按这个时刻",
                     "默认 300（5 小时）：有人在开场前这么久把单挂出来。每场在这个时刻的前 1 分钟到后 15 分钟每秒检查、预先签好单，前 10 秒到后 2 分钟每秒 3 次 REST 核对",
                 ),
+                f(
+                    "RULE_PEERS",
+                    "对比：看哪些账户",
+                    "text",
+                    json!(["off"]),
+                    "",
+                    "",
+                    "给机器人发 /peers 时，和这些 Predict 账户的公开成交逐场对比（他们买哪边、什么时候买、均价、赢没赢）。写成 名字=0x账户地址，逗号分开，最多 10 个；off = 没有。只读，不影响下单",
+                ),
             ],
         ),
         (
@@ -735,6 +744,8 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_MAX_DAILY_LOSS_USD".into(), g(cap));
     out.insert("RULE_FAST_HOURS".into(), day_spans_text(&settings.fast));
     out.insert("RULE_LEAD_MINUTES".into(), settings.lead_minutes.to_string());
+    let peers: Vec<String> = settings.peers.iter().map(|(name, address)| format!("{name}={address}")).collect();
+    out.insert("RULE_PEERS".into(), if peers.is_empty() { "off".into() } else { peers.join(",") });
     let gl = &settings.gold_live;
     out.insert("RULE_GOLD_LIVE_JUDGE".into(), gl.judge.clone());
     out.insert("RULE_GOLD_LIVE_BPS".into(), num(gl.bps));

@@ -28,11 +28,12 @@ pub const STRANGERS_KEPT: usize = 16;
 /// The messages waiting at the most, and how long an alarm Telegram did not take waits for its next round (s)
 pub const QUEUE_MOST: usize = 200;
 pub const ALARM_RETRY_S: f64 = 15.0;
-pub const COMMANDS: [(&str, &str); 12] = [
+pub const COMMANDS: [(&str, &str); 13] = [
     ("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘、回放）"),
     ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值，一条消息可写几行）"),
     ("review", "复盘：近 30 天的场次、胜负、盈亏（/review 7、/review all）"),
     ("replay", "回放：录下的盘口——列出场次，点一场看它逐毫秒的经过（/replay 12-04 06:45）"),
+    ("peers", "对比：和 RULE_PEERS 里的账户逐场比谁买了、什么时候、什么价（/peers 昨天、/peers 7）"),
     ("status", "状态（模式、下一场、抢单记录、今天的盈亏）"),
     ("rules", "同 /status（和 Railway 机器人的 /rules 一样的内容）"),
     ("check", "自检：登录、账户、余额、授权、下单接口、推送"),
@@ -139,6 +140,7 @@ fn under_way(command: &str, args: &str) -> &'static str {
         "/check" => "🔎 自检中，结果几秒后发来…",
         "/test" => "🧪 挂单测试中（约 $1 的低价单，挂上就撤），结果几秒后发来…",
         "/speed" => "📶 测速中（只读，不下单，约 1 分钟），结果稍后发来…",
+        "/peers" => "👥 正在读公开成交（只读，不下单），结果稍后发来…",
         "/trial" if !matches!(args.trim().to_lowercase().as_str(), "" | "buy") => "",
         "/trial" => "🧪 小单实测中（约 21 张 $1 的市价买单，每张最高 1¢，不会成交；/trial buy 另外真实买入约 $1），约半分钟后发来结果…",
         _ => "",

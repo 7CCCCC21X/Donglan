@@ -15,6 +15,7 @@ pub mod console;
 pub mod http;
 pub mod index;
 mod parity;
+pub mod peers;
 pub mod predict;
 pub mod record;
 pub mod replay;

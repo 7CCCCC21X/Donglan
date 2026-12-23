@@ -418,6 +418,8 @@ pub struct RuleSettings {
     pub index_hold_s: f64,
     /// RULE_STOCK_*: the US stock rule
     pub stock: Stock,
+    /// RULE_PEERS: other accounts whose public fills /peers sets beside this one's: (a name, the account's address in lower case)
+    pub peers: Vec<(String, String)>,
 }
 
 /// The US stock rule (RULE_STOCK_*): each 15-minute window of these stocks, a side from Binance's perpetual against its index
@@ -519,6 +521,7 @@ impl Default for RuleSettings {
             paper_rules: vec![],
             index_hold_s: 3.0,
             stock: Stock::default(),
+            peers: vec![],
         }
     }
 }
@@ -660,6 +663,7 @@ impl RuleSettings {
         let presend = Presend::parse(e)?;
         let follow = Follow::parse(e)?;
         let gold_live = GoldLive::parse(e)?;
+        let peers = peers_of(get(e, "RULE_PEERS", ""))?;
         Ok(RuleSettings {
             mode,
             cents,
@@ -677,8 +681,47 @@ impl RuleSettings {
             paper_rules,
             index_hold_s,
             stock,
+            peers,
         })
     }
+}
+
+/// The most accounts RULE_PEERS may name: each is pages of its fills at every /peers.
+pub const PEERS_MOST: usize = 10;
+
+/// RULE_PEERS: accounts by commas or spaces, each name=0x… or the address alone ("", off or none: no account) — an account's
+/// link with its address in it reads too; the name left out is the address's two ends.
+pub fn peers_of(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || ["off", "none"].contains(&raw.to_lowercase().as_str()) {
+        return Ok(vec![]);
+    }
+    let mut out: Vec<(String, String)> = vec![];
+    for one in raw.split(|c: char| c == ',' || c == '，' || c.is_whitespace()).filter(|p| !p.is_empty()) {
+        let (name, rest) = one.split_once('=').unwrap_or(("", one));
+        let low = rest.to_ascii_lowercase();
+        let address = low
+            .match_indices("0x")
+            .map(|(at, _)| low[at + 2..].bytes().take_while(u8::is_ascii_hexdigit).count())
+            .zip(low.match_indices("0x"))
+            .find(|(hex, _)| *hex == 40)
+            .map(|(_, (at, _))| low[at..at + 42].to_string());
+        let Some(address) = address else {
+            return Err(format!("RULE_PEERS 写“名字=账户地址”（逗号分开，off = 没有），地址是 0x 开头的 42 位；“{one}”里没有"));
+        };
+        if out.iter().any(|(_, a)| *a == address) {
+            continue;
+        }
+        let name = match name.trim() {
+            "" => format!("{}…{}", &address[..6], &address[38..]),
+            n => n.chars().take(24).collect(),
+        };
+        out.push((name, address));
+    }
+    if out.len() > PEERS_MOST {
+        return Err(format!("RULE_PEERS 最多 {PEERS_MOST} 个账户，现在是 {} 个", out.len()));
+    }
+    Ok(out)
 }
 
 /// RULE_PAPER_RULES: rule keys, by commas or spaces ("", off or none: no rule); each one of RULES'.

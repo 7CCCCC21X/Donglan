@@ -109,6 +109,9 @@ pub struct FakePredict {
     /// whole answers to give instead, page by page: the first to a request that names no cursor, then the one after the
     /// page whose ``cursor`` the request names
     pub match_pages: RefCell<Vec<Value>>,
+    /// an account's fills (GET /orders/matches?signerAddress=…): its events, given out so many to a page, within the time asked
+    pub account_events: RefCell<HashMap<String, Vec<Value>>>,
+    pub account_page: Cell<usize>,
     /// each order's limit (its pricePerShare, wei) by its hash
     pub limits: RefCell<HashMap<String, u128>>,
     /// every request takes this long (ms): the taker's clock is moved on by it as the answer comes back
@@ -400,6 +403,18 @@ impl FakePredict {
             let mode = self.match_script.borrow_mut().pop_front().unwrap_or(self.match_mode.get());
             if mode == "error" {
                 return Err(RemoteError::new("HTTP 503: matches unavailable"));
+            }
+            if let Some(address) = query.split(['?', '&']).find_map(|part| part.strip_prefix("signerAddress=")) {
+                let word = |name: &str| query.split(['?', '&']).find_map(|part| part.strip_prefix(name)).unwrap_or("");
+                let (after, before) = (word("executedAfter=").parse::<i64>().unwrap(), word("executedBefore=").parse::<i64>().unwrap());
+                let at = |row: &Value| crate::util::stamp_ms(&row.s("executedAt")).unwrap();
+                let mut rows = self.account_events.borrow().get(address).cloned().unwrap_or_default();
+                rows.retain(|row| after < at(row) && at(row) < before);
+                rows.sort_by_key(|row| std::cmp::Reverse(at(row)));
+                let from: usize = word("after=").parse().unwrap_or(0);
+                let to = rows.len().min(from + self.account_page.get().max(1));
+                let next = if to < rows.len() { json!(to.to_string()) } else { Value::Null };
+                return Ok(serde_json::to_vec(&json!({"success": true, "cursor": next, "data": rows[from..to]})).unwrap_or_default());
             }
             let pages = self.match_pages.borrow();
             if !pages.is_empty() {
@@ -12197,4 +12212,157 @@ fn the_verdict_is_judged_with_the_least_order_and_the_day_s_caps_are_missed_alou
         let said = control::self_check(&r.me).await;
         assert!(said.contains("结论：⏸ 检查都通过，但现在一张单都不会下：今天已花"), "{said}");
     });
+}
+
+/// One of an account's match events as Predict states it: ``shares`` at ``cents`` of ``slug``'s ``outcome``, the account the
+/// taker or a maker (``resting``), buying or selling.
+fn account_event(address: &str, slug: &str, at: i64, said: (&str, &str, f64, f64), resting: bool, won: Option<&str>) -> Value {
+    let (quote, outcome, shares, cents) = said;
+    let wei = |x: f64| format!("{}", (x * 1e6).round() as u128 * 1_000_000_000_000);
+    let party = |signer: &str, quote: &str, fee: f64| {
+        json!({"quoteType": quote, "amount": wei(shares), "price": wei(cents / 100.0), "signer": signer, "hash": format!("0x{at}{signer}"),
+               "outcome": {"name": outcome, "indexSet": 1, "onChainId": "1", "positionId": "1"}, "fee": {"amount": wei(fee), "type": "SHARES"}})
+    };
+    let other = if quote == "Bid" { "Ask" } else { "Bid" };
+    // (the address as Predict writes it: with capitals)
+    let shown = format!("0x{}", address[2..].to_uppercase());
+    let (taker, maker) =
+        if resting { (party("0xother", other, 0.0), party(&shown, quote, 0.0)) } else { (party(&shown, quote, 1.5), party("0xother", other, 0.0)) };
+    let outcomes: Vec<Value> = ["Up", "Down"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({"name": name, "indexSet": i + 1, "status": won.map(|w| if w == *name { "WON" } else { "LOST" })}))
+        .collect();
+    json!({"market": {"id": 1, "categorySlug": slug, "status": if won.is_some() { "RESOLVED" } else { "OPEN" }, "outcomes": outcomes},
+           "taker": taker, "makers": [maker], "amountFilled": wei(shares), "priceExecuted": wei(cents / 100.0),
+           "transactionHash": format!("0xt{at}"), "settlementId": format!("s{at}"), "executedAt": iso(at)})
+}
+
+/// /peers: the accounts' public fills beside this account's, window by window — each side, the first buy against the start, the
+/// average, what it came to —, every page of them read, nothing sent.
+#[test]
+fn other_accounts_fills_are_set_beside_this_account_s_own() {
+    const A: &str = "0x67194289998db97cc170409612776f80939a1487";
+    const B: &str = "0xa3e22103bb93149fb15aca6137a9601e7f0f29cb";
+    run(async {
+        // the evening of 12-03 in New York: 06:00–07:00 Beijing on 12-04 the break, 07:00 the reopening
+        let (six, day) = (crate::clock::et_wall_ms(crate::util::Date::ymd(2026, 12, 3), 17, 0), 86_400_000);
+        let quarter = 15 * 60_000;
+        let r = rig(six + 3 * 3_600_000, &[("RULE_PEERS", &format!("Early={A}, https://predict.fun/portfolio/0xA3E22103bB93149fb15aCa6137a9601E7F0F29cb"))]);
+        let gold = |n: i64| format!("xau-updown-15m-{}", (six + n * quarter) / 1000);
+        let oil = |n: i64| format!("cl-updown-15m-{}", (six + n * quarter) / 1000);
+        let mine = |slug: &str, start: i64, more: Value| {
+            let mut rec = json!({"slug": slug, "start_ms": start, "mode": "on", "rule": "gold_shut", "side": "up", "orders": []});
+            for (k, v) in more.as_object().unwrap() {
+                rec[k] = v.clone();
+            }
+            r.me.borrow_mut().recs.insert(slug.to_string(), rec.as_object().unwrap().clone());
+        };
+        // ours: 06:00 bought, 06:15 offered and missed, 06:30 no offer; oil 06:00 chosen late at a price over ours
+        let bought = json!({"id": "1", "state": "final", "filled": 300.0, "avg": 0.549, "limit": 0.58, "at": six - 18_000_000 + 5_120});
+        mine(&gold(0), six, json!({"orders": [bought], "result": "up", "pnl": 130.75}));
+        mine(&gold(1), six + quarter, json!({"seen": {"cents": 58, "offer_max": 40.7, "best": 0.55}}));
+        mine(&gold(2), six + 2 * quarter, json!({"seen": {"cents": 58, "offer_max": 0.0, "best": 0.61}}));
+        mine(&oil(0), six, json!({"rule": "oil_shut", "result": "up", "lean": {"chose": {"at": -116_400, "side": "up", "best": 0.57, "limit": 0.53}}}));
+        let up = |s: f64, c: f64| ("Bid", "Up", s, c);
+        *r.api.account_events.borrow_mut() = [
+            (
+                A.to_string(),
+                vec![
+                    account_event(A, &gold(0), six - 18_000_000 + 5_080, up(100.0, 55.0), false, Some("Up")),
+                    account_event(A, &gold(0), six - 18_000_000 + 5_090, up(50.0, 58.0), false, Some("Up")),
+                    account_event(A, &oil(0), six - 289_000, up(200.0, 52.0), true, None),
+                    // (a sale, and the other side: a window it traded both ways in)
+                    account_event(A, &gold(1), six + quarter + 65_000, ("Bid", "Down", 80.0, 40.0), false, Some("Down")),
+                    account_event(A, &gold(1), six + quarter + 95_000, ("Ask", "Down", 30.0, 70.0), false, Some("Down")),
+                    // (another market's, another day's, and a gold window that is no rule's)
+                    account_event(A, "btc-updown-15m-1796335200", six - 1_000, up(9.0, 50.0), false, None),
+                    account_event(A, &gold(0), six - day, up(999.0, 50.0), false, None),
+                    account_event(A, &format!("xau-updown-15m-{}", (six - 4 * 3_600_000) / 1000), six - 4 * 3_600_000 - 5, up(9.0, 50.0), false, None),
+                ],
+            ),
+            (B.to_string(), vec![account_event(B, &oil(0), six - 97_000, up(40.0, 55.0), false, None)]),
+        ]
+        .into_iter()
+        .collect();
+        r.api.account_page.set(3);
+        let sent = r.api.created.borrow().len();
+        let text = control::command(&r.me, "/peers", "").await;
+        assert!(text.starts_with("👥 今天（12-04）：和名单里 2 个账户的公开成交对比（时间都是北京时间）\n"), "{text}");
+        for part in [
+            "· 我们：1 场，赢 1 输 0，花 $164.70，盈亏 +$130.75，第一笔中位在开场前 299.9 分钟",
+            // (150 − 1.5 − 1.5 shares held − 84 = +63.00; 200 − 104 = +96; 80 − 1.5 − 30 − 1.5 held, 32 paid, 21 back = +36)
+            "· Early：3 场，赢 3 输 0，花 $220.00，盈亏 +$195.00，第一笔中位在开场前 4 分 49 秒",
+            "· 0xa3e2…29cb：1 场，赢 1 输 0，花 $22.00，盈亏 +$16.50，第一笔中位在开场前 1 分 37 秒",
+            "· Early 还买了规则以外的黄金/原油 1 场：黄金 12-04 02:00",
+            "\n06:00 黄金休市 4 档｜结果涨\n· 我们：买涨 300 份 54.9¢，01:00:05.120（开场前 299.9 分钟） → +$130.75\n· Early：买涨 150 份 56.0¢，01:00:05.080（开场前 299.9 分钟） → +$63.00\n",
+            "\n06:00 原油休市 4 档｜结果涨\n· 我们：没买到（开场前 117 秒第一次选涨，涨当时最低 57¢，高于 53¢）\n· Early：买涨 200 份 52.0¢，05:55:11.000（开场前 4 分 49 秒），挂单买的 → +$96.00\n· 0xa3e2…29cb：买涨 40 份 55.0¢，05:58:23.000（开场前 1 分 37 秒） → +$16.50\n",
+            "\n06:15 黄金休市 4 档｜结果跌\n· 我们：没买到（≤58¢ 的卖单最多 40.7 份，被别人先吃了）\n· Early：买跌 80 份 40.0¢、卖出 30 份，06:16:05.000（开场后 1 分 5 秒） → +$36.00\n",
+            "\n都没买的场次：",
+        ] {
+            assert!(text.contains(part), "{part}\n---\n{text}");
+        }
+        assert!(text.contains("06:30 黄金休市 4 档") && !text.contains("999"), "{text}");
+        // every page read, nothing sent; one at a time
+        let calls: Vec<String> = r.api.calls.borrow().iter().filter(|c| c.contains("signerAddress=")).cloned().collect();
+        assert_eq!(calls.iter().filter(|c| c.contains(A)).count(), 3, "{calls:?}");
+        assert!(calls[0].starts_with(&format!("GET /orders/matches?first=150&signerAddress={A}&executedAfter=")), "{}", calls[0]);
+        assert_eq!(r.api.created.borrow().len(), sent);
+        assert!(!r.me.borrow().comparing);
+        r.me.borrow_mut().comparing = true;
+        assert!(control::command(&r.me, "/peers", "").await.starts_with("⏳ 上一次对比还在读"));
+        r.me.borrow_mut().comparing = false;
+        // several days: the totals alone, rule by rule
+        let text = control::command(&r.me, "/peers", "7").await;
+        assert!(text.starts_with("👥 近 7 天：") && !text.contains("都没买的场次") && !text.contains("\n\n"), "{text}");
+        assert!(text.contains("\n    原油休市 4 档：1 场，赢 1 输 0，花 $104.00，盈亏 +$96.00"), "{text}");
+        // a read that fails: said of that account, the others' unhurt
+        r.api.match_script.borrow_mut().extend(["", "error"]);
+        let text = control::command(&r.me, "/peers", "").await;
+        // (the newest three of its events were read, down to 05:59: what it bought before that is not in, and said so)
+        assert!(text.contains("· Early：1 场，赢 1 输 0，花 $32.00，盈亏 +$36.00，"), "{text}");
+        assert!(text.contains("（⚠️ 只读到 12-04 05:59 以后的成交：读取失败：HTTP 503"), "{text}");
+        assert!(text.contains("· 0xa3e2…29cb：1 场"), "{text}");
+        // no account named: how to name them
+        let r = rig(six, &[]);
+        assert!(control::command(&r.me, "/peers", "").await.starts_with("还没设要对比的账户：/set RULE_PEERS "));
+        assert!(r.api.calls.borrow().iter().all(|c| !c.contains("signerAddress=")));
+    });
+}
+
+/// RULE_PEERS and /peers' words.
+#[test]
+fn the_accounts_and_the_days_asked_for_are_read() {
+    let of = |raw: &str| crate::config::RuleSettings::parse(&env_of(&[("RULE_PEERS", raw)]), None).map(|s| s.peers);
+    let (a, b) = ("0x67194289998db97cc170409612776f80939a1487", "0xa3e22103bb93149fb15aca6137a9601e7f0f29cb");
+    assert_eq!(of("").unwrap(), vec![]);
+    assert_eq!(of("off").unwrap(), vec![]);
+    let both = vec![("One".to_string(), a.to_string()), ("0xa3e2…29cb".to_string(), b.to_string())];
+    assert_eq!(of(&format!("One={}，https://predict.fun/zh-cn/portfolio/{b}", a.to_uppercase().replace("0X", "0x"))).unwrap(), both);
+    // (the same account twice is one; what is saved reads back the same)
+    assert_eq!(of(&format!("One={a} Two={a}")).unwrap().len(), 1);
+    let s = crate::config::RuleSettings::parse(&env_of(&[("RULE_PEERS", &format!("One={a},{b}"))]), None).unwrap();
+    let kept = crate::console::current(&s, 0.0)["RULE_PEERS"].clone();
+    assert_eq!(of(&kept).unwrap(), both);
+    assert_eq!(crate::console::current(&crate::config::RuleSettings::default(), 0.0)["RULE_PEERS"], "off");
+    for bad in ["One", "One=0x1234", &format!("One={}", &a[..41]), &format!("One={a}0")] {
+        assert!(of(bad).unwrap_err().starts_with("RULE_PEERS 写“名字=账户地址”"), "{bad}");
+    }
+    let many: Vec<String> = (0..11).map(|n| format!("0x{n:040x}")).collect();
+    assert!(of(&many.join(",")).unwrap_err().contains("最多 10 个账户，现在是 11 个"));
+
+    let now = crate::clock::et_wall_ms(crate::util::Date::ymd(2026, 12, 22), 18, 30); // 12-23 07:30 in Beijing
+    let day = |y, m, d| crate::util::Date::ymd(y, m, d).0 * 86_400_000 - 8 * 3_600_000;
+    let span = |args: &str| crate::peers::span_of(args, now);
+    let of_day = |d: i64, title: &str| Ok(((d, d + 86_400_000), title.to_string(), false));
+    assert_eq!(span(""), of_day(day(2026, 12, 23), "今天（12-23）"));
+    assert_eq!(span("昨天"), of_day(day(2026, 12, 22), "昨天（12-22）"));
+    assert_eq!(span("12-18"), of_day(day(2026, 12, 18), "12-18"));
+    assert_eq!(span("2026-12-18"), of_day(day(2026, 12, 18), "12-18"));
+    assert_eq!(span("12-30"), of_day(day(2025, 12, 30), "12-30"));
+    assert_eq!(span("7"), Ok(((day(2026, 12, 17), day(2026, 12, 24)), "近 7 天".to_string(), true)));
+    assert_eq!(span("1").map(|s| s.2), Ok(false));
+    for bad in ["0", "31", "2027-01-02", "abc", "13-40"] {
+        assert!(span(bad).is_err(), "{bad}");
+    }
 }

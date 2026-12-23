@@ -952,6 +952,27 @@ impl PredictApi {
         Ok((rows, true))
     }
 
+    /// One page of the match events an account took part in, as maker or taker (GET /orders/matches?signerAddress=…, public: the
+    /// API key alone), executed in (after, before) — newest first —, and the cursor of the page after it ("": none).
+    pub async fn account_matches(&self, address: &str, after_ms: i64, before_ms: i64, cursor: &str) -> Res<(Vec<Value>, String)> {
+        let mut path = format!(
+            "/orders/matches?first=150&signerAddress={}&executedAfter={after_ms}&executedBefore={before_ms}",
+            quote(address)
+        );
+        if !cursor.is_empty() {
+            path += &format!("&after={}", quote(cursor));
+        }
+        let mut answer = self.call("GET", &path, None, API_TIMEOUT, false, None).await?;
+        let next = answer.get("cursor").filter(|c| truthy(c)).map(py_str).unwrap_or_default();
+        match answer.get_mut("data").map(Value::take) {
+            Some(Value::Array(page)) => {
+                let next = if page.is_empty() { String::new() } else { next };
+                Ok((page, next))
+            }
+            _ => Err(RemoteError::new("成交记录的应答里没有列表")),
+        }
+    }
+
     /// A window's market by its category (GET /categories/<slug>), then its details unless the category's own market object
     /// carries every field an order needs; the slug put on it; None when the category is not listed (404).
     pub async fn category_market(&self, slug: &str) -> Res<Option<Obj>> {
@@ -1173,6 +1194,17 @@ pub struct Resolution {
     pub how: &'static str,
 }
 
+/// What a market object says it settled on, as a window's result: "up", "down", "split"; None while open or unreadable.
+pub fn window_result(market: &Obj) -> Option<&'static str> {
+    let res = predict_resolution(market)?;
+    if res.split {
+        return Some("split");
+    }
+    let names: Vec<String> = sorted_outcomes(market).iter().map(|o| o.s("name").trim().to_lowercase()).collect();
+    let up = if names.len() == 2 { named_up(&names).unwrap_or(0) } else { 0 };
+    Some(if res.index? == up { "up" } else { "down" })
+}
+
 /// What a market object says it settled on; None while open or unreadable.
 pub fn predict_resolution(market: &Obj) -> Option<Resolution> {
     let rows = sorted_outcomes(market);
@@ -1342,7 +1374,7 @@ pub fn outcome_for_side(side: &str, outcomes: &[Outcome]) -> (Option<Outcome>, S
 
 /// Which of two outcomes is Up's by their names (lower case, trimmed): the one named Up, or the other of the one named Down;
 /// None when the names do not say (neither named, or both the same way).
-fn named_up(names: &[String]) -> Option<usize> {
+pub(crate) fn named_up(names: &[String]) -> Option<usize> {
     let ups: Vec<usize> = (0..2).filter(|i| UP_WORDS.contains(&names[*i].as_str())).collect();
     let downs: Vec<usize> = (0..2).filter(|i| DOWN_WORDS.contains(&names[*i].as_str())).collect();
     match (ups.as_slice(), downs.as_slice()) {

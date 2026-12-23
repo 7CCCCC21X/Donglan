@@ -1438,6 +1438,21 @@ pub fn race_summary(rows: &[Obj]) -> String {
     parts.join("；")
 }
 
+/// A follow rule's first choice in a window, in words: when, which side, that side's lowest offer then against the price it would
+/// pay — "开场前 117 秒第一次选涨，涨当时最低 54¢，高于 53¢". None: it never chose.
+pub fn chose_text(rec: &Obj) -> Option<String> {
+    let c = rec.obj("lean")?.obj("chose")?;
+    let at = c.i("at");
+    let when = if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) };
+    let w = word_of(&c.s("side"));
+    let offer = match c.of("best") {
+        Some(p) if p <= c.f("limit") + 1e-9 => format!("，{w}当时最低 {}¢", g(round_to(p * 100.0, 1))),
+        Some(p) => format!("，{w}当时最低 {}¢，高于 {}¢", g(round_to(p * 100.0, 1)), g(round_to(c.f("limit") * 100.0, 1))),
+        None => format!("，当时没人卖{w}"),
+    };
+    Some(format!("{when}第一次选{w}{offer}"))
+}
+
 /// A follow rule's window as its review tells it (Taker::follow_marks, note_choice, the settlement), one line: what Binance's
 /// premium said 5 minutes, 2 minutes and 15 seconds before the start (its premium, the side by the threshold), the first side
 /// it chose and the cheapest offer of that side then, what was bought, how it settled — and for a window that bought nothing,
@@ -1461,17 +1476,8 @@ pub fn follow_review(rec: &Obj) -> String {
     let mut text = format!("{}：{}", bj(rec.i("start_ms"), true), parts.join("、"));
     let when_of = |at: i64| if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) };
     let chose = lean.obj("chose");
-    match chose {
-        Some(c) => {
-            let when = when_of(c.i("at"));
-            let w = word_of(&c.s("side"));
-            let offer = match c.of("best") {
-                Some(p) if p <= c.f("limit") + 1e-9 => format!("，{w}当时最低 {}¢", g(round_to(p * 100.0, 1))),
-                Some(p) => format!("，{w}当时最低 {}¢，高于 {}¢", g(round_to(p * 100.0, 1)), g(round_to(c.f("limit") * 100.0, 1))),
-                None => format!("，当时没人卖{w}"),
-            };
-            text += &format!("｜{when}第一次选{w}{offer}");
-        }
+    match chose_text(rec) {
+        Some(said) => text += &format!("｜{said}"),
         None => text += "｜一直没到门槛，没选边",
     }
     let bought = filled(rec);

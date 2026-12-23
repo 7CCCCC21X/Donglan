@@ -355,10 +355,11 @@ pub async fn command(me: &Me, command: &str, args: &str) -> String {
         "/speed" => speed_test(me, args).await,
         "/trial" => super::trial::trial(me, args).await,
         "/replay" => replay_chat(me, args).await,
+        "/peers" => peers_chat(me, args).await,
         // (a recording tapped in /replay's listing: /replay_1209_0630_gold)
         tap if tap.starts_with("/replay_") => replay_chat(me, &crate::replay::tapped(tap)).await,
         _ => {
-            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值（可写几行）｜/review 复盘｜/replay 回放｜/id"
+            "命令：/menu 按钮菜单｜/status 状态｜/check 自检｜/test 挂单测试｜/trial 小单实测｜/speed 测速｜/pause 暂停｜/resume 恢复｜/mode off|paper|on｜/settings 设置｜/set 设置名 数值（可写几行）｜/review 复盘｜/replay 回放｜/peers 和别的账户对比｜/id"
                 .into()
         }
     }
@@ -386,6 +387,100 @@ pub async fn replay_chat(me: &Me, args: &str) -> String {
     match tokio::task::spawn_blocking(move || crate::replay::run_chat(dir.as_deref(), &words)).await {
         Ok(text) => text,
         Err(_) => "回放没做成（内部出错）：在 Cloud Shell 里试 bash deploy/gcp/rt.sh replay".into(),
+    }
+}
+
+/// The most pages of match events (150 each) /peers reads of one account, and the most windows whose result it asks Predict for
+/// (those neither the record nor the match events state one of).
+pub const PEER_PAGES: usize = 40;
+pub const PEER_RESULTS: usize = 20;
+
+/// /peers [昨天 | 12-22 | 天数]: what the accounts of RULE_PEERS bought in the gold and oil rules' windows — Predict's public
+/// match events, read with the service's own key — beside this account's own (peers::text). Reads alone, one page at a time and
+/// never in the race's seconds.
+pub async fn peers_chat(me: &Me, args: &str) -> String {
+    let (peers, api, now, lead_ms) = {
+        let t = me.borrow();
+        (t.settings.peers.clone(), t.api.clone(), t.now(), t.settings.lead_minutes.max(300) * 60_000)
+    };
+    let (span, title, brief) = match crate::peers::span_of(args, now) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    if peers.is_empty() {
+        return "还没设要对比的账户：/set RULE_PEERS 名字=0x账户地址,名字=0x账户地址（账户地址在他的 Predict 主页上，最多 10 个）".into();
+    }
+    if std::mem::replace(&mut me.borrow_mut().comparing, true) {
+        return "⏳ 上一次对比还在读：等它发出来再发（这次没读）".into();
+    }
+    let _done = CompareUnderWay(me.clone());
+    // (a window's fills begin at its makers' moment, five hours before it — the windows asked for that far have one)
+    let rows: Vec<crate::peers::Row> =
+        crate::peers::rows(span.0, span.1).into_iter().filter(|r| r.start - lead_ms <= now).collect();
+    let (after, before) = (span.0 - lead_ms - 10 * 60_000, (span.1 + 15 * 60_000).min(now + 60_000));
+    let mut results = std::collections::HashMap::new();
+    let mut accounts = vec![];
+    for (name, address) in &peers {
+        let mut account = crate::peers::Account::new(name, address);
+        let mut cursor = String::new();
+        for page in 0.. {
+            if page == PEER_PAGES {
+                account.why = format!("他的成交太多，读了 {} 笔就停了", PEER_PAGES * 150);
+                break;
+            }
+            after_the_race(me).await;
+            match api.account_matches(address, after, before, &cursor).await {
+                Ok((events, next)) => {
+                    let oldest = account.add(&events, &mut results);
+                    if oldest > 0 {
+                        account.cut_ms = oldest;
+                    }
+                    cursor = next;
+                }
+                Err(e) => {
+                    account.why = format!("读取失败：{}", e.msg);
+                    break;
+                }
+            }
+            if cursor.is_empty() {
+                account.cut_ms = 0;
+                break;
+            }
+        }
+        accounts.push(account);
+    }
+    // (a window that is over and that neither the record nor the match events state a result of: asked for by itself)
+    let unknown: Vec<String> = {
+        let t = me.borrow();
+        let told = |slug: &str, mode: &str| t.recs.get(&rid(slug, mode)).is_some_and(|r| !r.s("result").is_empty());
+        let known = |r: &crate::peers::Row| results.contains_key(&r.slug) || told(&r.slug, "on") || told(&r.slug, "paper");
+        rows.iter()
+            .filter(|r| r.start + 16 * 60_000 <= now && !known(r) && accounts.iter().any(|a| a.fills.contains_key(&r.slug)))
+            .map(|r| r.slug.clone())
+            .take(PEER_RESULTS)
+            .collect()
+    };
+    for slug in unknown {
+        after_the_race(me).await;
+        if let Ok(Some(market)) = api.category_market(&slug).await {
+            if let Some(result) = crate::predict::window_result(&market) {
+                results.insert(slug, result.to_string());
+            }
+        }
+    }
+    after_the_race(me).await;
+    let t = me.borrow();
+    crate::peers::text(&title, span, &rows, &t.recs, &accounts, &results, brief)
+}
+
+/// A comparison's mark, taken off however it ends.
+struct CompareUnderWay(Me);
+
+impl Drop for CompareUnderWay {
+    fn drop(&mut self) {
+        if let Ok(mut t) = self.0.try_borrow_mut() {
+            t.comparing = false;
+        }
     }
 }
 
