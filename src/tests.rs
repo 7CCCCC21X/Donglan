@@ -11315,9 +11315,11 @@ fn several_settings_in_one_message_are_checked_and_saved_together() {
         // one of them wrong: none changed — the others neither
         let before = r.me.borrow().saved_settings.clone();
         for (bad, word) in [
-            ("RULE_GOLD_SHARES 140\n/set RULE_GOLD_LIVE_JUDGE maybe", "只能是"),
-            ("RULE_GOLD_SHARES 140\n/set RULE_PRESEND_SHARES x", "RULE_PRESEND_SHARES"),
-            ("RULE_GOLD_SHARES 140\n/set NOPE 1", "NOPE"),
+            ("RULE_GOLD_SHARES 140\n/set RULE_GOLD_LIVE_JUDGE maybe", "❌ 都没改：第 2 行“RULE_GOLD_LIVE_JUDGE maybe”——黄金盘中：怎么判断 只能是"),
+            ("RULE_PRESEND_SHARES x\nRULE_GOLD_SHARES 140", "❌ 都没改：第 1 行“RULE_PRESEND_SHARES x”——RULE_PRESEND_SHARES"),
+            ("RULE_GOLD_SHARES 140\n/set NOPE 1", "❌ 都没改：第 2 行“NOPE 1”——NOPE"),
+            // (two wrong: the one the error tells of, not merely the first)
+            ("RULE_PRESEND_SHARES x\nRULE_GOLD_SHUT_CENTS y\nRULE_GOLD_SHARES 140", "“RULE_GOLD_SHUT_CENTS y”——RULE_GOLD_SHUT_CENTS"),
             ("RULE_GOLD_SHARES 140\nRULE_OIL_SHARES", "第 2 行“RULE_OIL_SHARES”没有数值"),
             ("RULE_GOLD_SHARES 140\n/status", "第 2 行是 /status"),
             ("RULE_GOLD_SHARES 140\n/set rule_gold_shares 130", "RULE_GOLD_SHARES 写了两次"),
@@ -11799,6 +11801,10 @@ fn a_stock_window_s_signal_and_its_one_look_record_what_it_would_buy() {
         assert!(crate::rules::races(&r.me.borrow().recs, "paper", 0).is_empty());
         let status = r.me.borrow().status();
         assert!(status.contains("美股 15 分钟：只记录（RULE_STOCK=paper）｜AVGO｜涨跌都买｜≤53¢ 整笔 25 份｜D ≥7.5、S ≥9 基点"), "{status}");
+        // (RULE_STOCK=on while the whole taker records only: said so — it buys the moment the taker does)
+        let r2 = rig(t0 - 3_600_000, &[("RULE_TAKER", "paper"), ("RULE_STOCK", "on")]);
+        let status2 = r2.me.borrow().status();
+        assert!(status2.contains("美股 15 分钟：只记录（总模式是只记录；RULE_STOCK=on，切到真实吃单它就真买）"), "{status2}");
         assert!(status.contains("· 上一批 06:00：1 只，信号 AVGO 买涨（D +9.9、S +11.9）"), "{status}");
         assert!(status.contains("· 今天：信号 1 场（涨 1、跌 0），买到 1 场"), "{status}");
         // settled Up: its P&L, its signal right
@@ -12971,5 +12977,159 @@ fn the_state_database_is_copied_once_a_day_and_seven_copies_kept() {
         r.advance(watch::BACKUP_AGAIN_MS);
         assert_eq!(made().await.len(), 1);
         assert_eq!(r.me.borrow().backup_error, "");
+    });
+}
+
+/// The console's and the review's prices are those in force: each break window's own where it has one, the rules that record only
+/// named so — and the US stocks' windows a row of their own (they are in the totals).
+#[test]
+fn the_pages_show_each_window_s_price_the_recording_rules_and_the_stocks() {
+    use crate::config::RuleSettings;
+    let env = env_of(&[
+        ("RULE_TAKER", "on"),
+        ("RULE_GOLD_SHUT_CENTS", "0"),
+        ("RULE_GOLD_SHUT_1700_CENTS", "58"),
+        ("RULE_GOLD_SHUT_1715_CENTS", "55"),
+        ("RULE_PAPER_RULES", "gold_hedge,oil_shut"),
+        ("RULE_GOLD_HEDGE_CENTS", "55"),
+        ("RULE_OIL_SHUT_CENTS", "58"),
+        ("RULE_STOCK", "on"),
+        ("RULE_STOCK_SIDES", "up"),
+    ]);
+    let settings = RuleSettings::parse(&env, None).unwrap();
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.me.borrow_mut().configure(settings.clone());
+        let state = r.me.borrow().state();
+        let rules = state["rules"].as_array().unwrap();
+        let of = |key: &str| rules.iter().find(|x| x["key"] == key).unwrap();
+        assert_eq!(of("gold_shut")["name"], "黄金休市 4 档（06:00 ≤58¢、06:15 ≤55¢、06:30 开场前不买、06:45 开场前不买）");
+        assert_eq!(of("gold_shut")["cents"], 58, "the general price is 0: not “off”");
+        assert_eq!(of("gold_hedge")["name"], "黄金休市跌后买跌（只记录）");
+        assert_eq!(of("gold_open")["name"], "黄金开盘第一档");
+    });
+    let rec = |slug: &str, rule: &str, mode: &str, side: &str, pnl: f64| -> (String, Obj) {
+        let o = json!({"hash": format!("0x{slug}"), "state": "final", "shares": 25.0, "filled": 25.0, "limit": 0.53, "avg": 0.52,
+                       "sent_wall": start() - 6_600});
+        let r = crate::obj! {"slug" => slug, "rule" => rule, "mode" => mode, "side" => side, "name" => "AVGO",
+            "start_ms" => start(), "end_ms" => start() + 900_000, "orders" => json!([o]),
+            "result" => if pnl > 0.0 { side } else { "x" }, "pnl" => pnl};
+        (crate::rules::rid(slug, mode), r)
+    };
+    let recs: crate::rules::Recs = [
+        rec("avgo-1", "stock_avgo", "on", "up", 11.5),
+        rec("mu-1", "stock_mu", "on", "up", -13.0),
+        rec("tsm-1", "stock_tsm", "on", "down", 11.5),
+        rec("spy-1", "stock_spy", "paper", "up", 11.5),
+        rec("xau-1", "gold_shut", "on", "up", 9.0),
+    ]
+    .into_iter()
+    .collect();
+    let got = crate::review::review(&recs, &settings, start() + 3_600_000, 30);
+    let rows = got["rules"].as_array().unwrap();
+    let of = |rule: &str| -> Vec<(String, String, i64, i64, f64)> {
+        let mine = rows.iter().filter(|x| x["rule"] == rule);
+        mine.map(|x| (x.s("mode"), x.s("side"), x.i("cents"), x.i("windows"), x.f("pnl"))).collect()
+    };
+    let on = "on".to_string();
+    assert_eq!(
+        of("stock"),
+        [
+            (on.clone(), "up".into(), 53, 2, -1.5),
+            (on.clone(), "down".into(), 0, 1, 11.5), // (RULE_STOCK_SIDES up: that side is off now)
+            ("paper".into(), "up".into(), 53, 1, 11.5),
+        ]
+    );
+    // the rows and the totals add up
+    let sum: f64 = rows.iter().filter(|x| x["mode"] == "on").map(|x| x.f("pnl")).sum();
+    assert!((sum - got["totals"]["on"].f("pnl")).abs() < 1e-9, "{sum}");
+    assert_eq!(of("gold_shut"), [(on.clone(), "up".into(), 58, 1, 9.0)]);
+    // a rule that records only, nothing bought yet: its row is the recording one
+    let modes = |rule: &str| rows.iter().filter(|x| x["rule"] == rule).map(|x| x.s("mode")).collect::<Vec<_>>();
+    assert_eq!((modes("gold_hedge"), modes("oil_shut")), (vec!["paper".to_string()], vec!["paper".to_string(); 2]));
+    // the chat's words: the rule's plain name, the stocks a line a side
+    let text = crate::taker::control::review_text(&got, 30);
+    for line in [
+        "· 黄金休市 4 档（真实）：1 场，赢 1 输 0，盈亏 +$9.00",
+        "· 美股 15 分钟·买涨（真实）：2 场，赢 1 输 1，盈亏 −$1.50",
+        "· 美股 15 分钟·买跌（真实）：1 场，赢 1 输 0，盈亏 +$11.50",
+        "· 美股 15 分钟·买涨（只记录）：1 场，赢 1 输 0，盈亏 +$11.50",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+}
+
+/// A day Predict lists no US stock window: each is looked for less and less often, never the 360 requests a minute of the races'
+/// budget — and found within PROBE_STOCK_S once it is there.
+#[test]
+fn unlisted_stock_windows_are_looked_for_less_and_less_often() {
+    run(async {
+        let t0 = start();
+        let (feed, _) = stock_feed(t0, 100.1, 100.12);
+        let pairs = [("RULE_GOLD", "off"), ("RULE_OIL", "off"), ("RULE_STOCK", "paper")];
+        let r = rig_full(t0 - 4 * 60_000 + 1_000, Store::memory(), FakePredict::new(), &pairs, Some(feed));
+        let mut reads = vec![];
+        for _ in 0..120 {
+            let before = r.me.borrow().reads;
+            flow::turn(&r.me).await;
+            reads.push(r.me.borrow().reads - before);
+            r.advance(1_000);
+        }
+        assert_eq!(r.me.borrow().stock_windows().len(), 12);
+        let at: Vec<usize> = reads.iter().enumerate().filter(|(_, n)| **n > 0).map(|(at, _)| at).collect();
+        assert!(reads.iter().all(|n| *n == 0 || *n == 12), "{reads:?}");
+        assert_eq!(&at[..5], [0, 2, 6, 14, 29], "2, 4, 8, then every 15 s: {at:?}");
+        assert!(at.windows(2).skip(3).all(|w| w[1] - w[0] == 15), "{at:?}");
+        // listed: found at the next look
+        r.api.list(STOCK_MID, &avgo_slug(t0), "OPEN");
+        for _ in 0..15 {
+            r.advance(1_000);
+            flow::turn(&r.me).await;
+        }
+        assert!(stock_win(&r).borrow().market.is_some());
+    });
+}
+
+/// One symbol whose trade is slow to read holds no other's signal, nor its buy.
+#[test]
+fn a_slow_stock_symbol_holds_no_other_s_buy() {
+    run(async {
+        let t0 = start();
+        let (feed, _) = stock_feed(t0, 100.1, 100.12);
+        let (quick, let_go) = (feed.getter.borrow().clone().unwrap(), Rc::new(crate::sync::Event::new()));
+        let held = let_go.clone();
+        let getter: crate::index::Getter = Rc::new(move |path: String, params: Vec<(String, String)>| {
+            let slow = path == "aggTrades" && params.iter().any(|(k, v)| k == "symbol" && v == "MUUSDT");
+            let (answer, held) = (quick(path, params), held.clone());
+            Box::pin(async move {
+                if slow {
+                    held.wait().await;
+                }
+                answer.await
+            })
+        });
+        *feed.getter.borrow_mut() = Some(getter);
+        let r = stock_rig(t0, feed, &[("RULE_STOCK", "on"), ("RULE_STOCK_SYMBOLS", "MU,AVGO")]).await;
+        let mu = r.me.borrow().track.get(&format!("mu-updown-15m-{}", t0 / 1000)).cloned().expect("MU's window followed");
+        r.clock.set(t0 - 57_000);
+        stock_steps(&r).await;
+        r.push(STOCK_MID, next_book(&[("0.50", "10"), ("0.52", "20")], &[]));
+        r.clock.set(t0 - 7_800);
+        taker::stock::stock_tick(&r.me);
+        crate::sync::sleep(0.02).await;
+        assert_eq!((stock_win(&r).borrow().chosen, mu.borrow().chosen), ("up", ""), "{}", stock_word(&r));
+        assert!(r.me.borrow().stock_log.is_empty(), "the batch is not whole yet");
+        r.clock.set(t0 - 6_640);
+        taker::stock::stock_tick(&r.me);
+        crate::sync::sleep(0.05).await;
+        r.sends().await;
+        assert_eq!(r.created().len(), 1, "{}", stock_word(&r));
+        // the slow one's trade in after all, still before the last moment: its signal set and its look taken at once
+        r.clock.set(t0 - 6_200);
+        let_go.set();
+        crate::sync::sleep(0.05).await;
+        assert_eq!(mu.borrow().chosen, "up");
+        assert!(mu.borrow().stock.as_ref().unwrap().t("buy_asked"));
+        assert_eq!(r.me.borrow().stock_log.back().unwrap().arr("rows").len(), 2);
     });
 }

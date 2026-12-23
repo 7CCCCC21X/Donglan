@@ -608,7 +608,13 @@ impl Taker {
             if now < expected - PROBE_EARLY_MS {
                 return false;
             }
-            let every = if now <= expected + PROBE_LATE_MS || near { PROBE_FAST_S } else { PROBE_SLOW_S };
+            let every = if w.rule().stock() {
+                (PROBE_FAST_S * f64::from(1u32 << w.probes.saturating_sub(1).min(5))).min(PROBE_STOCK_S)
+            } else if now <= expected + PROBE_LATE_MS || near {
+                PROBE_FAST_S
+            } else {
+                PROBE_SLOW_S
+            };
             return (now - w.probe_ms) as f64 >= every * 1000.0;
         };
         if now < w.look_ms {

@@ -186,8 +186,28 @@ async fn set_command(me: &Me, args: &str) -> String {
         SaveResult::Done(_) if many => format!("✅ 已保存 {} 项：\n{}", pairs.len(), shown.join("\n")),
         SaveResult::Done(m) => format!("✅ {m}"),
         SaveResult::NotOnDisk(m) => format!("⚠️ {m}"),
-        SaveResult::Refused(m) => format!("❌ {}：{m}", if many { "都没改" } else { "没改" }),
+        SaveResult::Refused(m) if many => format!("❌ 都没改：{}{m}", refused_line(me, &pairs, &m)),
+        SaveResult::Refused(m) => format!("❌ 没改：{m}"),
     }
+}
+
+/// Which line of a /set message of several was refused with ``why``: the one refused alone for the same reason, else the first
+/// refused alone — "" when each would do by itself, and only together they do not.
+fn refused_line(me: &Me, pairs: &[(String, String)], why: &str) -> String {
+    let t = me.borrow();
+    let alone = |key: &str, value: &str| -> Option<String> {
+        let one: serde_json::Map<String, Value> = [(key.to_string(), json!(value))].into_iter().collect();
+        let mut saved = t.saved_settings.clone();
+        match console::clean(&one) {
+            Err(e) => return Some(e),
+            Ok(values) => saved.extend(values),
+        }
+        console::build(&t.base_env, &saved, &t.settings.mode).err()
+    };
+    let refused: Vec<(usize, String)> =
+        pairs.iter().enumerate().filter_map(|(n, (key, value))| alone(key, value).map(|e| (n, e))).collect();
+    let Some((n, _)) = refused.iter().find(|(_, e)| e == why).or(refused.first()) else { return String::new() };
+    format!("第 {} 行“{} {}”——", n + 1, pairs[*n].0, pairs[*n].1)
 }
 
 /// /reset KEY: a setting back to the settings file's value — several (by spaces or lines, "/reset" again or not): together.
@@ -265,12 +285,14 @@ pub fn review_text(data: &Value, days: i64) -> String {
     if !rules.is_empty() {
         lines.push("按规则：".into());
         for r in rules {
-            // (a follow rule's rows, one a side: the side beside the name — two rows of one name otherwise)
-            let follow = crate::rules::rule_of(&r.s("rule")).is_some_and(|x| x.follow);
+            // (a row a side — a follow rule's, the US stocks' —: the side beside the name, two rows of one name otherwise; the rule's
+            // plain name, not the page's with its prices)
+            let rule = crate::rules::rule_of(&r.s("rule"));
+            let sided = rule.is_none_or(|x| x.follow);
             lines.push(format!(
                 "· {}{}（{}）：{} 场，赢 {} 输 {}，盈亏 {}",
-                r.s("name"),
-                if follow { format!("·买{}", crate::rules::word_of(&r.s("side"))) } else { String::new() },
+                rule.map(|x| x.name.to_string()).unwrap_or_else(|| r.s("name")),
+                if sided { format!("·买{}", crate::rules::word_of(&r.s("side"))) } else { String::new() },
                 if r.s("mode") == "on" { "真实" } else { "只记录" },
                 r.i("windows"),
                 r.i("wins"),
@@ -1813,8 +1835,9 @@ impl Taker {
                     (rule.side, rule.word().to_string())
                 };
                 json!({
-                    "key": rule.key, "name": rule.name, "market": rule.market, "side": side, "word": word, "when": rule.when,
-                    "cents": if s.on(rule.market) { s.price(rule.key) } else { 0 }, "live_cents": self.live_cents(rule),
+                    "key": rule.key, "name": crate::rules::name_in_force(s, rule, now), "market": rule.market, "side": side,
+                    "word": word, "when": rule.when,
+                    "cents": if s.on(rule.market) { s.top_price(rule.key) } else { 0 }, "live_cents": self.live_cents(rule),
                     "next_ms": nb.as_ref().map(|w| w.start), "moment_ms": nb.as_ref().map(|w| self.moment(w)),
                     "listed": nb.as_ref().is_some_and(|w| w.market.is_some()), "state": nb.as_ref().map(|w| w.word.clone()).unwrap_or_default(),
                     "phase": nb.as_ref().map(|w| self.phase(w, now)).unwrap_or(""),

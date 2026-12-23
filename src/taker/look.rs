@@ -511,6 +511,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
     // -- the market, as Predict lists it --
     if w.borrow().market.is_none() {
         let now = me.borrow().now();
+        w.borrow_mut().probes += 1;
         let Some(market) = api.category_market(crate::rules::market_slug(slug)).await? else {
             w.borrow_mut().word = "还没发布".into();
             return Ok(());

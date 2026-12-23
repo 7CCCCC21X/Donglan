@@ -195,113 +195,124 @@ pub fn stock_tick(me: &Me) {
 }
 
 /// D of each of ``jobs`` (slug, window, Binance symbol, start): its 120 minutes read (the perpetual's and the index's closes)
-/// beside the others', D and the close it ended on on the window — or why not.
+/// beside the others', D and the close it ended on on the window the moment they are in — or why not. (Each by itself: a slow
+/// symbol's read holds no other's.)
 async fn stock_d_read(me: Me, jobs: Vec<(String, W, &'static str, i64)>) {
     let feed = me.borrow().index.clone();
-    let reads = jobs.iter().map(|(_, _, symbol, start)| {
+    let reads = jobs.into_iter().map(|(_, w, symbol, start)| {
         let feed = feed.clone();
-        let (symbol, start) = (*symbol, *start);
         async move {
-            let Some(feed) = feed else { return Err("没有币安行情".to_string()) };
-            let from = start - (STOCK_BARS as i64 + 1) * 60_000;
-            let bars = feed.basis_bars(symbol, from, start - 60_000).await.map_err(|e| format!("读不到币安 K 线：{}", clean_error(&e)))?;
-            stock_d(&bars, start)
+            let read = async {
+                let Some(feed) = feed else { return Err("没有币安行情".to_string()) };
+                let from = start - (STOCK_BARS as i64 + 1) * 60_000;
+                let bars = feed.basis_bars(symbol, from, start - 60_000).await;
+                stock_d(&bars.map_err(|e| format!("读不到币安 K 线：{}", clean_error(&e)))?, start)
+            };
+            let res = read.await;
+            let mut b = w.borrow_mut();
+            let st = b.stock.get_or_insert_with(Obj::new);
+            match res {
+                Ok((d, close)) => {
+                    st.insert("d".into(), jf(round_to(d, 4)));
+                    st.insert("close".into(), jf(close));
+                    st.remove("d_why");
+                }
+                Err(why) => {
+                    st.insert("d_why".into(), json!(why));
+                }
+            }
         }
     });
-    let got = futures_util::future::join_all(reads).await;
-    for ((_, w, _, _), res) in jobs.into_iter().zip(got) {
-        let mut b = w.borrow_mut();
-        let st = b.stock.get_or_insert_with(Obj::new);
-        match res {
-            Ok((d, close)) => {
-                st.insert("d".into(), jf(round_to(d, 4)));
-                st.insert("close".into(), jf(close));
-                st.remove("d_why");
-            }
-            Err(why) => {
-                st.insert("d_why".into(), json!(why));
-            }
-        }
-    }
+    futures_util::future::join_all(reads).await;
 }
 
 /// The batch starting at ``start``'s signals: the last trade at or before 8 s before it read for those of ``jobs`` (slug,
-/// window, Binance symbol, read?) whose D reached the threshold, S and the side set; the others' why; each side's record
-/// (stock_record); the batch on the log.
+/// window, Binance symbol, read?) whose D reached the threshold, each one's signal set the moment its own trade is in
+/// (stock_signal) — a slow symbol holds no other's buy —; the batch on the log once all are.
 async fn stock_s_read(me: Me, start: i64, jobs: Vec<(String, W, &'static str, bool)>) {
     let feed = me.borrow().index.clone();
     let cut = start - STOCK_S_AT_MS;
-    let reads = jobs.iter().map(|(_, _, symbol, read)| {
-        let feed = feed.clone();
-        let (symbol, read) = (*symbol, *read);
+    let reads = jobs.into_iter().map(|(slug, w, symbol, read)| {
+        let (me, feed) = (me.clone(), feed.clone());
         async move {
-            if !read {
-                return Ok(None);
+            let trade = async {
+                if !read {
+                    return Ok(None);
+                }
+                let Some(feed) = feed else { return Err("没有币安行情".to_string()) };
+                let last = feed.last_trade(symbol, cut, &STOCK_TRADE_SPANS).await;
+                last.map_err(|e| format!("读不到币安成交：{}", clean_error(&e)))
+            };
+            let trade = trade.await;
+            let row = stock_signal(&mut me.borrow_mut(), &slug, &w, symbol, cut, read, trade);
+            // (S come after the buy's moment — a slow read —: its look now, not at the clock's next tick)
+            let due = {
+                let t = me.borrow();
+                let now = t.now();
+                now >= start - t.settings.stock.at_ms && now < start - STOCK_STOP_MS
+            };
+            if due {
+                stock_tick(&me);
             }
-            let Some(feed) = feed else { return Err("没有币安行情".to_string()) };
-            feed.last_trade(symbol, cut, &STOCK_TRADE_SPANS).await.map_err(|e| format!("读不到币安成交：{}", clean_error(&e)))
+            row
         }
     });
-    let got = futures_util::future::join_all(reads).await;
-    let mut t = me.borrow_mut();
+    let rows = futures_util::future::join_all(reads).await;
+    me.borrow_mut().stock_log_batch(start, rows);
+}
+
+/// A window's S and side from its D and its ``trade`` (the last at or before ``cut``; ``read``: its D reached the threshold, so
+/// one was asked for), or why it has none; the side's record (stock_record). Its row for the batch's log.
+fn stock_signal(
+    t: &mut Taker, slug: &str, w: &W, symbol: &str, cut: i64, read: bool, trade: Result<Option<(i64, f64)>, String>,
+) -> Obj {
     let stock = t.settings.stock.clone();
-    let mut rows = vec![];
-    for ((slug, w, symbol, read), res) in jobs.into_iter().zip(got) {
-        let mut b = w.borrow_mut();
-        let mut st = b.stock.clone().unwrap_or_default();
-        let d = num(&st, "d");
-        let mut side = "";
-        let why = match (d, read, res) {
-            (None, _, _) => st.s("d_why").to_string(),
-            (Some(_), false, _) => format!("D 不到 ±{}", g(stock.d_bps)),
-            (Some(_), true, Err(why)) => why,
-            (Some(_), true, Ok(None)) => "开场前 8 秒之前 15 分钟没有成交".to_string(),
-            (Some(d), true, Ok(Some((at, p8)))) => {
-                let m = stock_m(p8, num(&st, "close").unwrap_or(p8));
-                let s = d + m;
-                st.insert("p8".into(), jf(p8));
-                st.insert("p8_age".into(), json!(cut - at));
-                st.insert("m".into(), jf(round_to(m, 4)));
-                st.insert("s".into(), jf(round_to(s, 4)));
-                side = stock_side(d, s, stock.d_bps, stock.s_bps);
-                if side.is_empty() {
-                    format!("S {:+.1} 不到 ±{}", s, g(stock.s_bps))
-                } else if !stock.takes(side) {
-                    format!("信号买{}，RULE_STOCK_SIDES 不买这边（只记下来看对不对）", word_of(side))
-                } else {
-                    String::new()
-                }
-            }
-        };
-        let why = if why.is_empty() && d.is_none() { "没读到 D".to_string() } else { why };
-        st.insert("side".into(), json!(side));
-        st.insert("why".into(), json!(why));
-        if !side.is_empty() && stock.takes(side) {
-            b.chosen = side;
-        }
-        b.stock = Some(st.clone());
-        let mut row = Obj::new();
-        row.insert("sym".into(), json!(symbol.trim_end_matches("USDT")));
-        for k in ["d", "m", "s"] {
-            if let Some(x) = num(&st, k) {
-                row.insert(k.into(), jf(round_to(x, 2)));
+    let mut b = w.borrow_mut();
+    let mut st = b.stock.clone().unwrap_or_default();
+    let d = num(&st, "d");
+    let mut side = "";
+    let why = match (d, read, trade) {
+        (None, _, _) => st.s("d_why").to_string(),
+        (Some(_), false, _) => format!("D 不到 ±{}", g(stock.d_bps)),
+        (Some(_), true, Err(why)) => why,
+        (Some(_), true, Ok(None)) => "开场前 8 秒之前 15 分钟没有成交".to_string(),
+        (Some(d), true, Ok(Some((at, p8)))) => {
+            let m = stock_m(p8, num(&st, "close").unwrap_or(p8));
+            let s = d + m;
+            st.insert("p8".into(), jf(p8));
+            st.insert("p8_age".into(), json!(cut - at));
+            st.insert("m".into(), jf(round_to(m, 4)));
+            st.insert("s".into(), jf(round_to(s, 4)));
+            side = stock_side(d, s, stock.d_bps, stock.s_bps);
+            if side.is_empty() {
+                format!("S {:+.1} 不到 ±{}", s, g(stock.s_bps))
+            } else if !stock.takes(side) {
+                format!("信号买{}，RULE_STOCK_SIDES 不买这边（只记下来看对不对）", word_of(side))
+            } else {
+                String::new()
             }
         }
-        row.insert("side".into(), json!(side));
-        row.insert("why".into(), json!(why));
-        rows.push(row);
-        if !side.is_empty() {
-            t.stock_record(&slug, &b);
+    };
+    let why = if why.is_empty() && d.is_none() { "没读到 D".to_string() } else { why };
+    st.insert("side".into(), json!(side));
+    st.insert("why".into(), json!(why));
+    if !side.is_empty() && stock.takes(side) {
+        b.chosen = side;
+    }
+    b.stock = Some(st.clone());
+    let mut row = Obj::new();
+    row.insert("sym".into(), json!(symbol.trim_end_matches("USDT")));
+    for k in ["d", "m", "s"] {
+        if let Some(x) = num(&st, k) {
+            row.insert(k.into(), jf(round_to(x, 2)));
         }
     }
-    t.stock_log_batch(start, rows);
-    // (S come after the buy's moment — a slow read —: its look now, not at the clock's next tick)
-    let now = t.now();
-    let due = now >= start - stock.at_ms && now < start - STOCK_STOP_MS;
-    drop(t);
-    if due {
-        stock_tick(&me);
+    row.insert("side".into(), json!(side));
+    row.insert("why".into(), json!(why));
+    if !side.is_empty() {
+        t.stock_record(slug, &b);
     }
+    row
 }
 
 /// A stock window's word while it has no side to buy: what it waits for, or why it buys nothing.
@@ -327,7 +338,13 @@ impl Taker {
         let all = st.symbols.len() == crate::rules::STOCK_SYMBOLS.len();
         lines.push(format!(
             "美股 15 分钟：{}｜{}｜{}｜≤{}¢ 整笔 {} 份｜D ≥{}、S ≥{} 基点（开场前 60 秒的 D，开场前 8 秒的 S）｜开场前 {} 秒看一次盘口",
-            if st.mode == "paper" || self.settings.mode == "paper" { "只记录（RULE_STOCK=paper）" } else { "真买（RULE_STOCK=on）" },
+            if st.mode == "paper" {
+                "只记录（RULE_STOCK=paper）"
+            } else if self.settings.mode == "paper" {
+                "只记录（总模式是只记录；RULE_STOCK=on，切到真实吃单它就真买）"
+            } else {
+                "真买（RULE_STOCK=on）"
+            },
             if all { "全部 12 只".to_string() } else { st.symbols.join("、") },
             match st.sides.as_str() {
                 "up" => "只买涨",

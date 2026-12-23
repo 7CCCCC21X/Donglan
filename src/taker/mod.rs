@@ -54,6 +54,9 @@ pub const PROBE_EARLY_MS: i64 = 120_000;
 pub const PROBE_FAST_S: f64 = 2.0;
 pub const PROBE_SLOW_S: f64 = 30.0;
 pub const PROBE_LATE_MS: i64 = 5 * 60_000;
+/// A US stock window's market not listed: looked for after 2, 4, 8 and then every PROBE_STOCK_S seconds (twelve a batch, and on a
+/// day Predict lists none, every batch of it: at PROBE_FAST_S each that is 360 requests a minute of the races' budget).
+pub const PROBE_STOCK_S: f64 = 15.0;
 pub const NEAR_MS: i64 = 15 * 60_000;
 pub const FAST_S: f64 = 2.0;
 pub const SLOW_S: f64 = 30.0;
@@ -302,6 +305,8 @@ pub struct Win {
     pub listed_ms: i64,
     pub open_ms: i64,
     pub probe_ms: i64,
+    /// how many looks for its market found none yet
+    pub probes: u32,
     pub look_ms: i64,
     pub status_ms: i64,
     pub offer: bool,

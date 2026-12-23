@@ -625,6 +625,14 @@ pub fn shut_each_text(settings: &RuleSettings, now_ms: i64) -> Option<String> {
     Some(parts.join("、"))
 }
 
+/// The rule's name as a page shows it beside its (highest) price: with each window's own price where they have one, and whether it
+/// records only while the taker buys.
+pub fn name_in_force(settings: &RuleSettings, rule: &Rule, now_ms: i64) -> String {
+    let each = if rule.key == "gold_shut" && settings.on(rule.market) { shut_each_text(settings, now_ms) } else { None };
+    let paper = if settings.mode == "on" && settings.paper_rule(rule.key) { "（只记录）" } else { "" };
+    format!("{}{}{paper}", rule.name, each.map(|t| format!("（{t}）")).unwrap_or_default())
+}
+
 /// The rule's price in its window's course (RULE_*_LIVE_CENTS), 0 = none.
 pub fn live_price_of(settings: &RuleSettings, rule: &Rule) -> i64 {
     if !rule.in_play() || !settings.on(rule.market) {

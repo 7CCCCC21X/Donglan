@@ -4,8 +4,8 @@
 use crate::clock::day_spans_text;
 use crate::config::RuleSettings;
 use crate::rules::{
-    RULES, Recs, avg_price, cost, course_part, course_stats, filled, live_price_of, live_rule, market_name, orders, races,
-    rule_of, speed_stats, watch_stats,
+    RULES, Recs, avg_price, cost, course_part, course_stats, filled, live_price_of, live_rule, market_name, name_in_force, orders,
+    races, rule_of, speed_stats, watch_stats,
 };
 use crate::util::{DAY_MS, DUST, Obj, Py, bj, day_of, jf, py_str, round_to};
 use serde_json::{Value, json};
@@ -20,8 +20,10 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
     let since = since_of(now_ms, days);
     let mine: Recs = recs.iter().filter(|(_, r)| r.i("start_ms") >= since).map(|(k, r)| (k.clone(), r.clone())).collect();
     let mut rows = vec![];
-    // (the US stock rules apart: their numbers are the status's stock section's)
+    // (the US stock rules after the others, the twelve symbols' windows together)
     for rule in RULES.iter().filter(|r| !r.stock()) {
+        // (the mode the rule buys in now: its row is there with nothing bought yet)
+        let paper_now = settings.mode == "on" && settings.paper_rule(rule.key);
         // (a follow rule buys either side: a row for each — the page shows a row's side —, the records of the one side in it)
         let sides: &[&str] = if rule.follow { &["up", "down"] } else { &[rule.side] };
         for mode in ["on", "paper"] {
@@ -39,25 +41,42 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
                 };
                 let bought: Vec<&Obj> =
                     mine.values().filter(|r| r.s("rule") == rule.key && r.s("mode") == mode && filled(r) > DUST).collect();
-                let stats = watch_stats(mine, rule.key, mode, since, settings.price(rule.key));
+                let stats = watch_stats(mine, rule.key, mode, since, settings.top_price(rule.key));
                 if bought.is_empty()
                     && stats.i("watched") == 0
-                    && (mode == "paper" || !(live_rule(settings, rule) || live_price_of(settings, rule) != 0))
+                    && ((mode == "paper") != paper_now || !(live_rule(settings, rule) || live_price_of(settings, rule) != 0))
                 {
                     continue;
                 }
-                let done: Vec<&Obj> = bought.iter().copied().filter(|r| !r.none("pnl")).collect();
-                rows.push(json!({
-                    "rule": rule.key, "name": rule.name, "side": side, "market": rule.market,
-                    "cents": if live_rule(settings, rule) { settings.price(rule.key) } else { 0 }, "when": rule.when,
-                    "live_cents": live_price_of(settings, rule), "course": Value::Object(course_stats(mine, rule.key, mode, since)),
-                    "mode": mode, "windows": bought.len(), "shares": jf(round_to(bought.iter().map(|r| filled(r)).sum(), 4)),
-                    "cost": jf(round_to(bought.iter().map(|r| cost(r)).sum(), 4)), "settled": done.len(),
-                    "wins": done.iter().filter(|r| r.f("pnl") > DUST).count(), "losses": done.iter().filter(|r| r.f("pnl") < -DUST).count(),
-                    "pnl": jf(round_to(done.iter().map(|r| r.f("pnl")).sum(), 4)), "open": bought.len() - done.len(),
-                    "watch": Value::Object(stats),
-                }));
+                rows.push(rule_row(
+                    json!({
+                        "rule": rule.key, "name": name_in_force(settings, rule, now_ms), "side": side, "market": rule.market,
+                        "cents": if live_rule(settings, rule) { settings.top_price(rule.key) } else { 0 }, "when": rule.when,
+                        "live_cents": live_price_of(settings, rule), "course": Value::Object(course_stats(mine, rule.key, mode, since)),
+                        "mode": mode, "watch": Value::Object(stats),
+                    }),
+                    &bought,
+                ));
             }
+        }
+    }
+    let stock = &settings.stock;
+    for mode in ["on", "paper"] {
+        for side in ["up", "down"] {
+            let ours = |r: &&Obj| r.s("rule").starts_with("stock_") && r.s("mode") == mode && r.s("side") == side && filled(r) > DUST;
+            let bought: Vec<&Obj> = mine.values().filter(ours).collect();
+            if bought.is_empty() {
+                continue;
+            }
+            rows.push(rule_row(
+                json!({
+                    "rule": "stock", "name": "美股 15 分钟", "side": side, "market": "stock",
+                    "cents": if stock.mode != "off" && stock.takes(side) { stock.cents } else { 0 }, "when": crate::rules::STOCK_WHEN,
+                    "live_cents": 0, "course": Value::Object(course_stats(&mine, "stock", mode, since)),
+                    "mode": mode, "watch": Value::Object(watch_stats(&mine, "stock", mode, since, 0)),
+                }),
+                &bought,
+            ));
         }
     }
     let mut last: Vec<&Obj> = mine.values().filter(|r| filled(r) > DUST).collect();
@@ -83,6 +102,20 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
             "live": jf(round_to(course_part(r).0, 4)), "result": r.s("result"), "pnl": r.get("pnl").cloned().unwrap_or(Value::Null),
         })).collect::<Vec<_>>(),
     })
+}
+
+/// A rule's row with what the windows ``bought`` in it came to.
+fn rule_row(mut row: Value, bought: &[&Obj]) -> Value {
+    let done: Vec<&Obj> = bought.iter().copied().filter(|r| !r.none("pnl")).collect();
+    row["windows"] = json!(bought.len());
+    row["shares"] = jf(round_to(bought.iter().map(|r| filled(r)).sum(), 4));
+    row["cost"] = jf(round_to(bought.iter().map(|r| cost(r)).sum(), 4));
+    row["settled"] = json!(done.len());
+    row["wins"] = json!(done.iter().filter(|r| r.f("pnl") > DUST).count());
+    row["losses"] = json!(done.iter().filter(|r| r.f("pnl") < -DUST).count());
+    row["pnl"] = jf(round_to(done.iter().map(|r| r.f("pnl")).sum(), 4));
+    row["open"] = json!(bought.len() - done.len());
+    row
 }
 
 /// One mode's windows bought, shares, cost, settled P&L, wins and losses, and the windows still to settle.
