@@ -321,6 +321,252 @@ fn a_restart_still_looks_for_the_let_go_orders_and_keeps_the_journal_until_then(
     });
 }
 
+/// The database as a process leaves it that ends before the writes in hand: no window's record in it.
+fn unwritten(path: &str) {
+    let mut store = Store::open(path).unwrap();
+    let keys: Vec<String> = store.take_prefix("rule:").into_iter().map(|(k, _)| k).collect();
+    store.delete_keys(&keys);
+    assert!(store.flush(10.0));
+}
+
+/// A run that pre-sent ``n`` orders 50 ms apart, let go of the first ``gone`` of them, and ended before the database had any of
+/// it (``second``: the market on Predict's second protocol): the orders' hashes, the journal's file and what it holds.
+async fn ended_unwritten(path: &str, api: &Rc<FakePredict>, n: usize, gone: usize, second: bool) -> (Vec<String>, String, String) {
+    let r = rig_with(moment() + 2_000, Store::open(path).unwrap(), api.clone(), &[("RULE_LEAD_MINUTES", "300")]);
+    if second {
+        r.found_second().await;
+    } else {
+        r.found().await;
+    }
+    r.me.borrow().track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = r.clock.get();
+    let r = presend_quiet(with_feed(r)).await;
+    for _ in 0..n {
+        presend_turn(&r).await;
+        r.advance(50);
+    }
+    let hashes = hashes_of(&r);
+    assert_eq!(hashes.len(), n);
+    for hash in &hashes[..gone] {
+        r.me.borrow_mut().presend_event(&gone_event(hash), 0);
+    }
+    assert!(r.me.borrow().store.flush(10.0));
+    let file = r.me.borrow().journal_path();
+    drop(r);
+    unwritten(path);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), n + gone);
+    (hashes, file, text)
+}
+
+fn started(path: &str, api: &Rc<FakePredict>, now: i64) -> Rig {
+    rig_with(now, Store::open(path).unwrap(), api.clone(), &[("RULE_LEAD_MINUTES", "300")])
+}
+
+/// The review's fourth finding: pre-sent orders let go in the journal, the process ended before the database had their window's
+/// record. A restart makes the record of the journal's line, goes on looking for them in the match events — on either protocol —
+/// and keeps the journal until it has.
+#[test]
+fn a_restart_before_the_database_had_the_record_still_looks_for_its_let_go_orders() {
+    run(async {
+        for second in [false, true] {
+            let (dir, path) = store_at("let-go-unwritten");
+            let api = FakePredict::new();
+            let (hashes, file, text) = ended_unwritten(&path, &api, 3, 2, second).await;
+            let again = started(&path, &api, moment() + 60_000);
+            let (fake, tg) = notices(&again);
+            // the third's fate not known: looked for by its hash, as any; the two let go: listed for the match events
+            assert_eq!(hashes_of(&again), vec![hashes[2].clone()]);
+            assert_eq!(again.order(0).state(), "unknown");
+            let listed = |r: &Rig| r.me.borrow().let_go.keys().cloned().collect::<Vec<_>>();
+            assert_eq!(listed(&again), hashes[..2].to_vec(), "{second}");
+            let rec = again.me.borrow().record(&slug_of(start()), Some("on")).cloned().unwrap();
+            assert_eq!((rec.s("rule"), rec.s("mode"), rec.i("start_ms"), rec.i("presend_gone")), ("gold_shut".into(), "on".into(), start(), 2));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            // stopped again right away, with the database written this time and without: the same
+            assert!(again.me.borrow().store.flush(10.0));
+            drop(again);
+            for lost in [false, true] {
+                if lost {
+                    unwritten(&path);
+                }
+                let r = started(&path, &api, moment() + 61_000);
+                assert_eq!((listed(&r), hashes_of(&r), rec_i(&r, "presend_gone")), (hashes[..2].to_vec(), vec![hashes[2].clone()], 2), "{second} {lost}");
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+                assert!(r.me.borrow().store.flush(10.0));
+            }
+            // one of them had bought after all: back on the record, its shares held, and told
+            let r = started(&path, &api, moment() + 62_000);
+            let due = r.me.borrow().let_go.values().map(|go| go.due_ms).max().unwrap();
+            r.clock.set(due);
+            let (sent, shares) = (hashes[1].clone(), again_shares(&r, &hashes[1]));
+            if second {
+                r.api.orders.borrow_mut().get_mut(&sent).unwrap().insert("amountFilled".into(), json!(((shares * 1e18) as u128).to_string()));
+                r.api.exec_price.set(55 * WEI / 100);
+            } else {
+                *r.api.match_rows.borrow_mut() = Some(vec![match_event(&sent, (shares * 1e18) as u128, 55 * WEI / 100, 200)]);
+            }
+            let (fake2, tg2) = notices(&r);
+            let_go_checked(&r).await;
+            assert!(r.me.borrow().let_go.is_empty());
+            assert_eq!((hashes_of(&r), rec_i(&r, "presend_gone")), (vec![hashes[2].clone(), sent.clone()], 1));
+            assert_eq!(told(&fake2, &tg2, "先说没碰到卖单，后来又有它的成交").await.len(), 1);
+            assert!(told(&fake, &tg, "订单日志").await.is_empty());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    });
+}
+
+/// The shares of a let-go order still to be looked for.
+fn again_shares(r: &Rig, hash: &str) -> f64 {
+    r.me.borrow().let_go[hash].order.f("shares")
+}
+
+/// … a window whose market moved to the second protocol while its orders went out: those of both let go, each looked for after
+/// the restart in its own protocol's match events — the one that bought there back on the record, the other done with.
+#[test]
+fn a_restart_looks_for_the_let_go_orders_of_both_protocols_each_in_its_own() {
+    run(async {
+        for bought in [Protocol::Legacy, Protocol::Predict] {
+            let (dir, path) = store_at("let-go-both");
+            let api = FakePredict::new();
+            let r = presend_at(&path, api.clone(), 2_000, &[]).await;
+            presend_turn(&r).await;
+            r.api.list_second(MID, &slug_of(start()), "OPEN");
+            r.advance(50);
+            presend_turn(&r).await; // (refused: the market is not there any more)
+            r.advance(50);
+            flow::turn(&r.me).await; // (found again, the next one out there)
+            r.sends().await;
+            let sent: Vec<(String, Protocol)> = {
+                let t = r.me.borrow();
+                let rec = t.record(&slug_of(start()), Some("on")).unwrap();
+                crate::rules::orders(rec).filter(|o| o.state() != "rejected").map(|o| (o.s("hash"), crate::rules::order_protocol(o))).collect()
+            };
+            assert_eq!(sent.iter().map(|(_, p)| *p).collect::<Vec<_>>(), [Protocol::Legacy, Protocol::Predict]);
+            for (hash, _) in &sent {
+                r.me.borrow_mut().presend_event(&gone_event(hash), 0);
+            }
+            assert!(r.me.borrow().store.flush(10.0));
+            drop(r);
+            unwritten(&path);
+            let r = started(&path, &api, moment() + 60_000);
+            // (the refused one with them: the journal says of it, as of the others, no more than that it is done with)
+            assert!(r.me.borrow().let_go.len() == 3 && sent.iter().all(|(h, _)| r.me.borrow().let_go.contains_key(h)));
+            let due = r.me.borrow().let_go.values().map(|go| go.due_ms).max().unwrap();
+            r.clock.set(due);
+            let hash = &sent.iter().find(|(_, p)| *p == bought).unwrap().0;
+            let filled = (again_shares(&r, hash) * 1e18) as u128;
+            *r.api.match_rows.borrow_mut() = Some(if bought == Protocol::Legacy { vec![match_event(hash, filled, 55 * WEI / 100, 200)] } else { vec![] });
+            if bought == Protocol::Predict {
+                r.api.orders.borrow_mut().get_mut(hash).unwrap().insert("amountFilled".into(), json!(filled.to_string()));
+                r.api.exec_price.set(55 * WEI / 100);
+            }
+            let asked = |what: &str| r.api.calls.borrow().iter().filter(|c| c.starts_with(what)).count();
+            let before = (asked("GET /orders/matches"), asked("GET /v2/orders/matches"));
+            let_go_checked(&r).await;
+            assert_eq!((asked("GET /orders/matches") - before.0, asked("GET /v2/orders/matches") - before.1), (1, 1));
+            assert!(r.me.borrow().let_go.is_empty() && hashes_of(&r).contains(hash), "{bought:?}: {:?}", hashes_of(&r));
+            assert!(sent.iter().all(|(h, _)| h == hash || !hashes_of(&r).contains(h)), "{bought:?}: {:?}", hashes_of(&r));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    });
+}
+
+/// … and with every one of them let go and none that bought: the record made has no order, and once they were looked for the
+/// journal is emptied as ever.
+#[test]
+fn the_journal_of_a_record_the_database_never_had_is_emptied_once_its_orders_were_looked_for() {
+    run(async {
+        let (dir, path) = store_at("let-go-unwritten-end");
+        let api = FakePredict::new();
+        let (hashes, file, text) = ended_unwritten(&path, &api, 2, 2, false).await;
+        let r = started(&path, &api, moment() + 60_000);
+        assert!(hashes_of(&r).is_empty());
+        assert_eq!((r.me.borrow().let_go.len(), rec_i(&r, "presend_gone")), (2, 2));
+        let due = r.me.borrow().let_go[&hashes[1]].due_ms;
+        r.clock.set(due);
+        assert!(r.me.borrow().store.flush(10.0));
+        // (made anew, it is in the database now)
+        let kept = crate::store::peek(&path, &format!("{}{}", crate::rules::PREFIX, slug_of(start()))).unwrap().expect("the record made");
+        assert_eq!((kept.s("rule"), kept.i("presend_gone")), ("gold_shut".to_string(), 2));
+        r.me.borrow_mut().empty_journal();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "emptied with orders still to be looked for");
+        *r.api.match_rows.borrow_mut() = Some(vec![]);
+        let_go_checked(&r).await;
+        assert!(r.me.borrow().let_go.is_empty() && hashes_of(&r).is_empty());
+        assert!(r.me.borrow().store.flush(10.0));
+        r.me.borrow_mut().empty_journal();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        // (a day past the last moment one is looked for, the lines still there: nothing more is made of them)
+        std::fs::write(&file, &text).unwrap();
+        drop(r);
+        unwritten(&path);
+        let r = started(&path, &api, due + journal::LET_GO_GIVE_UP_MS);
+        assert!(r.me.borrow().let_go.is_empty() && r.me.borrow().record(&slug_of(start()), Some("on")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+/// The database takes no write at the restart either: the journal is kept, its orders followed from memory — and a line whose
+/// record fits no window (its key another's, no start) is told, never dropped in silence.
+#[test]
+fn a_restart_keeps_the_journal_the_database_cannot_take_and_tells_a_line_it_cannot_place() {
+    run(async {
+        let (dir, path) = store_at("let-go-unplaced");
+        let api = FakePredict::new();
+        let (hashes, file, text) = ended_unwritten(&path, &api, 2, 1, false).await;
+        // (a cut line at the end: the gone line of the second, the power gone in the middle of it — it is looked for by its hash)
+        let torn = format!("{text}{{\"key\": \"rule:half");
+        std::fs::write(&file, &torn).unwrap();
+        {
+            let r = started(&path, &api, moment() + 60_000);
+            assert_eq!((r.me.borrow().let_go.len(), hashes_of(&r)), (1, vec![hashes[1].clone()]));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), torn);
+            let _ = r.me.borrow().store.flush(10.0);
+        }
+        unwritten(&path);
+        std::fs::write(&file, &text).unwrap();
+        let r = started(&path, &api, moment() + 60_000);
+        let (fake, tg) = notices(&r);
+        {
+            let mut t = r.me.borrow_mut();
+            t.recs = Default::default();
+            t.let_go.clear();
+        }
+        // a database shut by another program: nothing written — the file as it was, all of it followed
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        r.me.borrow_mut().store.put("note:x", &json!(1));
+        r.me.borrow().store.fail_for_test("disk full");
+        assert_eq!(r.me.borrow_mut().recover(), None);
+        assert_eq!((r.me.borrow().let_go.len(), hashes_of(&r)), (1, vec![hashes[1].clone()]));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        drop(lock);
+        // lines that are whole but of no window: told once, with how many, the file beside as it was
+        let mut lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        lines[0]["key"] = json!("rule:other");
+        lines[1]["rec"]["start_ms"] = json!(0);
+        let odd: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&file, &odd).unwrap();
+        {
+            let mut t = r.me.borrow_mut();
+            t.recs = Default::default();
+            t.let_go.clear();
+        }
+        assert_eq!(r.me.borrow_mut().recover(), None);
+        assert!(r.me.borrow().let_go.is_empty() && hashes_of(&r).is_empty());
+        let said = told(&fake, &tg, "订单日志").await;
+        assert!(said.len() == 1 && said[0].contains("有 2 张单对不上哪一场"), "{said:?}");
+        let beside: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path().to_string_lossy().to_string())
+            .filter(|p| p.contains(".rule-orders.bad-") && std::fs::read_to_string(p).unwrap() == odd)
+            .collect();
+        assert!(beside.len() == 1 && said[0].contains(&beside[0]), "{beside:?} {said:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
 #[test]
 fn the_journal_is_emptied_only_when_nothing_in_it_is_wanted() {
     run(async {

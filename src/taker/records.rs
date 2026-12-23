@@ -196,6 +196,13 @@ impl Records {
     }
 }
 
+/// The review and the statistics read the records one after another, none of them copied.
+impl crate::rules::Rows for Records {
+    fn rows(&self) -> impl Iterator<Item = &Obj> {
+        self.all.values()
+    }
+}
+
 /// Read as the map they are.
 impl std::ops::Deref for Records {
     type Target = Recs;

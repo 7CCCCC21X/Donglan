@@ -966,12 +966,14 @@ impl Taker {
 }
 
 /// A window that bought nothing and not yet told which way it settled, to be reviewed: a follow rule's (its record has "lean"),
-/// or one whose offer at the rule's price showed and went to others (its watch's offer_ms) — set beside the ones bought: did
-/// the offers this taker missed settle better or worse than those it got?
+/// an opening rule's whose premium at the start was read ("opening"), or one whose offer at the rule's price showed and went to
+/// others (its watch's offer_ms) — set beside the ones bought: did the offers this taker missed settle better or worse than
+/// those it got?
 pub fn review_due(rec: &Obj) -> bool {
     let reviewed = (rec.t("follow") && rec.obj("lean").is_some())
         || rec.obj("seen").is_some_and(|s| s.t("offer_ms"))
-        || rec.obj("stock").is_some();
+        || rec.obj("stock").is_some()
+        || rec.obj("opening").is_some_and(|o| o.contains_key("premium"));
     reviewed && rec.s("result").is_empty() && filled(rec) <= DUST && rec.t("market_id")
 }
 

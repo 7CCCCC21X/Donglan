@@ -145,6 +145,42 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "0～100000：这条规则每场最多买多少份（开场前、盘中合计）；0 = 和上面黄金的“每场最多买多少份”一样",
                 ),
                 f(
+                    "RULE_GOLD_START",
+                    "休市开场溢价：开关",
+                    "choice",
+                    json!([["off", "不做"], ["paper", "只记录（按当时盘口记下会买多少，不下单）"], ["on", "真买"]]),
+                    "",
+                    "",
+                    "休市 4 档那四场，开场那一刻币安标记价比指数高 7 基点以上，就在开场后 60 秒内买涨。币安存档 2026-05-11～12-22 这样的 150 场涨了 145 场，9 月以来 89 场涨了 84 场（平均一个早上 1.2 场）；按 75¢ 买要对 75.5% 才不亏。那时盘口有没有这个价没有历史可查：先只记录看一两周",
+                ),
+                f(
+                    "RULE_GOLD_START_CENTS",
+                    "休市开场溢价：买涨不高于",
+                    "number",
+                    json!(["65", "70", "75", "80"]),
+                    "¢",
+                    "",
+                    "1～95：开场后 60 秒内的最高买价（不受开场前价格限制）",
+                ),
+                f(
+                    "RULE_GOLD_START_BPS",
+                    "休市开场溢价：溢价至少",
+                    "number",
+                    json!(["5", "7", "8", "10"]),
+                    "基点",
+                    "",
+                    "0.5～100：开场那一刻币安标记价比指数高多少才买；买的时候也还要有这么高（标记价跌下来就不买）",
+                ),
+                f(
+                    "RULE_GOLD_START_SHARES",
+                    "休市开场溢价：每场最多份数",
+                    "number",
+                    json!(["0", "50", "100", "150", "300"]),
+                    "份",
+                    "同“每场最多买多少份”",
+                    "0～100000：这条规则每场最多买多少份，和休市 4 档开场前买的分开算；0 = 和上面黄金的“每场最多买多少份”一样",
+                ),
+                f(
                     "RULE_GOLD_OPEN_CENTS",
                     "开盘第一档：买跌不高于",
                     "number",
@@ -809,14 +845,17 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
         }
         let live = |s: &RuleSettings| if real(s, rule) { live_price_of(s, rule) } else { 0 };
         if live(a) > live(b) {
-            say(format!("{}盘中：{}", rule.name, raised(live(b), live(a))));
+            say(format!("{}{}：{}", rule.name, if rule.opening() { "" } else { "盘中" }, raised(live(b), live(a))));
+        }
+        if rule.opening() && live(a) > 0 && live(b) > 0 && a.opening.bps < b.opening.bps {
+            say(format!("{}的门槛降低：{} → {} 基点", rule.name, g(b.opening.bps), g(a.opening.bps)));
         }
         // (its shares: what a window may come to at the most, the pre-sent orders' overbuying with them)
         let bought = |s: &RuleSettings| prices(s, rule).iter().any(|c| *c > 0) || live(s) > 0;
-        let blind = !rule.follow && !rule.momentum;
+        let blind = !rule.follow && rule.suffix().is_empty();
         let most = |s: &RuleSettings| if blind { s.window_most(s.shares_for(rule)) } else { s.shares_for(rule) };
         if bought(b) && bought(a) && most(a) > most(b) {
-            let who = if rule.momentum { rule.name } else { market_name(rule.market) };
+            let who = if rule.suffix().is_empty() { market_name(rule.market) } else { rule.name };
             say(format!("{who}一场最多可能买到：{} → {} 份", most(b), most(a)));
         }
         if rule.follow && bought(a) {
@@ -833,7 +872,7 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
                 say(format!("{}的中性点改了（会改变选涨还是选跌）：{} → {} 基点", rule.name, g(was.mid_bps), g(now.mid_bps)));
             }
         }
-        if rule.market == "gold" && !rule.momentum && live(a) > 0 {
+        if rule.market == "gold" && rule.suffix().is_empty() && live(a) > 0 {
             let (was, now) = (&b.gold_live, &a.gold_live);
             if was.by_premium() && !now.by_premium() {
                 say("黄金盘中改回按“指数领先”判断（买得更多，准的比例低一些）".into());
@@ -960,6 +999,11 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_OIL".into(), if settings.on("oil") { "on" } else { "off" }.into());
     out.insert("RULE_GOLD_SHARES".into(), settings.shares_of("gold").to_string());
     out.insert("RULE_GOLD_HEDGE_SHARES".into(), settings.hedge_shares.to_string());
+    let o = &settings.opening;
+    out.insert("RULE_GOLD_START".into(), o.mode.clone());
+    out.insert("RULE_GOLD_START_CENTS".into(), o.cents.to_string());
+    out.insert("RULE_GOLD_START_BPS".into(), num(o.bps));
+    out.insert("RULE_GOLD_START_SHARES".into(), o.shares.to_string());
     out.insert("RULE_PAPER_RULES".into(), if settings.paper_rules.is_empty() { "off".into() } else { settings.paper_rules.join(",") });
     out.insert("RULE_OIL_SHARES".into(), settings.shares_of("oil").to_string());
     out.insert("RULE_MAX_DAY_USD".into(), g(settings.max_day_usd));

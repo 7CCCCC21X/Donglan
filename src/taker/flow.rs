@@ -66,8 +66,9 @@ impl Taker {
         // (a follow rule buys on Binance's premium near the start: no makers' moment of its own — nor its pre-sent orders)
         let lead = self.settings.lead_minutes * 60_000;
         let rule = w.rule();
-        // (nor a US stock rule: its one order at its own moment, on Binance's numbers — stock.rs)
-        if lead > 0 && !rule.follow && !rule.momentum && !rule.stock() { w.start - lead } else { 0 }
+        // (nor a US stock rule: its one order at its own moment, on Binance's numbers — stock.rs; nor an opening rule: its
+        // windows' first minute)
+        if lead > 0 && !rule.follow && !rule.momentum && !rule.stock() && !rule.opening() { w.start - lead } else { 0 }
     }
 
     /// Where a follow rule's window begins to buy before its start (RULE_OIL_SHUT_FROM_S before it), ms.
@@ -85,6 +86,126 @@ impl Taker {
     pub fn hedge_ahead(&self, w: &Win, now: i64) -> bool {
         let rule = w.rule();
         rule.momentum && live_rule_at(&self.settings, rule, w.start) && w.start - HEDGE_FROM_MS <= now && w.start - now > STOP_MS
+    }
+
+    /// Where an opening rule's window begins to look at Binance's samples: OPENING_AHEAD_MS and RULE_INDEX_HOLD_S before its start.
+    pub fn opening_from(&self, w: &Win) -> i64 {
+        w.start - self.settings.hold_ms() - OPENING_AHEAD_MS
+    }
+
+    /// Whether window ``w`` is an opening rule's in its seconds before the start: nothing bought yet, its samples counted.
+    pub fn opening_ahead(&self, w: &Win, now: i64) -> bool {
+        let rule = w.rule();
+        rule.opening() && self.live_cents(rule) > 0 && self.opening_from(w) <= now && now < w.start
+    }
+
+    /// An opening rule's window at its start: what Binance's premium was there, on its record ("opening": "premium", the mark
+    /// price over the index in basis points; "at", ms after the start it was read) — by the first look or turn from the start on
+    /// with a sample at hand no older than OPENING_OLD_MS there; "why" once none came in OPENING_LATE_MS. Once a window, whether
+    /// it buys or not: the record is reviewed at the settlement (orders::review_due).
+    pub fn note_opening(&mut self, slug: &str, w: &Win, now: i64) {
+        let since = now - w.start;
+        if since < 0 || w.market.is_none() || self.record(slug, None).is_some_and(|r| r.obj("opening").is_some()) {
+            return;
+        }
+        let key = self.key_of(slug, None);
+        let mut said = Obj::new();
+        said.insert("at".into(), json!(since));
+        // (read already for the other mode — RULE_GOLD_START changed since the start —: that one)
+        let twin = rid(slug, if self.mode_of(w.rule()) == "paper" { "on" } else { "paper" });
+        let read = self.recs.get(&twin).and_then(|r| r.obj("opening")).and_then(|o| o.get("premium").cloned());
+        match self.raw_premium(w.rule(), now) {
+            _ if read.is_some() => {
+                said.insert("premium".into(), read.unwrap_or_default());
+            }
+            Ok(raw) if since <= OPENING_LATE_MS && self.sample_at(w.rule()) >= w.start - OPENING_OLD_MS => {
+                said.insert("premium".into(), jf(round_to(raw, 3)));
+            }
+            _ if since <= OPENING_LATE_MS => return, // (the next sample is a second away)
+            Ok(_) => {
+                said.insert("why".into(), json!(format!("开场后 {} 秒内没读到", OPENING_LATE_MS / 1000)));
+            }
+            Err((why, _)) => {
+                said.insert("why".into(), json!(why));
+            }
+        }
+        if !self.recs.contains_key(&key) {
+            let made = self.new_record(slug, w, w.rule(), 0, None);
+            self.recs.insert(key.clone(), made);
+        }
+        if let Some(rec) = self.recs.get_mut(&key) {
+            rec.insert("opening".into(), Value::Object(said));
+        }
+        self.save_key(&key);
+    }
+
+    /// note_opening() of every window at its start, at each turn: one whose looks are held back — the taker paused, no USDT left
+    /// — is reviewed all the same.
+    pub fn openings(&mut self, now: i64) {
+        if self.settings.mode == "off" || self.settings.opening.mode == "off" {
+            return;
+        }
+        let due: Vec<(String, W)> = self
+            .track
+            .iter()
+            .filter(|(_, w)| w.try_borrow().is_ok_and(|b| b.rule().opening() && b.start <= now))
+            .map(|(slug, w)| (slug.clone(), w.clone()))
+            .collect();
+        for (slug, w) in due {
+            if let Ok(b) = w.try_borrow() {
+                self.note_opening(&slug, &b, now);
+            }
+        }
+    }
+
+    /// Why an opening rule's window is not bought now ("" while it may be; before the start: while its premium would do). The
+    /// premium at the start was RULE_GOLD_START_BPS or more — as its record has it, by the threshold in force — and is so now.
+    pub fn opening_why(&self, slug: &str, w: &Win, now: i64) -> String {
+        let least = self.settings.opening.bps;
+        if now > w.start + OPENING_UNTIL_MS {
+            return format!("开场 {} 秒后不再买", OPENING_UNTIL_MS / 1000);
+        }
+        if now >= w.start {
+            let Some(said) = self.record(slug, None).and_then(|r| r.obj("opening")) else {
+                return "开场那一刻的溢价还没读到".into();
+            };
+            match said.of("premium") {
+                None => return format!("开场那一刻的溢价没读到（{}），这一场不买", said.s("why")),
+                Some(raw) if raw < least => {
+                    return format!("开场时溢价 {raw:+.1} 基点，不到 {} 基点，这一场不买", g(least));
+                }
+                Some(_) => {}
+            }
+        }
+        match self.raw_premium(w.rule(), now) {
+            Err((why, _)) => why,
+            Ok(raw) if raw < least => format!("溢价现在 {raw:+.1} 基点，不到 {} 基点，不买", g(least)),
+            Ok(_) => String::new(),
+        }
+    }
+
+    /// An opening rule's window whose premium did: what its book had for it (its record's "opening") — the cheapest offer seen
+    /// (``best``), the most at its price at once (``there``), when that first was (ms after the start). Saved as it changes.
+    pub fn note_opening_book(&mut self, slug: &str, best: Option<Decimal>, there: Decimal, since: i64) {
+        let key = self.key_of(slug, None);
+        let Some(Value::Object(said)) = self.recs.get_mut(&key).and_then(|r| r.get_mut("opening")) else { return };
+        let mut changed = !said.contains_key("looked");
+        said.insert("looked".into(), json!(true));
+        if let Some(best) = best.map(crate::rules::dec_f64).filter(|b| said.of("best").is_none_or(|held| *b < held)) {
+            said.insert("best".into(), jf(best));
+            changed = true;
+        }
+        let there = crate::rules::dec_f64(there);
+        if there > said.f("depth") {
+            if !said.contains_key("offer") {
+                said.insert("offer".into(), json!(since));
+            }
+            said.insert("depth".into(), jf(there));
+            changed = true;
+        }
+        if changed {
+            self.save_key(&key);
+        }
     }
 
     /// Why a momentum rule's window is not bought now ("" while it may be): outside its seconds around the start; the quarter
@@ -157,7 +278,8 @@ impl Taker {
         if w.start - now > stop_of(w.rule()) {
             return "before";
         }
-        if self.live_cents(w.rule()) > 0 && now - w.start >= LIVE_START_MS && w.end() - now > LIVE_STOP_MS {
+        let (from, until) = course_of(w.rule(), w.start);
+        if self.live_cents(w.rule()) > 0 && from <= now && now < until {
             return "live";
         }
         ""
@@ -167,7 +289,7 @@ impl Taker {
         if start - now > stop_of(rule) {
             return false;
         }
-        !(self.live_cents(rule) > 0 && rule.spec().end_of(start) - now > LIVE_STOP_MS)
+        !(self.live_cents(rule) > 0 && now < course_of(rule, start).1)
     }
 
     pub fn over(&self, w: &Win, now: i64) -> bool {
@@ -214,7 +336,9 @@ impl Taker {
     }
 
     /// The ms left of the race's seconds: around the makers' moment of a window this taker can still buy before its start, the
-    /// first seconds of a window's course for a rule that buys there, while an offer in hand waits for matching to open.
+    /// first seconds of a window's course for a rule that buys there, a US stock window's from its signal to the last moment of
+    /// its order (recorded only, too: its signal and its price are those seconds'), while an offer in hand waits for matching
+    /// to open.
     pub fn quiet_ms(&self, now: i64) -> i64 {
         if self.settings.mode != "on" {
             return 0;
@@ -224,7 +348,7 @@ impl Taker {
             let w = w.borrow();
             let rule = w.rule();
             let at = self.moment(&w);
-            let begins = w.start + LIVE_START_MS;
+            let begins = course_of(rule, w.start).0;
             let (until, course) = if at != 0
                 && at - QUIET_BEFORE_MS <= now
                 && now < at + QUIET_AFTER_MS
@@ -235,9 +359,11 @@ impl Taker {
             } else if begins - QUIET_BEFORE_MS <= now
                 && now < begins + COURSE_QUIET_MS
                 && self.live_cents(rule) > 0
-                && self.settings.price_at(rule.key, w.start) > 0
+                && (rule.opening() || self.settings.price_at(rule.key, w.start) > 0)
             {
                 (begins + COURSE_QUIET_MS, true)
+            } else if rule.stock() && (w.start - super::stock::STOCK_QUIET_MS..w.start - super::stock::STOCK_STOP_MS).contains(&now) {
+                (w.start - super::stock::STOCK_STOP_MS, false)
             } else if Self::rushing(&w) {
                 (now + RUSH_QUIET_MS, false)
             } else {
@@ -282,7 +408,7 @@ impl Taker {
             let w = w.borrow();
             let mut spans = vec![(
                 w.start - NEAR_MS,
-                if self.live_cents(w.rule()) > 0 { w.end() - LIVE_STOP_MS } else { w.start - stop_of(w.rule()) },
+                if self.live_cents(w.rule()) > 0 { course_of(w.rule(), w.start).1 } else { w.start - stop_of(w.rule()) },
             )];
             if w.rule().follow && live_rule(&self.settings, w.rule()) {
                 spans.push((self.follow_from(&w) - WARM_MS, w.start - STOP_MS));
@@ -318,7 +444,10 @@ impl Taker {
                 let w = w.borrow();
                 let rule = w.rule();
                 sprint |= self.sprinting(&w, now);
-                course |= self.phase(&w, now) == "live" || self.follow_ahead(&w, now) || self.hedge_ahead(&w, now);
+                course |= self.phase(&w, now) == "live"
+                    || self.follow_ahead(&w, now)
+                    || self.hedge_ahead(&w, now)
+                    || self.opening_ahead(&w, now);
                 near |= (now >= w.start - WARM_MS && self.live_cents(rule) > 0)
                     || (rule.follow && live_rule(&self.settings, rule) && now >= self.follow_from(&w) - WARM_MS)
                     || (rule.momentum && live_rule_at(&self.settings, rule, w.start) && now >= w.start - HEDGE_FROM_MS - WARM_MS);
@@ -462,8 +591,29 @@ impl Taker {
     /// (FOLLOW_STILL_MS: CME's break before 2026-05-08 — the premium then says nothing of where the window settles), in the
     /// course its start line not read yet.
     pub fn premium_view(&self, w: &Win, now: i64, mid_bps: f64) -> Result<PremiumView, (String, Option<f64>)> {
+        let raw = self.raw_premium(w.rule(), now)?;
+        let premium = raw - mid_bps;
+        if now < w.start {
+            return Ok(PremiumView { edges: crate::rules::follow_edges(premium, None), raw, stands: None });
+        }
+        let lines = self.start_lines(w);
+        if lines.is_empty() {
+            return Err(("还没读到这一场的起点价".into(), Some(raw)));
+        }
+        let index = self.index.as_ref().and_then(|feed| feed.price(w.rule().spec().symbol)).unwrap_or_default();
+        let price = crate::rules::dec_f64(index);
+        let up_line = crate::rules::dec_f64(*lines.iter().max().unwrap_or(&lines[0]));
+        let down_line = crate::rules::dec_f64(*lines.iter().min().unwrap_or(&lines[0]));
+        let (up, down) = ((price / up_line - 1.0) * 1e4, (1.0 - price / down_line) * 1e4);
+        let left = (w.end() - now) as f64 / 60_000.0;
+        Ok(PremiumView { edges: crate::rules::follow_edges(premium, Some((up, down, left))), raw, stands: Some((up, down)) })
+    }
+
+    /// Binance's premium of ``rule``'s market now: the mark price over the index, basis points; Err((why, None)) while the two say
+    /// nothing (premium_view()'s reasons, but for the start line).
+    pub fn raw_premium(&self, rule: &Rule, now: i64) -> Result<f64, (String, Option<f64>)> {
         let Some(feed) = &self.index else { return Err(("没有币安行情（按价差要用）".into(), None)) };
-        let symbol = w.rule().spec().symbol;
+        let symbol = rule.spec().symbol;
         let Some(index) = feed.price(symbol).filter(|p| *p > Decimal::ZERO) else {
             return Err(("还没有币安实时指数".into(), None));
         };
@@ -484,21 +634,7 @@ impl Taker {
             }
             Some(_) => {}
         }
-        let raw = (crate::rules::dec_f64(mark) / crate::rules::dec_f64(index) - 1.0) * 1e4;
-        let premium = raw - mid_bps;
-        if now < w.start {
-            return Ok(PremiumView { edges: crate::rules::follow_edges(premium, None), raw, stands: None });
-        }
-        let lines = self.start_lines(w);
-        if lines.is_empty() {
-            return Err(("还没读到这一场的起点价".into(), Some(raw)));
-        }
-        let price = crate::rules::dec_f64(index);
-        let up_line = crate::rules::dec_f64(*lines.iter().max().unwrap_or(&lines[0]));
-        let down_line = crate::rules::dec_f64(*lines.iter().min().unwrap_or(&lines[0]));
-        let (up, down) = ((price / up_line - 1.0) * 1e4, (1.0 - price / down_line) * 1e4);
-        let left = (w.end() - now) as f64 / 60_000.0;
-        Ok(PremiumView { edges: crate::rules::follow_edges(premium, Some((up, down, left))), raw, stands: Some((up, down)) })
+        Ok((crate::rules::dec_f64(mark) / crate::rules::dec_f64(index) - 1.0) * 1e4)
     }
 
     /// A follow rule's windows' review (FOLLOW_MARKS_MS before each start): what Binance's premium said then — the premium as read,
@@ -617,6 +753,34 @@ impl Taker {
         }
     }
 
+    /// The own time of the sample of Binance's ``rule``'s go rests on now (RULE_INDEX_HOLD_S counts on it; 0: none held): the
+    /// index's — where the premium decides (a follow rule's side, gold's course by it) the older of the index's and the mark
+    /// price's: either renewed alone is no new sample.
+    pub fn sample_at(&self, rule: &Rule) -> i64 {
+        let Some(feed) = &self.index else { return 0 };
+        let symbol = rule.spec().symbol;
+        let index = feed.index_at(symbol);
+        let judged = rule.market == "gold" && !rule.momentum && self.settings.gold_live.by_premium();
+        if rule.follow || rule.opening() || judged {
+            index.min(feed.mark(symbol).map(|(_, at)| at).unwrap_or(0))
+        } else {
+            index
+        }
+    }
+
+    /// Why window ``slug``'s order of ``side`` does not go out now by RULE_INDEX_HOLD_S ("" while it may): the run of samples it
+    /// was decided on has ended since — another go, a gap —, and the one there is has not held yet.
+    pub fn hold_guard(&self, slug: &str, side: &str) -> String {
+        let hold_ms = self.settings.hold_ms();
+        if hold_ms == 0 {
+            return String::new();
+        }
+        let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
+        let Ok(b) = w.try_borrow() else { return STATE_BUSY.into() };
+        let left = if b.streak == side && b.streak_from != 0 { still_to_hold(&b, hold_ms) } else { hold_ms };
+        if left > 0 { format!("信号断过，{}", hold_word(self.settings.index_hold_s, left)) } else { String::new() }
+    }
+
     /// Why the rule's side is not bought in the window's course right now ("" while it may be). A follow rule's: while the
     /// premium points to no side now (Taker::lean — the window's earlier choice not gone by: it may have changed since).
     pub fn live_guard(&self, slug: &str, rule: &Rule, now: i64) -> String {
@@ -630,6 +794,11 @@ impl Taker {
             let Ok(b) = w.try_borrow() else { return STATE_BUSY.into() };
             let lean = self.lean(slug, &b, now);
             return if lean.side.is_empty() { lean.why } else { String::new() };
+        }
+        if rule.opening() {
+            let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
+            let Ok(b) = w.try_borrow() else { return STATE_BUSY.into() };
+            return self.opening_why(slug, &b, now);
         }
         let Some(feed) = &self.index else { return "没有币安指数行情（盘中吃单要用）".into() };
         let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
@@ -822,6 +991,10 @@ impl Taker {
             };
             if let Some(mid) = mid {
                 self.let_go_market(&mid);
+            }
+            // (a US stock window let go by the settings ahead of its last moment, its signal set: said on the signal's record)
+            if w.borrow().rule().stock() && start - now > super::stock::STOCK_STOP_MS {
+                self.stock_left(&slug, "看盘口前设置改了（股票、时段或开关），不再跟这一场");
             }
             if start - now <= STOP_MS && !kept {
                 self.keep_watch(&slug, &w);
@@ -1237,23 +1410,51 @@ pub async fn look_now(me: Me, slug: String, w: W) {
 
 /// The last moment before its start a window of ``rule`` takes an order (ms): STOP_MS — a US stock rule's own, STOCK_STOP_MS.
 pub fn stop_of(rule: &Rule) -> i64 {
-    if rule.stock() { super::stock::STOCK_STOP_MS } else { STOP_MS }
+    if rule.stock() {
+        super::stock::STOCK_STOP_MS
+    } else if rule.opening() {
+        0 // (nothing of it goes out before the start: "before" is up to the start itself, its looks counting samples)
+    } else {
+        STOP_MS
+    }
 }
 
-/// RULE_INDEX_HOLD_S: two looks further apart than this begin a window's run of one go again (Binance's index comes each second,
-/// and each one wakes the windows it decides).
-pub const HOLD_GAP_MS: i64 = 2_500;
-
-/// RULE_INDEX_HOLD_S: window ``b``'s run of one go — ``side`` said by every look without a break — carried on to ``now``; a look
-/// of another side, or more than HOLD_GAP_MS after the one before, begins it again. The ms still to wait before it has held
-/// ``hold_ms`` (0: long enough).
-pub fn hold_left(b: &mut Win, side: &'static str, now: i64, hold_ms: i64) -> i64 {
-    if b.streak != side || b.streak_from == 0 || now - b.streak_seen > HOLD_GAP_MS {
-        b.streak = side;
-        b.streak_from = now;
+/// The part of its window's course (starting at ``start``) a rule that buys there may buy in, by the clock: from its first
+/// moment to the one it is over at — LIVE_START_MS after the start to LIVE_STOP_MS before the end; an opening rule's: the start
+/// itself (it is judged by no start line) to OPENING_UNTIL_MS after it.
+pub fn course_of(rule: &Rule, start: i64) -> (i64, i64) {
+    if rule.opening() {
+        (start, start + OPENING_UNTIL_MS)
+    } else {
+        (start + LIVE_START_MS, rule.spec().end_of(start) - LIVE_STOP_MS)
     }
-    b.streak_seen = now;
-    (b.streak_from + hold_ms - now).max(0)
+}
+
+/// RULE_INDEX_HOLD_S: two of Binance's samples further apart than this (their own times) begin a window's run of one go again:
+/// they come each second, and one missed is let pass.
+pub const HOLD_GAP_MS: i64 = 2_500;
+/// … and a run whose last sample is within this of the whole of it has held: Binance's own times are a hair off the second,
+/// and the sample after would be a second more.
+pub const HOLD_HAIR_MS: i64 = 250;
+
+/// RULE_INDEX_HOLD_S: window ``b``'s run of one go — ``side`` said by each sample of Binance's without a break — carried on to
+/// the sample at ``at`` (its own time: Taker::sample_at). Counted on Binance's clock alone: looks at one sample, however many
+/// and for however long, add nothing. A sample of another side, or more than HOLD_GAP_MS after the one before, begins it
+/// again. The ms still to hold of ``hold_ms`` (0: long enough).
+pub fn hold_left(b: &mut Win, side: &'static str, at: i64, hold_ms: i64) -> i64 {
+    if b.streak != side || b.streak_from == 0 || at - b.streak_seen > HOLD_GAP_MS {
+        b.streak = side;
+        b.streak_from = at;
+        b.streak_seen = at;
+    }
+    b.streak_seen = b.streak_seen.max(at);
+    still_to_hold(b, hold_ms)
+}
+
+/// The ms window ``b``'s run has still to hold of ``hold_ms`` as it stands (0: long enough — never on its first sample alone).
+fn still_to_hold(b: &Win, hold_ms: i64) -> i64 {
+    let left = hold_ms - (b.streak_seen - b.streak_from);
+    if left <= HOLD_HAIR_MS && b.streak_seen > b.streak_from { 0 } else { left.max(0) }
 }
 
 /// A look that says no go: window ``b``'s run ends (RULE_INDEX_HOLD_S).
@@ -1268,24 +1469,31 @@ pub fn hold_word(hold_s: f64, left: i64) -> String {
 }
 
 /// The index of a card just moved (or the start line of its window was read): the window in its course is looked at as the
-/// index comes.
-pub fn on_index(me: &Me, symbol: &str, at_ms: i64) {
+/// index comes. Not ``moved`` — a newer sample of the same prices —: only the windows whose run still has to hold count it.
+pub fn on_index(me: &Me, symbol: &str, at_ms: i64, moved: bool) {
     let mids = {
         let Ok(mut t) = me.try_borrow_mut() else { return };
         if !t.running || t.settings.mode == "off" {
             return;
         }
         let now = t.now();
+        let hold_ms = t.settings.hold_ms();
+        if !moved && hold_ms == 0 {
+            return;
+        }
         let mut hit: Vec<W> = vec![];
         let mut late = 0;
         for (slug, w) in &t.track {
             let b = w.borrow();
+            if !moved && (b.streak_from == 0 || still_to_hold(&b, hold_ms) == 0) {
+                continue;
+            }
             let rule = b.rule();
             // (a follow rule's window before its start, in its seconds: its side moves with the index as well)
             let course = t.phase(&b, now) == "live";
             if b.market.is_none()
                 || rule.spec().symbol != symbol
-                || !(course || t.follow_ahead(&b, now) || t.hedge_ahead(&b, now))
+                || !(course || t.follow_ahead(&b, now) || t.hedge_ahead(&b, now) || t.opening_ahead(&b, now))
                 || now < b.look_ms
                 || !t.finished(slug, rule, course).is_empty()
             {
@@ -1339,6 +1547,7 @@ pub async fn turn(me: &Me) {
         t.feed_upkeep(now);
         t.watch_troubles(now);
         t.follow_marks(now);
+        t.openings(now);
         let planned = now - t.planned_ms >= PLAN_EVERY_MS;
         if planned {
             t.plan(now);
@@ -2010,7 +2219,8 @@ pub fn course_reads(me: &Me, now: i64) {
                 continue;
             }
         }
-        if t.live_cents(rule) <= 0 || b.market.is_none() || !(b.start <= now && now < b.end()) {
+        // (an opening rule's window is judged by no start line)
+        if t.live_cents(rule) <= 0 || rule.opening() || b.market.is_none() || !(b.start <= now && now < b.end()) {
             continue;
         }
         let candle = index.close_of(rule.spec().symbol, b.start).is_none() && !running(&b.candle_task);
@@ -2110,7 +2320,7 @@ pub async fn read_strike(me: Me, slug: String, w: W) {
         }
         b.rule().spec().symbol
     };
-    on_index(&me, symbol, 0);
+    on_index(&me, symbol, 0, true);
 }
 
 /// A record's mark ``before`` ms before its window's start (follow_marks), None without one.

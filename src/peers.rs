@@ -259,7 +259,7 @@ pub struct Row {
 /// The gold and oil rules' windows starting in [from, to), each market's window once, in order.
 pub fn rows(from_ms: i64, to_ms: i64) -> Vec<Row> {
     let mut out: Vec<Row> = vec![];
-    for rule in RULES.iter().filter(|r| !r.stock() && !r.momentum) {
+    for rule in RULES.iter().filter(|r| !r.stock() && r.suffix().is_empty()) {
         for start in windows(rule, from_ms, to_ms) {
             let slug = rule.spec().slug_of(start);
             if !out.iter().any(|r| r.slug == slug) {
@@ -334,6 +334,14 @@ fn own_rec<'a>(recs: &'a Recs, slug: &str) -> Option<&'a Obj> {
     let (real, paper) = (recs.get(&rid(slug, "on")), recs.get(&rid(slug, "paper")));
     let bought = |r: &&Obj| filled(r) > DUST;
     real.filter(bought).or(paper.filter(bought)).or(real).or(paper)
+}
+
+/// This account's other records on a window's market that bought — those of the rules followed there under keys of their own
+/// (rules::track_key: 黄金休市跌后买跌, 黄金休市开场溢价) —, each with its rule's name.
+fn beside<'a>(recs: &'a Recs, slug: &str) -> Vec<(&'static str, &'a Obj)> {
+    let apart = RULES.iter().filter(|r| !r.suffix().is_empty());
+    let found = apart.filter_map(|r| own_rec(recs, &format!("{slug}{}", r.suffix())).map(|rec| (r.name, rec)));
+    found.filter(|(_, rec)| filled(rec) > DUST).collect()
 }
 
 /// This account's line in a window, by its record: bought, or why not.
@@ -420,9 +428,17 @@ pub fn text(
         let own = own_rec(recs, &row.slug).map(|r| r.s("result")).filter(|r| !r.is_empty());
         own.or_else(|| results.get(&row.slug).cloned()).unwrap_or_default()
     };
-    // (the totals: what was really bought)
-    let own = |row: &Row| recs.get(&rid(&row.slug, "on")).filter(|r| filled(r) > DUST);
+    // (the totals: what was really bought, by whichever of this account's rules on the window's market)
     let first_own = |r: &Obj| orders(r).filter(|o| o.f("filled") > DUST).map(|o| o.i("at")).filter(|at| *at > 0).min();
+    let own = |row: &Row| -> Option<(f64, Option<f64>, Option<i64>)> {
+        let base = recs.get(&rid(&row.slug, "on")).filter(|r| filled(r) > DUST);
+        let others = beside(recs, &row.slug).into_iter().map(|(_, rec)| rec).filter(|r| r.sv("mode") == "on");
+        let all: Vec<&Obj> = base.into_iter().chain(others).collect();
+        let settled = !all.iter().any(|r| r.none("pnl"));
+        let first = all.iter().filter_map(|r| first_own(r)).min().map(|at| at - row.start);
+        let spent = all.iter().map(|r| crate::rules::cost(r)).sum();
+        (!all.is_empty()).then(|| (spent, settled.then(|| all.iter().map(|r| r.f("pnl")).sum()), first))
+    };
     let mut lines = vec![format!("👥 {title}：和名单里 {} 个账户的公开成交对比（时间都是北京时间）", accounts.len())];
     // (the rules' names in order, for the totals by rule)
     let mut names: Vec<&'static str> = vec![];
@@ -451,7 +467,7 @@ pub fn text(
             lines.extend(by.iter().map(|(name, sum)| format!("    {name}：{}", sum.text())));
         }
     };
-    let (all, by) = sums(&|row| own(row).map(|r| (crate::rules::cost(r), (!r.none("pnl")).then(|| r.f("pnl")), first_own(r).map(|at| at - row.start))));
+    let (all, by) = sums(&own);
     told("我们", &all, &by, String::new());
     for a in accounts {
         let of = |row: &Row| a.fills.get(&row.slug).filter(|f| f.bought() > DUST);
@@ -494,7 +510,8 @@ pub fn text(
     for row in rows {
         let theirs: Vec<(&Account, &Fills)> =
             accounts.iter().filter_map(|a| a.fills.get(&row.slug).filter(|f| f.bought() + f.up.sold + f.down.sold > DUST).map(|f| (a, f))).collect();
-        if theirs.is_empty() && own_rec(recs, &row.slug).is_none_or(|r| filled(r) <= DUST) {
+        let also = beside(recs, &row.slug);
+        if theirs.is_empty() && also.is_empty() && own_rec(recs, &row.slug).is_none_or(|r| filled(r) <= DUST) {
             idle.push(format!("{} {}", bj(row.start, false), row.name));
             continue;
         }
@@ -507,6 +524,7 @@ pub fn text(
             if result.is_empty() { "还没结果".to_string() } else { format!("结果{}", result_word(&result)) }
         ));
         lines.push(format!("· 我们：{}", own_text(own_rec(recs, &row.slug), row)));
+        lines.extend(also.iter().map(|(name, rec)| format!("· 我们（{name}）：{}", own_text(Some(rec), row))));
         lines.extend(theirs.iter().map(|(a, f)| format!("· {}：{}", a.name, fills_text(f, row.start, &result))));
     }
     if !idle.is_empty() {

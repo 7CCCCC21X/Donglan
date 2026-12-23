@@ -36,6 +36,8 @@ pub const STOCK_S_AT_MS: i64 = 8_000;
 pub const STOCK_S_ASK_MS: i64 = 7_800;
 /// 美股这条规则最晚的发单时刻：开场前这么久（其他规则是 STOP_MS 15 秒）。
 pub const STOCK_STOP_MS: i64 = 6_000;
+/// 从这时（开场前）到 STOCK_STOP_MS 不让大的计算（复盘、状态、CSV）占住发单的线程：S 的读数回来、看盘口、发单都在这两秒里。
+pub const STOCK_QUIET_MS: i64 = 8_300;
 /// 那一次看盘口，读失败了隔这么久（秒）再读，直到上面那个时刻。
 pub const STOCK_AGAIN_S: f64 = 0.03;
 /// 美股场次提前这么久才跟上：找市场、订阅盘口。
@@ -50,6 +52,12 @@ pub const STOCK_LOG_KEPT: usize = 96;
 /// The stock rule's window state's number ``k`` (Win.stock).
 fn num(st: &Obj, k: &str) -> Option<f64> {
     st.get(k).and_then(Value::as_f64)
+}
+
+/// Whether Binance's minutes were read for a batch's row (stock_log_batch): its D is a number — 0 is one, the perpetual level
+/// with its index.
+pub fn stock_read(row: &Obj) -> bool {
+    num(row, "d").is_some()
 }
 
 /// What a signal was set on, in words: the gap and how it stands to the stock's usual move — or D and S.
@@ -141,6 +149,42 @@ impl Taker {
         self.save_key(&key);
     }
 
+    /// A stock window at its one look: its signal on the record of the mode in force now — RULE_STOCK (or the whole taker's
+    /// mode) changed since the signal was set, that is another record than the signal's, which then says why it holds none.
+    pub fn stock_record_now(&mut self, slug: &str, w: &Win) {
+        if self.record(slug, None).is_some_and(|r| r.obj("stock").is_some()) {
+            return;
+        }
+        let now = mode_name(self.mode_for(slug));
+        self.stock_left(slug, &format!("看盘口前改成了“{now}”，这一场记在那边"));
+        self.stock_record(slug, w);
+    }
+
+    /// Why a US stock signal came to nothing, on its record — whichever mode's it is — when no order of it went out and it says
+    /// nothing yet: the settings follow its window no more, or record it elsewhere.
+    pub fn stock_left(&mut self, slug: &str, why: &str) {
+        for mode in ["on", "paper"] {
+            let key = rid(slug, mode);
+            let Some(rec) = self.recs.get_mut(&key) else { continue };
+            if rec_orders(rec).next().is_some() {
+                continue;
+            }
+            let Some(st) = rec.get_mut("stock").and_then(Value::as_object_mut).filter(|st| !st.t("why")) else { continue };
+            st.insert("why".into(), json!(why));
+            self.save_key(&key);
+        }
+    }
+
+    /// Why a US stock order of the record's ``side`` may not leave after all ("" when it may), judged right before it does: the
+    /// window's signal under the settings in force, and what the windows of its start cost with it (RULE_STOCK_MOST_USD).
+    pub fn stock_guard(&self, slug: &str, side: &str, start: i64) -> String {
+        let Some(w) = self.track.get(slug) else { return "这一场不在跟踪".into() };
+        let Ok(b) = w.try_borrow() else { return STATE_BUSY.into() };
+        let why = b.stock.as_ref().map_or("没有信号".to_string(), |st| stock_changed(st, side, &self.settings.stock));
+        // (the order is on its record already: counted among them)
+        if why.is_empty() { self.stock_over(start, 0.0) } else { why }
+    }
+
     /// What a stock window's one look found on its side — the cheapest offer, the shares at the rule's price —, bought or not: on
     /// its record, saved with what comes of the look.
     pub fn stock_found(&mut self, slug: &str, w: &mut Win, best: Option<Decimal>, there: Decimal) {
@@ -169,26 +213,23 @@ impl Taker {
             return;
         }
         self.store.put(TOLD, &json!(day));
-        let recs = self.stock_recs(|r| r.i("start_ms") >= now - DAY_MS);
-        if recs.is_empty() {
-            return;
-        }
-        let text = format!(
-            "📊 美股 15 分钟，过去一天{}：{}。更多看 /status",
-            if self.stock_paper() { "（只记录，没下单）" } else { "" },
-            stock_tally(&recs)
-        );
-        self.notify(&text);
+        // (real ones and recorded only: each by its own record — the setting may have changed in the middle of the day)
+        let (real, paper) = by_mode(&self.stock_recs(now - DAY_MS));
+        let text = match (real.is_empty(), paper.is_empty()) {
+            (true, true) => return,
+            (true, false) => format!("（只记录，没下单）：{}。", stock_tally(&paper)),
+            (false, true) => format!("（真实下单）：{}。", stock_tally(&real)),
+            (false, false) => format!("：\n· 真实下单：{}\n· 只记录（没下单）：{}\n", stock_tally(&real), stock_tally(&paper)),
+        };
+        self.notify(&format!("📊 美股 15 分钟，过去一天{text}更多看 /status"));
     }
 
-    /// Whether the US stock rule sends no order: recorded only by its own setting, or the whole taker's.
-    fn stock_paper(&self) -> bool {
-        self.settings.stock.mode == "paper" || self.settings.mode == "paper"
-    }
-
-    /// The records of the US stock windows with a signal that ``keep`` takes.
-    fn stock_recs(&self, keep: impl Fn(&Obj) -> bool) -> Vec<&Obj> {
-        self.recs.values().filter(|r| r.s("rule").starts_with("stock_") && r.obj("stock").is_some() && keep(r)).collect()
+    /// The records of the US stock windows with a signal that started at ``since`` or later.
+    fn stock_recs(&self, since: i64) -> Vec<&Obj> {
+        self.recs
+            .values()
+            .filter(|r| r.i("start_ms") >= since && r.sv("rule").starts_with("stock_") && r.obj("stock").is_some())
+            .collect()
     }
 
     /// A batch of stock windows (one start) once its signals are set: each symbol's numbers, side and why — the status's last
@@ -376,17 +417,67 @@ async fn stock_s_read(me: Me, start: i64, jobs: Vec<(String, W, &'static str, bo
     me.borrow_mut().stock_log_batch(start, rows);
 }
 
+/// The side a window's kept numbers (Win.stock, as they were read) say under ``stock``, or "" and why. The one judge of a signal:
+/// where it is set (stock_signal), at the window's look and right before its order leaves (stock_buys) — each time under the
+/// settings in force then, on the same numbers: nothing is read again.
+pub fn stock_judge(st: &Obj, stock: &crate::config::Stock) -> (&'static str, String) {
+    let Some(d) = num(st, "d") else {
+        return ("", if st.t("d_why") { st.s("d_why") } else { "没读到 D".into() });
+    };
+    let Some(p8) = num(st, "p8") else { return ("", "没读到开场前 8 秒的成交".into()) };
+    if !stock.gap {
+        let s = d + stock_m(p8, num(st, "close").unwrap_or(p8));
+        let side = stock_side(d, s, stock.d_bps, stock.s_bps);
+        let why = match side {
+            "" if d.abs() < stock.d_bps => format!("D {d:+.1} 不到 ±{}", g(stock.d_bps)),
+            "" => format!("S {s:+.1} 不到 ±{}", g(stock.s_bps)),
+            _ => String::new(),
+        };
+        return (side, why);
+    }
+    // (the first judge reads no index: switched to this one after its reads, there is none to hold the trade against)
+    let Some(index) = num(st, "i8") else { return ("", "开场前 8 秒没读币安指数，算不出缺口".into()) };
+    let (Some(mean), Some(vol)) = (num(st, "mean"), num(st, "vol")) else { return ("", "没算出近来的波动".into()) };
+    let (gap, least) = (stock_gap(p8, index, mean), stock_gap_least(vol, stock.gap_bps, stock.gap_times));
+    let old = st.i("i8_age");
+    if old > crate::index::STALE_MS {
+        return ("", format!("币安指数 {} 秒没更新，不按价差买", old / 1000));
+    }
+    if gap.abs() >= STOCK_GAP_MOST {
+        return ("", format!("缺口 {gap:+.0} 基点，大得不正常，不买"));
+    }
+    let side = stock_gap_side(gap, least);
+    (side, if side.is_empty() { format!("缺口 {gap:+.1} 基点，不到 ±{least:.1}") } else { String::new() })
+}
+
+/// What a window's kept numbers say to buy under ``stock``: stock_judge()'s side, or "" and why — none, or one RULE_STOCK_SIDES
+/// leaves out.
+pub fn stock_buys(st: &Obj, stock: &crate::config::Stock) -> (&'static str, String) {
+    let (side, why) = stock_judge(st, stock);
+    if side.is_empty() || stock.takes(side) {
+        return (side, why);
+    }
+    ("", format!("信号买{}，RULE_STOCK_SIDES 不买这边（只记下来看对不对）", word_of(side)))
+}
+
+/// Why the signal ``chosen`` of a window with the numbers ``st`` is bought no more under ``stock``, the settings changed since it was
+/// set ("" while it is).
+pub fn stock_changed(st: &Obj, chosen: &str, stock: &crate::config::Stock) -> String {
+    match stock_buys(st, stock) {
+        (side, _) if side == chosen => String::new(),
+        ("", why) => format!("设置刚改过：{why}"),
+        (side, _) => format!("设置刚改过：现在的信号是买{}，和原来的相反", word_of(side)),
+    }
+}
+
 /// A window's side from its minutes and its ``tick`` (what was read 8 s before the start, ``cut``; ``read``: whether anything was
-/// asked for), or why it has none; the side's record (stock_record). Its row for the batch's log. (The judge is the one the tick
-/// was read for: with an index the gap's, without one D and S.)
+/// asked for), or why it has none; the side's record (stock_record). Its row for the batch's log.
 fn stock_signal(t: &mut Taker, slug: &str, w: &W, symbol: &str, cut: i64, read: bool, tick: Result<Option<Tick>, String>) -> Obj {
     let stock = t.settings.stock.clone();
     let mut b = w.borrow_mut();
     let mut st = b.stock.clone().unwrap_or_default();
-    let d = num(&st, "d");
-    let mut side = "";
-    let mut why = match (d, read, tick) {
-        (None, _, _) => st.s("d_why").to_string(),
+    let unread = match (num(&st, "d"), read, tick) {
+        (None, _, _) => stock_judge(&st, &stock).1,
         (Some(_), false, _) if stock.gap => "没算出近来的波动".to_string(), // (read while the first judge was set)
         (Some(_), false, _) => format!("D 不到 ±{}", g(stock.d_bps)),
         (Some(_), true, Err(why)) => why,
@@ -394,44 +485,30 @@ fn stock_signal(t: &mut Taker, slug: &str, w: &W, symbol: &str, cut: i64, read: 
         (Some(d), true, Ok(Some(tick))) => {
             let p8 = tick.price;
             let m = stock_m(p8, num(&st, "close").unwrap_or(p8));
-            let s = d + m;
             st.insert("p8".into(), jf(p8));
             st.insert("p8_age".into(), json!(cut - tick.at));
             st.insert("m".into(), jf(round_to(m, 4)));
-            st.insert("s".into(), jf(round_to(s, 4)));
-            match (tick.index, num(&st, "mean"), num(&st, "vol")) {
-                (Some((at, index)), Some(mean), Some(vol)) => {
-                    let gap = stock_gap(p8, index, mean);
-                    let least = stock_gap_least(vol, stock.gap_bps, stock.gap_times);
-                    st.insert("i8".into(), jf(index));
-                    st.insert("i8_age".into(), json!(cut - at));
-                    st.insert("gap".into(), jf(round_to(gap, 4)));
-                    if cut - at > crate::index::STALE_MS {
-                        format!("币安指数 {} 秒没更新，不按价差买", (cut - at) / 1000)
-                    } else if gap.abs() >= STOCK_GAP_MOST {
-                        format!("缺口 {gap:+.0} 基点，大得不正常，不买")
-                    } else {
-                        side = stock_gap_side(gap, least);
-                        if side.is_empty() { format!("缺口 {gap:+.1} 基点，不到 ±{least:.1}") } else { String::new() }
-                    }
-                }
-                (Some(_), _, _) => "没算出近来的波动".to_string(), // (the judge changed between the two reads)
-                (None, _, _) => {
-                    side = stock_side(d, s, stock.d_bps, stock.s_bps);
-                    if side.is_empty() { format!("S {s:+.1} 不到 ±{}", g(stock.s_bps)) } else { String::new() }
+            st.insert("s".into(), jf(round_to(d + m, 4)));
+            if let Some((at, index)) = tick.index {
+                st.insert("i8".into(), jf(index));
+                st.insert("i8_age".into(), json!(cut - at));
+                if let Some(mean) = num(&st, "mean") {
+                    st.insert("gap".into(), jf(round_to(stock_gap(p8, index, mean), 4)));
                 }
             }
+            String::new()
         }
     };
-    if !side.is_empty() && !stock.takes(side) {
-        why = format!("信号买{}，RULE_STOCK_SIDES 不买这边（只记下来看对不对）", word_of(side));
-    }
-    let why = if why.is_empty() && d.is_none() { "没读到 D".to_string() } else { why };
+    // (the signal's side, bought or not — RULE_STOCK_SIDES may leave it out —, and the one that is)
+    let (side, buys, why) = if unread.is_empty() {
+        let (buys, why) = stock_buys(&st, &stock);
+        (stock_judge(&st, &stock).0, buys, why)
+    } else {
+        ("", "", unread)
+    };
     st.insert("side".into(), json!(side));
     st.insert("why".into(), json!(why));
-    if !side.is_empty() && stock.takes(side) {
-        b.chosen = side;
-    }
+    b.chosen = buys;
     b.stock = Some(st.clone());
     let mut row = Obj::new();
     row.insert("sym".into(), json!(symbol.trim_end_matches("USDT")));
@@ -520,7 +597,7 @@ impl Taker {
                 .filter(|r| !r.s("side").is_empty())
                 .map(|r| format!("{} 买{}（{}）", r.s("sym"), word_of(&r.s("side")), stock_numbers(r)))
                 .collect();
-            let failed = rows.iter().filter(|r| !r.t("d")).count();
+            let failed = rows.iter().filter(|r| !stock_read(r)).count();
             lines.push(format!(
                 "· 上一批 {}：{} 只，{}{}",
                 bj(last.i("start"), false),
@@ -529,36 +606,45 @@ impl Taker {
                 if failed > 0 { format!("；{failed} 只没读到币安数据") } else { String::new() }
             ));
         }
-        let today = day_of(now);
-        let mut last = 0;
+        let (today, month) = (day_of(now), self.stock_recs(now - 30 * DAY_MS));
+        let mut last = [0, 0];
         for (label, days) in [("今天", 0), ("近 7 天", 7), ("近 30 天", 30)] {
-            let recs = self.stock_recs(|r| {
-                if days > 0 { r.i("start_ms") >= now - days * DAY_MS } else { day_of(r.i("start_ms")) == today }
-            });
-            // (a longer stretch only where it holds more than the shorter one)
-            if recs.is_empty() || (days == 30 && recs.len() == last) {
-                continue;
+            let within = |r: &&Obj| if days > 0 { r.i("start_ms") >= now - days * DAY_MS } else { day_of(r.i("start_ms")) == today };
+            let (real, paper) = by_mode(&month.iter().copied().filter(within).collect::<Vec<_>>());
+            for (k, (mode, recs)) in [("真实", real), ("只记录", paper)].into_iter().enumerate() {
+                // (a longer stretch only where it holds more than the shorter one)
+                if recs.is_empty() || (days == 30 && recs.len() == last[k]) {
+                    continue;
+                }
+                last[k] = recs.len();
+                lines.push(format!("· {label}（{mode}）：{}", stock_tally(&recs)));
             }
-            last = recs.len();
-            lines.push(format!("· {label}：{}", stock_tally(&recs)));
         }
         lines
     }
 }
 
-/// What the US stock windows with a signal came to: how many, bought or short of a whole order, the cheapest offer their one look
-/// found, how many went the signal's way, the bought ones' result.
+/// Records parted by their own mode: the real ones, and those recorded only.
+fn by_mode<'a>(recs: &[&'a Obj]) -> (Vec<&'a Obj>, Vec<&'a Obj>) {
+    recs.iter().copied().partition(|r| r.sv("mode") == "on")
+}
+
+/// What the US stock windows with a signal — of one mode (by_mode) — came to: how many; the windows bought, those with an order
+/// that got nothing, those short of a whole order; the cheapest offer their one look found; how many went the signal's way,
+/// bought or not, and how the bought ones did.
 fn stock_tally(recs: &[&Obj]) -> String {
-    let ups = recs.iter().filter(|r| r.s("side") == "up").count();
+    let ups = recs.iter().filter(|r| r.sv("side") == "up").count();
     let bought: Vec<&&Obj> = recs.iter().filter(|r| filled(r) > DUST).collect();
+    let sent = recs.iter().filter(|r| rec_orders(r).next().is_some()).count();
     let short = recs.iter().filter(|r| filled(r) <= DUST && r.obj("stock").is_some_and(|s| s.t("short"))).count();
-    let settled: Vec<&&Obj> = recs.iter().filter(|r| ["up", "down"].contains(&r.s("result").as_str())).collect();
-    let right = settled.iter().filter(|r| r.s("result") == r.s("side")).count();
+    let settled: Vec<&&Obj> = recs.iter().filter(|r| ["up", "down"].contains(&r.sv("result"))).collect();
+    let right = settled.iter().filter(|r| r.sv("result") == r.sv("side")).count();
     let mut line = format!(
-        "信号 {} 场（涨 {ups}、跌 {}），买到 {} 场{}",
+        "信号 {} 场（涨 {ups}、跌 {}），买到 {} 场{}{}",
         recs.len(),
         recs.len() - ups,
         bought.len(),
+        if sent > bought.len() { format!("（下单 {sent} 场，{} 场没成交）", sent - bought.len()) } else { String::new() },
         if short > 0 { format!("，盘口不够整笔 {short} 场") } else { String::new() }
     );
     let mut asks: Vec<f64> = recs.iter().filter_map(|r| r.obj("stock").and_then(|s| num(s, "ask"))).collect();
@@ -567,8 +653,8 @@ fn stock_tally(recs: &[&Obj]) -> String {
         line += &format!("；看盘口时最低卖价中位 {}¢", g(asks[asks.len() / 2]));
     }
     if !settled.is_empty() {
-        let up_settled = settled.iter().filter(|r| r.s("side") == "up").count();
-        let up_right = settled.iter().filter(|r| r.s("side") == "up" && r.s("result") == "up").count();
+        let up_settled = settled.iter().filter(|r| r.sv("side") == "up").count();
+        let up_right = settled.iter().filter(|r| r.sv("side") == "up" && r.sv("result") == "up").count();
         line += &format!(
             "；已结算 {} 场，方向对 {right}（{:.0}%；买涨 {up_right}/{up_settled}，买跌 {}/{}）",
             settled.len(),
@@ -579,7 +665,7 @@ fn stock_tally(recs: &[&Obj]) -> String {
     }
     let paid: Vec<&&&Obj> = bought.iter().filter(|r| !r.none("pnl")).collect();
     if !paid.is_empty() {
-        let won = paid.iter().filter(|r| r.s("result") == r.s("side")).count();
+        let won = paid.iter().filter(|r| r.sv("result") == r.sv("side")).count();
         line += &format!("；买到的已结算 {} 场，对 {won} 场，{}", paid.len(), money(paid.iter().map(|r| r.f("pnl")).sum()));
     }
     line

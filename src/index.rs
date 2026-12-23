@@ -64,6 +64,8 @@ pub struct IndexFeed {
     pub candle_error: RefCell<BTreeMap<(String, i64), String>>,
     /// (symbol, the index's own time) — the in-play looks
     pub on_change: RefCell<Option<Rc<dyn Fn(&str, i64)>>>,
+    /// (symbol, its own time): a newer sample that moved neither price — the windows that count samples (RULE_INDEX_HOLD_S)
+    pub on_same: RefCell<Option<Rc<dyn Fn(&str, i64)>>>,
     /// whether an in-play window needs the index now (the REST read's pace)
     pub needed: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     /// whether any rule buys in its windows' course at all: connected only then
@@ -97,6 +99,7 @@ impl IndexFeed {
             moved_ms: RefCell::new(HashMap::new()),
             candle_error: RefCell::new(BTreeMap::new()),
             on_change: RefCell::new(None),
+            on_same: RefCell::new(None),
             needed: RefCell::new(None),
             wanted: RefCell::new(None),
             connected: Cell::new(false),
@@ -168,11 +171,20 @@ impl IndexFeed {
     }
 
     /// A pushed or read pair: the mark price first (one that moved alone wakes the looks as an index that moved does — a
-    /// premium changed), then the index.
+    /// premium changed), then the index. Neither moved, but newer: told apart (on_same).
     fn push_pair(&self, symbol: &str, index: Decimal, mark: Option<Decimal>, at_ms: i64, now_ms: i64) {
+        let newer = at_ms > self.index_at(symbol) && index > Decimal::ZERO;
         let marked = mark.is_some_and(|m| self.push_mark(symbol, m, at_ms));
-        if !self.push_index(symbol, index, at_ms, now_ms) && marked {
+        if self.push_index(symbol, index, at_ms, now_ms) {
+            return;
+        }
+        if marked {
             self.told(&symbol.to_uppercase(), at_ms);
+        } else if newer {
+            let same = self.on_same.borrow().clone();
+            if let Some(f) = same {
+                f(&symbol.to_uppercase(), at_ms);
+            }
         }
     }
 

@@ -398,11 +398,14 @@ pub struct RuleSettings {
     pub shut_each: [Option<i64>; 4],
     /// RULE_GOLD_HEDGE_SHARES: 黄金休市跌后买跌's shares a window (0: RULE_GOLD_SHARES)
     pub hedge_shares: i64,
+    /// RULE_GOLD_START_*: 黄金休市开场溢价
+    pub opening: Opening,
     /// RULE_PAPER_RULES: rules (their keys) that record only — what they would buy at the book's prices, no order — while the
     /// others trade (RULE_TAKER on): a new rule tried on Predict's real books before money goes on it
     pub paper_rules: Vec<String>,
     /// RULE_INDEX_HOLD_S: an order whose go rests on Binance's index — the oil break rule's side, gold's in-play judges, the
-    /// hedge's gate — goes out once the same go has held this long, look after look (s; 0: at the first one, as before)
+    /// hedge's gate before the start, an opening rule's premium — goes out once Binance's samples have said the same go this
+    /// long, one after another by their own times (s; 0: at the first one, as before)
     pub index_hold_s: f64,
     /// RULE_STOCK_*: the US stock rule
     pub stock: Stock,
@@ -413,6 +416,42 @@ pub struct RuleSettings {
     /// CME_EARLY_DAYS, CME_CLOSED_DAYS: the holidays in force, the settings' own over the built-in ones
     pub cme_early: CmeDays,
     pub cme_closed: CmeDays,
+}
+
+/// RULE_GOLD_START_*: 黄金休市开场溢价 — gold's windows in CME's break bought Up in the first minute after their start, once the
+/// mark price stood this far over the index as they started (Binance since 2026-05-11, when its index began to move through
+/// the break: at 7 basis points or more 145 of 150 ended Up, 84 of 89 since September; what is on Predict's book at that
+/// moment, nobody recorded).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opening {
+    /// off | paper (what it would buy, at the book's prices, recorded — no order) | on (real orders while RULE_TAKER is on)
+    pub mode: String,
+    /// the dearest it buys (¢)
+    pub cents: i64,
+    /// the most shares a window (0: RULE_GOLD_SHARES)
+    pub shares: i64,
+    /// the premium at the start, basis points at the least
+    pub bps: f64,
+}
+
+impl Default for Opening {
+    fn default() -> Opening {
+        Opening { mode: "paper".into(), cents: 75, shares: 0, bps: 7.0 }
+    }
+}
+
+impl Opening {
+    pub fn parse(e: &Env) -> Result<Opening, String> {
+        let usual = Opening::default();
+        let mode = get(e, "RULE_GOLD_START", &usual.mode).trim().to_lowercase();
+        if !["off", "paper", "on"].contains(&mode.as_str()) {
+            return Err("RULE_GOLD_START 只能是 off（不做）、paper（只记录）或 on（真买）".into());
+        }
+        let cents = bounded(e, "RULE_GOLD_START_CENTS", usual.cents as f64, 1.0, 95.0, true)? as i64;
+        let shares = bounded(e, "RULE_GOLD_START_SHARES", usual.shares as f64, 0.0, 100_000.0, true)? as i64;
+        let bps = bounded(e, "RULE_GOLD_START_BPS", usual.bps, 0.5, 100.0, false)?;
+        Ok(Opening { mode, cents, shares, bps })
+    }
 }
 
 /// Whether a name of the settings file is one of the rules' (RuleSettings): those the control page and the bot lay their own
@@ -582,6 +621,7 @@ impl Default for RuleSettings {
             gold_live: GoldLive::default(),
             shut_each: [None; 4],
             hedge_shares: 0,
+            opening: Opening::default(),
             paper_rules: vec![],
             index_hold_s: 3.0,
             stock: Stock::default(),
@@ -635,6 +675,10 @@ impl RuleSettings {
         self.markets.contains(market)
     }
     pub fn live_price(&self, key: &str) -> i64 {
+        if key == crate::rules::OPENING {
+            // (all it buys is in its windows' course: this is its one price)
+            return if self.opening.mode == "off" { 0 } else { self.opening.cents };
+        }
         self.live.iter().find(|(k, _)| k == key).map(|(_, c)| *c).unwrap_or(0)
     }
     pub fn shares_of(&self, market: &str) -> i64 {
@@ -647,13 +691,27 @@ impl RuleSettings {
     pub fn hold_ms(&self) -> i64 {
         (self.index_hold_s * 1000.0).round() as i64
     }
-    /// Whether rule ``key`` records only (RULE_PAPER_RULES).
+    /// Whether rule ``key`` records only (RULE_PAPER_RULES; the US stocks' RULE_STOCK and RULE_GOLD_START on paper).
     pub fn paper_rule(&self, key: &str) -> bool {
-        self.paper_rules.iter().any(|k| k == key) || (key.starts_with("stock_") && self.stock.mode == "paper")
+        self.paper_rules.iter().any(|k| k == key)
+            || (key.starts_with("stock_") && self.stock.mode == "paper")
+            || (key == crate::rules::OPENING && self.opening.mode == "paper")
     }
-    /// A window's shares by ``rule``: its market's (RULE_GOLD_SHARES, RULE_OIL_SHARES) — 黄金休市跌后买跌's its own when set.
+    /// Whether every rule trades in the service's own mode: none that paper_rule() says records only.
+    pub fn one_mode(&self) -> bool {
+        self.paper_rules.is_empty() && self.stock.mode != "paper" && self.opening.mode != "paper"
+    }
+    /// A window's shares by ``rule``: its market's (RULE_GOLD_SHARES, RULE_OIL_SHARES) — 黄金休市跌后买跌's and
+    /// 黄金休市开场溢价's their own when set.
     pub fn shares_for(&self, rule: &crate::rules::Rule) -> i64 {
-        if rule.momentum && self.hedge_shares > 0 { self.hedge_shares } else { self.shares_of(rule.market) }
+        let own = if rule.momentum {
+            self.hedge_shares
+        } else if rule.opening() {
+            self.opening.shares
+        } else {
+            0
+        };
+        if own > 0 { own } else { self.shares_of(rule.market) }
     }
     /// The most a window of ``shares`` may come to: its own shares — or, its pre-sent orders all meeting one large offer,
     /// RULE_PRESEND_PART of them at RULE_PRESEND_SHARES each, RULE_PRESEND_OVER_SHARES past the window's shares at the most.
@@ -736,6 +794,7 @@ impl RuleSettings {
             shut_each[slot] = Some(c);
         }
         let hedge_shares = bounded(e, "RULE_GOLD_HEDGE_SHARES", 0.0, 0.0, 100_000.0, true)? as i64;
+        let opening = Opening::parse(e)?;
         let paper_rules = paper_rules_of(get(e, "RULE_PAPER_RULES", ""))?;
         let index_hold_s = bounded(e, "RULE_INDEX_HOLD_S", 3.0, 0.0, 60.0, false)?;
         let stock = Stock::parse(e)?;
@@ -761,6 +820,7 @@ impl RuleSettings {
             gold_live,
             shut_each,
             hedge_shares,
+            opening,
             paper_rules,
             index_hold_s,
             stock,

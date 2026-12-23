@@ -18,6 +18,8 @@ use std::rc::Rc;
 
 mod confirm;
 mod ledger;
+mod opening;
+mod review;
 mod second;
 mod service;
 mod timing;
@@ -110,6 +112,9 @@ pub struct FakePredict {
     pub market_delay: Cell<f64>,
     /// … and to answer the requests whose path begins so
     pub slow: RefCell<Vec<(&'static str, f64)>>,
+    /// an order's wait for its slot as the rig's own clock has it (ms), in place of the machine's — a busy one holds the test
+    /// up for milliseconds between two of its lines; None: as it was measured
+    pub queue_ms: Cell<Option<f64>>,
     /// connections asked to be kept ready (PredictApi::prewarm): how often, how many the last time
     pub prewarms: Cell<usize>,
     pub prewarmed: Cell<usize>,
@@ -883,6 +888,9 @@ impl Transport for FakePredict {
                         }
                     }
                     if let Some(t) = &req.trace {
+                        if let Some(waited) = self.queue_ms.get() {
+                            t.queued_ms.set(waited);
+                        }
                         // (as the real client tells it: a handshake when one was waited for, the bytes out as they land)
                         if self.connect_delay.get() > 0.0 {
                             t.connect_ms.set(Some(self.connect_delay.get() * 1000.0));
@@ -942,6 +950,8 @@ pub fn env_of(pairs: &[(&str, &str)]) -> Env {
         ("RULE_FAST_HOURS", "off"),
         ("RULE_LEAD_MINUTES", "0"),
         ("RULE_INDEX_HOLD_S", "0"),
+        // (recorded only by default, on the break's windows beside the others: its own tests put it on)
+        ("RULE_GOLD_START", "off"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1725,7 +1735,7 @@ fn status_text_and_state() {
         assert!(text.contains("抢单记录"), "{text}");
         let state = r.me.borrow().state();
         assert_eq!(state["mode"], "on");
-        assert_eq!(state["rules"].as_array().unwrap().len(), 9);
+        assert_eq!(state["rules"].as_array().unwrap().len(), 10);
         assert!(state.get("settings").is_none()); // (read apart, when settings_epoch moves: not every 3 s)
         let view = r.me.borrow().settings_view();
         assert_eq!(view.as_array().unwrap().len(), 5); // (gold, oil, the limits, the pre-sent orders, the US stocks)
@@ -8897,6 +8907,7 @@ fn trial_rig(pairs: &[(&str, &str)]) -> Rig {
         t.balance_ms = t.now(); // (the balance just read)
     }
     r.api.trip_ms.set(40);
+    r.api.queue_ms.set(Some(0.0)); // (the run is timed on the rig's clock, and it stands still while a slot is waited for)
     r.api.key_limits.borrow_mut().insert("k".into(), "ratelimit-limit: 500; ratelimit-remaining: 480".into());
     let feed = crate::stream::WalletFeed::detached("ok");
     *r.api.feed.borrow_mut() = Some(feed.clone());
@@ -11830,7 +11841,7 @@ fn an_order_on_binance_s_index_waits_for_the_same_go_to_hold() {
         assert_eq!(created[0]["data"]["order"]["tokenId"], TOKEN_UP);
         // the status says it
         let status = r.me.borrow().status();
-        assert!(status.contains("；按币安行情下单的（原油按价差、黄金盘中、跌后买跌）同一个判断要连续 3 秒才下单（RULE_INDEX_HOLD_S）"), "{status}");
+        assert!(status.contains("；按币安行情下单的（原油按价差、黄金盘中、跌后买跌、开场溢价）同一个判断要连续 3 秒才下单（RULE_INDEX_HOLD_S）"), "{status}");
         // looks more than 2.5 seconds apart: the run begins again
         let (r, feed) = follow_rig(start() - 120_000, &[("RULE_INDEX_HOLD_S", "3")]).await;
         binance(&r, &feed, "60.001", "60.061");
@@ -12326,7 +12337,7 @@ fn a_stock_window_s_signal_and_its_one_look_record_what_it_would_buy() {
         let status2 = r2.me.borrow().status();
         assert!(status2.contains("美股 15 分钟：只记录（总模式是只记录；RULE_STOCK=on，切到真实吃单它就真买）"), "{status2}");
         assert!(status.contains("· 上一批 06:00：1 只，信号 AVGO 买涨（D +9.9、S +11.9 基点）"), "{status}");
-        assert!(status.contains("· 今天：信号 1 场（涨 1、跌 0），买到 1 场"), "{status}");
+        assert!(status.contains("· 今天（只记录）：信号 1 场（涨 1、跌 0），买到 1 场"), "{status}");
         // settled Up: its P&L, its signal right
         r.clock.set(t0 + 15 * 60_000 + taker::SETTLE_AFTER_MS + 1);
         r.api.markets.borrow_mut().insert(STOCK_MID.into(), settled(STOCK_MID, ["Up", "Down"], 1));
@@ -12405,7 +12416,7 @@ fn a_stock_window_buys_its_shares_whole_at_its_moment_or_not_at_all() {
         assert_eq!(rec.s("result"), "down");
         assert!(rec.none("pnl"));
         let status = r.me.borrow().status();
-        assert!(status.contains("· 今天：信号 1 场（涨 0、跌 1），买到 0 场；已结算 1 场，方向对 1（100%；买涨 0/0，买跌 1/1）"), "{status}");
+        assert!(status.contains("· 今天（真实）：信号 1 场（涨 0、跌 1），买到 0 场；已结算 1 场，方向对 1（100%；买涨 0/0，买跌 1/1）"), "{status}");
         // its moment missed — 6 s before already —: no look, no order
         let (feed, _) = stock_feed(t0, 100.1, 100.12);
         let r = stock_rig(t0, feed, &[("RULE_STOCK", "on")]).await;
@@ -12619,7 +12630,7 @@ fn the_gap_judge_stands_down_on_what_it_cannot_trust() {
         let kept = r.me.borrow().record(&avgo_slug(t0), Some("on")).unwrap().obj("stock").cloned().unwrap();
         assert_eq!((kept.f("ask"), kept.f("depth"), kept.t("short")), (58.0, 0.0, true));
         let status = r.me.borrow().status();
-        assert!(status.contains("· 今天：信号 1 场（涨 1、跌 0），买到 0 场，盘口不够整笔 1 场；看盘口时最低卖价中位 58¢"), "{status}");
+        assert!(status.contains("· 今天（真实）：信号 1 场（涨 1、跌 0），买到 0 场，盘口不够整笔 1 场；看盘口时最低卖价中位 58¢"), "{status}");
     });
 }
 

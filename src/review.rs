@@ -4,21 +4,32 @@
 use crate::clock::day_spans_text;
 use crate::config::RuleSettings;
 use crate::rules::{
-    RULES, Recs, avg_price, cost, course_part, course_stats, filled, live_price_of, live_rule, market_name, name_in_force, orders,
-    races, rule_of, speed_stats, watch_stats,
+    RULES, Recs, Rows, avg_price, cost, course_part, course_stats, filled, live_price_of, live_rule, market_name, name_in_force,
+    order_cost, order_fee, order_net, order_protocol, orders, races_first, rule_of, speed_stats, watch_stats,
 };
 use crate::util::{DAY_MS, DUST, Obj, Py, bj, day_of, jf, py_str, round_to};
+use crate::wallet::Protocol;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
 pub fn since_of(now_ms: i64, days: i64) -> i64 {
     if days != 0 { now_ms - days * DAY_MS } else { 0 }
 }
 
-/// Everything the review page shows for the last ``days`` days (0 = all), the windows counted by their start.
+/// Everything the review page shows for the last ``days`` days (0 = all), the windows counted by their start. Worked out where
+/// the orders go out: the records are looked through by reference, each rule's own ones only for its rows.
 pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> Value {
     let since = since_of(now_ms, days);
-    let mine: Recs = recs.iter().filter(|(_, r)| r.i("start_ms") >= since).map(|(k, r)| (k.clone(), r.clone())).collect();
+    let mine: Vec<&Obj> = recs.values().filter(|r| r.i("start_ms") >= since).collect();
+    let mut by_rule: HashMap<(&str, &str), Vec<&Obj>> = HashMap::new();
+    let mut stocks: Vec<&Obj> = vec![];
+    for &r in &mine {
+        by_rule.entry((r.sv("rule"), r.sv("mode"))).or_default().push(r);
+        if r.sv("rule").starts_with("stock_") {
+            stocks.push(r);
+        }
+    }
     let mut rows = vec![];
     // (the US stock rules after the others, the twelve symbols' windows together)
     for rule in RULES.iter().filter(|r| !r.stock()) {
@@ -28,20 +39,10 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
         let sides: &[&str] = if rule.follow { &["up", "down"] } else { &[rule.side] };
         for mode in ["on", "paper"] {
             for &side in sides {
-                let part: Recs;
-                let mine = if rule.follow {
-                    part = mine
-                        .iter()
-                        .filter(|(_, r)| r.s("rule") != rule.key || r.s("side") == side)
-                        .map(|(k, r)| (k.clone(), r.clone()))
-                        .collect();
-                    &part
-                } else {
-                    &mine
-                };
-                let bought: Vec<&Obj> =
-                    mine.values().filter(|r| r.s("rule") == rule.key && r.s("mode") == mode && filled(r) > DUST).collect();
-                let stats = watch_stats(mine, rule.key, mode, since, settings.top_price(rule.key));
+                let own = by_rule.get(&(rule.key, mode)).map(Vec::as_slice).unwrap_or(&[]);
+                let own: Vec<&Obj> = own.iter().copied().filter(|r| !rule.follow || r.sv("side") == side).collect();
+                let bought: Vec<&Obj> = own.iter().copied().filter(|r| filled(r) > DUST).collect();
+                let stats = watch_stats(&own, rule.key, mode, since, settings.top_price(rule.key));
                 if bought.is_empty()
                     && stats.i("watched") == 0
                     && ((mode == "paper") != paper_now || !(live_rule(settings, rule) || live_price_of(settings, rule) != 0))
@@ -52,7 +53,7 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
                     json!({
                         "rule": rule.key, "name": name_in_force(settings, rule, now_ms), "side": side, "market": rule.market,
                         "cents": if live_rule(settings, rule) { settings.top_price(rule.key) } else { 0 }, "when": rule.when,
-                        "live_cents": live_price_of(settings, rule), "course": Value::Object(course_stats(mine, rule.key, mode, since)),
+                        "live_cents": live_price_of(settings, rule), "course": Value::Object(course_stats(&own, rule.key, mode, since)),
                         "mode": mode, "watch": Value::Object(stats),
                     }),
                     &bought,
@@ -63,8 +64,8 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
     let stock = &settings.stock;
     for mode in ["on", "paper"] {
         for side in ["up", "down"] {
-            let ours = |r: &&Obj| r.s("rule").starts_with("stock_") && r.s("mode") == mode && r.s("side") == side && filled(r) > DUST;
-            let bought: Vec<&Obj> = mine.values().filter(ours).collect();
+            let ours = |r: &&Obj| r.sv("mode") == mode && r.sv("side") == side && filled(r) > DUST;
+            let bought: Vec<&Obj> = stocks.iter().copied().filter(ours).collect();
             if bought.is_empty() {
                 continue;
             }
@@ -80,11 +81,11 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
             ));
         }
     }
-    let mut last: Vec<&Obj> = mine.values().filter(|r| filled(r) > DUST).collect();
+    let mut last: Vec<&Obj> = mine.iter().copied().filter(|r| filled(r) > DUST).collect();
     last.sort_by_key(|r| -r.i("start_ms"));
     last.truncate(100);
-    let mut race_rows: Vec<Value> = races(&mine, "on", since).into_iter().take(80).map(Value::Object).collect();
-    race_rows.extend(races(&mine, "paper", since).into_iter().take(40).map(Value::Object));
+    let mut race_rows: Vec<Value> = races_first(&mine, "on", since, 80).into_iter().map(Value::Object).collect();
+    race_rows.extend(races_first(&mine, "paper", since, 40).into_iter().map(Value::Object));
     let markets: serde_json::Map<String, Value> = ["gold", "oil"]
         .iter()
         .map(|m| (m.to_string(), json!({"on": settings.on(m), "shares": settings.shares_of(m), "name": market_name(m)})))
@@ -120,8 +121,8 @@ fn rule_row(mut row: Value, bought: &[&Obj]) -> Value {
 }
 
 /// One mode's windows bought, shares, cost, settled P&L, wins and losses, and the windows still to settle.
-pub fn totals(recs: &Recs, mode: &str) -> Value {
-    let bought: Vec<&Obj> = recs.values().filter(|r| r.s("mode") == mode && filled(r) > DUST).collect();
+pub fn totals(recs: &impl Rows, mode: &str) -> Value {
+    let bought: Vec<&Obj> = recs.rows().filter(|r| r.sv("mode") == mode && filled(r) > DUST).collect();
     let done: Vec<&Obj> = bought.iter().copied().filter(|r| !r.none("pnl")).collect();
     let spent: f64 = done.iter().map(|r| cost(r)).sum();
     let pnl: f64 = done.iter().map(|r| r.f("pnl")).sum();
@@ -135,7 +136,7 @@ pub fn totals(recs: &Recs, mode: &str) -> Value {
 }
 
 /// The settled windows day by day (the Beijing date of their start), the oldest first, with the running total.
-pub fn daily(recs: &Recs, mode: &str) -> Value {
+pub fn daily(recs: &impl Rows, mode: &str) -> Value {
     #[derive(Default)]
     struct Day {
         windows: i64,
@@ -146,8 +147,8 @@ pub fn daily(recs: &Recs, mode: &str) -> Value {
         pnl: f64,
     }
     let mut days: BTreeMap<String, Day> = BTreeMap::new();
-    for r in recs.values() {
-        if r.s("mode") != mode || filled(r) <= DUST || r.none("pnl") {
+    for r in recs.rows() {
+        if r.sv("mode") != mode || filled(r) <= DUST || r.none("pnl") {
             continue;
         }
         let d = days.entry(day_of(r.i("start_ms"))).or_default();
@@ -171,25 +172,56 @@ pub fn daily(recs: &Recs, mode: &str) -> Value {
     )
 }
 
-fn csv_cell(text: &str) -> String {
-    if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_string() }
+/// A record's word for a cell (Py::s), copied only where it is no string.
+fn word<'a>(o: &'a Obj, key: &str) -> Cow<'a, str> {
+    match o.get(key) {
+        Some(Value::String(text)) => Cow::Borrowed(text),
+        Some(v) if crate::util::truthy(v) => Cow::Owned(py_str(v)),
+        _ => Cow::Borrowed(""),
+    }
 }
 
-fn or_blank(v: Option<&Value>) -> String {
-    match v {
-        Some(v) if crate::util::truthy(v) => py_str(v),
-        _ => String::new(),
+/// util::g() of ``x`` rounded to four places: under a hundred — six figures at the most — the rounding alone writes it.
+fn four_places(x: f64) -> String {
+    if x.abs() >= 99.9999 || !x.is_finite() {
+        return crate::util::g(round_to(x, 4));
     }
+    let mut text = format!("{x:.4}");
+    let kept = text.trim_end_matches('0').trim_end_matches('.').len();
+    text.truncate(kept);
+    text
 }
 
 /// Every order of every window, one line each (the paper ones too), for a spreadsheet.
 pub fn records_csv(recs: &Recs) -> String {
+    csv_of(recs, usize::MAX)
+}
+
+/// The CSV's columns up to the window's P&L: those the Python version writes too. The ones after them — what each order's
+/// fills cost, whichever protocol it was placed on — are this version's alone, and come last: a column keeps its place.
+#[cfg(test)]
+pub const CSV_SHARED: usize = 19;
+
+/// records_csv(), the first ``columns`` columns of it.
+pub fn csv_of(recs: &Recs, columns: usize) -> String {
     let mut out = String::new();
-    let mut row = |cells: Vec<String>| {
-        out.push_str(&cells.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(","));
+    // (each cell straight into the file's text: it is made on the thread the orders go out on)
+    let mut row = |cells: &[Cow<str>]| {
+        for (i, cell) in cells.iter().take(columns).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if cell.contains([',', '"', '\n', '\r']) {
+                out.push('"');
+                out.push_str(&cell.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
         out.push_str("\r\n");
     };
-    row([
+    row(&[
         "开场（北京）",
         "场次",
         "规则",
@@ -209,39 +241,61 @@ pub fn records_csv(recs: &Recs) -> String {
         "往返 ms",
         "结果",
         "这一场盈亏",
+        "协议",
+        "手续费（份）",
+        "手续费 USDT",
+        "成交额 USDT",
+        "实际花费 USDT",
+        "到手份数",
+        "成交价已核对",
     ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect());
+    .map(Cow::Borrowed));
     let mut all: Vec<&Obj> = recs.values().collect();
     all.sort_by_key(|r| r.i("start_ms"));
     for r in all {
-        let rule = rule_of(&r.s("rule"));
+        let start = bj(r.i("start_ms"), true);
+        let name = if r.t("name") { word(r, "name") } else { word(r, "slug") };
+        let rule = rule_of(r.sv("rule")).map_or_else(|| word(r, "rule"), |x| Cow::Borrowed(x.name));
+        let mode = if r.sv("mode") == "on" { "真实" } else { "只记录" };
+        let side = if r.sv("side") == "up" { "涨" } else { "跌" };
         let list: Vec<&Obj> = orders(r).collect();
         // the window's P&L once, on its first order with a fill (else its first): the column summed counts each window once
         let carrier = list.iter().position(|o| o.f("filled") > crate::util::DUST).unwrap_or(0);
         for (i, o) in list.into_iter().enumerate() {
-            let pair = |a: &str, b: &str| if o.t(a) && o.t(b) { (o.i(a) - o.i(b)).to_string() } else { String::new() };
-            row(vec![
-                bj(r.i("start_ms"), true),
-                if r.t("name") { r.s("name") } else { r.s("slug") },
-                rule.map(|x| x.name.to_string()).unwrap_or_else(|| r.s("rule")),
-                if r.s("mode") == "on" { "真实".into() } else { "只记录".into() },
-                if r.s("side") == "up" { "涨".into() } else { "跌".into() },
-                o.s("hash"),
-                o.s("state"),
-                or_blank(o.get("limit")),
-                or_blank(o.get("shares")),
-                o.get("filled").filter(|v| crate::util::truthy(v)).map(py_str).unwrap_or_else(|| "0".into()),
-                or_blank(o.get("avg")),
-                if o.none("fee_bps") { String::new() } else { py_str(&o["fee_bps"]) },
-                if o.t("live") { "是".into() } else { String::new() },
-                if o.t("at") { bj(o.i("at"), true) } else { String::new() },
+            let blank = Cow::Borrowed("");
+            let pair = |a: &str, b: &str| if o.t(a) && o.t(b) { (o.i(a) - o.i(b)).to_string().into() } else { Cow::Borrowed("") };
+            // (of its fills: the first protocol takes its fee out of the shares, the second in USDT on top of the price)
+            let took = o.f("filled") > DUST;
+            let of_fills = |x: f64| if took { four_places(x).into() } else { Cow::Borrowed("") };
+            let (net, fee, cost) = if took { (order_net(o), order_fee(o), order_cost(o)) } else { (0.0, 0.0, 0.0) };
+            row(&[
+                Cow::Borrowed(start.as_str()),
+                Cow::Borrowed(name.as_ref()),
+                Cow::Borrowed(rule.as_ref()),
+                mode.into(),
+                side.into(),
+                word(o, "hash"),
+                word(o, "state"),
+                word(o, "limit"),
+                word(o, "shares"),
+                if o.t("filled") { word(o, "filled") } else { "0".into() },
+                word(o, "avg"),
+                if o.none("fee_bps") { blank.clone() } else { py_str(&o["fee_bps"]).into() },
+                if o.t("live") { "是".into() } else { blank.clone() },
+                if o.t("at") { bj(o.i("at"), true).into() } else { blank.clone() },
                 pair("seen_wall", "book_ts"),
                 pair("sent_wall", "seen_wall"),
                 pair("answered_wall", "sent_wall"),
-                r.s("result"),
-                if i != carrier || r.none("pnl") { String::new() } else { py_str(&r["pnl"]) },
+                word(r, "result"),
+                if i != carrier || r.none("pnl") { blank.clone() } else { py_str(&r["pnl"]).into() },
+                if order_protocol(o) == Protocol::Predict { "新协议".into() } else { "旧协议".into() },
+                of_fills(o.f("filled") - net),
+                of_fills(fee),
+                of_fills(cost - fee),
+                of_fills(cost),
+                of_fills(net),
+                // (by Predict's match events, which alone say what the fills cost: nothing to check of one recorded only)
+                if !took || o.t("paper") { blank } else { if o.is_true("avg_stated") { "是" } else { "否" }.into() },
             ]);
         }
     }
@@ -267,7 +321,7 @@ mod tests {
         assert_eq!(t["wins"], 1);
         let csv = records_csv(&recs);
         assert!(csv.contains(",0xab,final,0.55,10.0,10.0,0.55,200,,"), "{csv}");
-        assert!(csv.contains(",50,2,28,up,4.5\r\n"), "{csv}");
+        assert!(csv.contains(",50,2,28,up,4.5,旧协议,0.1636,0,5.5,5.5,9.8364,否\r\n"), "{csv}");
         // a window of three orders (one never sent, two filled): its P&L on one line — the column summed counts it once
         let rec: Obj = serde_json::from_value(json!({"slug": "w2", "rule": "gold_shut", "mode": "on", "side": "up",
             "start_ms": 1_763_600_000_000i64, "pnl": 10.5, "result": "up",
@@ -276,8 +330,78 @@ mod tests {
                        {"hash": "0x3", "state": "final", "shares": 30.0, "filled": 30.0, "limit": 0.58, "avg": 0.56}]})).unwrap();
         recs.insert("w2".into(), rec);
         let csv = records_csv(&recs);
+        let heads: Vec<&str> = csv.split("\r\n").next().unwrap().split(',').collect();
+        assert_eq!(heads.iter().position(|h| *h == "这一场盈亏"), Some(CSV_SHARED - 1));
         let cells: Vec<Vec<&str>> = csv.split("\r\n").filter(|l| l.contains(",w2,")).map(|l| l.split(',').collect()).collect();
-        let pnl: Vec<&str> = cells.iter().map(|c| *c.last().unwrap()).collect();
+        let pnl: Vec<&str> = cells.iter().map(|c| c[CSV_SHARED - 1]).collect();
         assert_eq!(pnl, vec!["", "10.5", ""], "{csv}");
+        assert!(cells.iter().all(|c| c.len() == heads.len()), "{csv}");
+    }
+
+    /// A word with a comma, a quote or a line's end in it stays one cell; an order's own words that are none stay empty.
+    #[test]
+    fn a_word_the_csv_would_split_is_quoted() {
+        let mut recs = Recs::new();
+        for (k, (name, cell)) in [("gold, 06:15", "\"gold, 06:15\""), ("the \"last\"", "\"the \"\"last\"\"\""), ("a\nb", "\"a\nb\""), ("a\rb", "\"a\rb\""), ("黄金", "黄金")]
+            .into_iter()
+            .enumerate()
+        {
+            recs.clear();
+            let rec = json!({"slug": format!("w{k}"), "name": name, "rule": "no_such_rule", "mode": "paper", "side": "down", "start_ms": 1_763_500_000_000i64,
+                "orders": [{"hash": Value::Null, "state": "open", "limit": "0.58", "shares": 40, "live": true}]});
+            recs.insert(format!("w{k}"), rec.as_object().cloned().unwrap());
+            let csv = records_csv(&recs);
+            let want = format!(",{cell},no_such_rule,只记录,跌,,open,0.58,40,0,,,是,,,,,,,旧协议,,,,,,\r\n");
+            assert!(csv.ends_with(&want), "{csv}");
+        }
+    }
+
+    /// The short way of writing a number of four places is the long one's, on both sides of the line between them too.
+    #[test]
+    fn a_number_of_four_places_is_written_as_g_writes_it() {
+        let same = |x: f64| assert_eq!(four_places(x), crate::util::g(round_to(x, 4)), "{x}");
+        for k in 0..60_000i64 {
+            same(k as f64 * 0.00305);
+            same(-k as f64 * 0.0017);
+            same(k as f64 / 16.0 + 0.00005);
+            same(k as f64 * 1e-7);
+        }
+        for x in [0.0, -0.0, -1e-9, 99.99985, 99.9999, 99.99995, 100.0, 100.00005, 1234.56789, 999_999.95, 1.5e9, f64::NAN, f64::INFINITY] {
+            same(x);
+        }
+        assert_eq!([four_places(40.0), four_places(0.1), four_places(33.33334), four_places(337.4452)], ["40", "0.1", "33.3333", "337.445"]);
+    }
+
+    /// What an order cost, on either protocol: the fee where each takes it, the shares held, whether Predict's match events have
+    /// confirmed the price.
+    #[test]
+    fn the_csv_says_what_each_order_cost_on_its_own_protocol() {
+        let order = |hash: &str, extra: Value| {
+            let mut o = json!({"hash": hash, "state": "final", "shares": 100.0, "filled": 100.0, "limit": 0.6, "avg": 0.5, "fee_bps": 200});
+            for (k, v) in extra.as_object().unwrap() {
+                o[k] = v.clone();
+            }
+            o
+        };
+        let mut recs = Recs::new();
+        let rec: Obj = serde_json::from_value(json!({"slug": "w", "rule": "gold_shut", "mode": "on", "side": "up", "start_ms": 1_763_500_000_000i64,
+            "orders": [
+                order("0xold", json!({"avg_stated": true, "fee": 1.9})),
+                order("0xnew", json!({"protocol": Protocol::Predict.name(), "fee_exp": 1, "avg_stated": true, "fee_usdt": 0.47})),
+                order("0xrate", json!({"protocol": Protocol::Predict.name(), "fee_exp": 1})),
+                order("0xnone", json!({"filled": 0.0, "avg": 0.0, "protocol": Protocol::Predict.name()})),
+                order("0xpaper", json!({"paper": true}))]})).unwrap();
+        recs.insert("w".into(), rec);
+        let csv = records_csv(&recs);
+        let of = |hash: &str| -> Vec<String> {
+            let line = csv.split("\r\n").find(|l| l.contains(hash)).unwrap();
+            line.split(',').skip(CSV_SHARED).map(str::to_string).collect()
+        };
+        assert_eq!(of("0xold"), ["旧协议", "1.9", "0", "50", "50", "98.1", "是"], "{csv}");
+        assert_eq!(of("0xnew"), ["新协议", "0", "0.47", "50", "50.47", "100", "是"], "{csv}");
+        // (its match events not read yet: the rate's, 0.02 × 0.5 × 0.5 a share)
+        assert_eq!(of("0xrate"), ["新协议", "0", "0.5", "50", "50.5", "100", "否"], "{csv}");
+        assert_eq!(of("0xnone"), ["新协议", "", "", "", "", "", ""], "{csv}");
+        assert_eq!(of("0xpaper"), ["旧协议", "2", "0", "50", "50", "98", ""], "{csv}");
     }
 }

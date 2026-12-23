@@ -17,6 +17,24 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 
 pub type Recs = IndexMap<String, Obj>;
+
+/// Records to count over, however they are held: the taker's own, or some of them by reference (the review's) — never copied
+/// for it: it is worked out on the one thread the orders go out on.
+pub trait Rows {
+    fn rows(&self) -> impl Iterator<Item = &Obj>;
+}
+
+impl Rows for Recs {
+    fn rows(&self) -> impl Iterator<Item = &Obj> {
+        self.values()
+    }
+}
+
+impl Rows for Vec<&Obj> {
+    fn rows(&self) -> impl Iterator<Item = &Obj> {
+        self.iter().copied()
+    }
+}
 pub type Level = (Decimal, Decimal);
 
 pub const PREFIX: &str = "rule:";
@@ -146,26 +164,30 @@ pub struct Rule {
 
 /// A momentum rule's windows are followed under their market's slug and this: another rule may follow the same market.
 pub const HEDGE_SUFFIX: &str = "~down";
+/// … and an opening rule's (Rule::opening) under this.
+pub const OPENING_SUFFIX: &str = "~start";
+/// The opening rule's key.
+pub const OPENING: &str = "gold_start";
 
 /// The key a window of ``rule`` starting at ``start`` is followed and recorded under: its market's slug — a momentum rule's
-/// with HEDGE_SUFFIX.
+/// with HEDGE_SUFFIX, an opening rule's with OPENING_SUFFIX.
 pub fn track_key(rule: &Rule, start: i64) -> String {
-    let slug = rule.spec().slug_of(start);
-    if rule.momentum { format!("{slug}{HEDGE_SUFFIX}") } else { slug }
+    let mut key = rule.spec().slug_of(start);
+    key.push_str(rule.suffix());
+    key
 }
 
 /// The market's slug of a key track_key() made.
 pub fn market_slug(key: &str) -> &str {
-    key.strip_suffix(HEDGE_SUFFIX).unwrap_or(key)
+    key.split_once('~').map_or(key, |(slug, _)| slug)
 }
 
 /// The rule whose window a key track_key() made is: the one of its kind (the key's suffix) whose windows start at the slug's
 /// time (its last part, in seconds) on its market; None for a key no rule's window has.
 pub fn rule_for_key(key: &str) -> Option<&'static Rule> {
-    let momentum = key.ends_with(HEDGE_SUFFIX);
     let slug = market_slug(key);
     let start = slug.rsplit('-').next()?.parse::<i64>().ok()? * 1000;
-    RULES.iter().find(|r| r.momentum == momentum && r.spec().slug_of(start) == slug && r.matches(start))
+    RULES.iter().find(|r| r.suffix() == &key[slug.len()..] && r.spec().slug_of(start) == slug && r.matches(start))
 }
 
 /// 涨 / 跌: the word of a side.
@@ -219,7 +241,24 @@ impl Rule {
         Decimal::from_str(self.lead).unwrap_or(Decimal::ZERO)
     }
     pub fn in_play(&self) -> bool {
-        self.follow || self.momentum || self.lead() > Decimal::ZERO
+        self.follow || self.momentum || self.opening() || self.lead() > Decimal::ZERO
+    }
+    /// 黄金休市开场溢价 (RULE_GOLD_START): bought in the first minute after its windows' start alone, once Binance's premium — the
+    /// mark price over the index — was RULE_GOLD_START_BPS or more as they started. Its price, its shares and whether it buys or
+    /// records only are its own settings' (config::Opening); its windows are the market's own as another rule's are: followed
+    /// apart under track_key().
+    pub fn opening(&self) -> bool {
+        self.key == OPENING
+    }
+    /// What its windows' keys have past their market's slug ("": nothing — of the rules on one market's windows, one alone).
+    pub fn suffix(&self) -> &'static str {
+        if self.momentum {
+            HEDGE_SUFFIX
+        } else if self.opening() {
+            OPENING_SUFFIX
+        } else {
+            ""
+        }
     }
     /// One of the US stock rules (RULE_STOCK_*): its side set window by window by Binance's perpetual against its index at 8 s
     /// before the start (``side`` unused), its one order at RULE_STOCK_AT_MS before it.
@@ -363,7 +402,7 @@ const fn stock(key: &'static str, name: &'static str, card: &'static WindowCard)
     }
 }
 
-pub static RULES: [Rule; 21] = [
+pub static RULES: [Rule; 22] = [
     Rule {
         key: "gold_shut",
         market: "gold",
@@ -473,6 +512,18 @@ pub static RULES: [Rule; 21] = [
         lead: "0",
         follow: false,
         momentum: true,
+    },
+    Rule {
+        key: OPENING,
+        market: "gold",
+        card: &XAU,
+        side: "up",
+        name: "黄金休市开场溢价",
+        when: "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45），开场那一刻币安溢价够高时",
+        matcher: Matcher::DailyBreak,
+        lead: "0",
+        follow: false,
+        momentum: false,
     },
     stock("stock_amzn", "美股 AMZN", &STOCKS[0]),
     stock("stock_avgo", "美股 AVGO", &STOCKS[1]),
@@ -930,10 +981,10 @@ pub fn form_text(f: &Obj) -> String {
 /// What the watches of a rule's windows saw since ``since_ms``. "offered" counts the windows that had an offer at the price in
 /// force when each was watched (its range: "cents_lo" … "cents_hi"); "best_in", those whose lowest offer seen was at or under
 /// ``cents_now`` — the price set now (0: not counted) — so a price changed since is judged on what was there.
-pub fn watch_stats(recs: &Recs, rule: &str, mode: &str, since_ms: i64, cents_now: i64) -> Obj {
+pub fn watch_stats(recs: &impl Rows, rule: &str, mode: &str, since_ms: i64, cents_now: i64) -> Obj {
     let pairs: Vec<(&Obj, &Obj)> = recs
-        .values()
-        .filter(|r| r.s("rule") == rule && r.s("mode") == mode)
+        .rows()
+        .filter(|r| r.sv("rule") == rule && r.sv("mode") == mode)
         .filter_map(|r| r.obj("seen").map(|x| (r, x)))
         .filter(|(_, x)| x.i("start_ms") >= since_ms && !x.t("open"))
         .collect();
@@ -943,10 +994,10 @@ pub fn watch_stats(recs: &Recs, rule: &str, mode: &str, since_ms: i64, cents_now
     let told = |bought: bool| -> (usize, usize) {
         let settled: Vec<&Obj> = pairs
             .iter()
-            .filter(|(r, x)| x.f("offer_max") > 0.0 && (x.f("bought") > DUST) == bought && !r.s("result").is_empty())
+            .filter(|(r, x)| x.f("offer_max") > 0.0 && (x.f("bought") > DUST) == bought && !r.sv("result").is_empty())
             .map(|(r, _)| *r)
             .collect();
-        (settled.len(), settled.iter().filter(|r| r.s("result") == side).count())
+        (settled.len(), settled.iter().filter(|r| r.sv("result") == side).count())
     };
     let (bought_told, bought_right) = told(true);
     let (missed_told, missed_right) = told(false);
@@ -1004,19 +1055,27 @@ fn opt_i(v: Option<i64>) -> Value {
 pub const FIRST_BOOK_MS: i64 = 1_000;
 
 /// The windows' races since ``since_ms``, the latest start first.
-pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
+pub fn races(recs: &impl Rows, mode: &str, since_ms: i64) -> Vec<Obj> {
+    races_first(recs, mode, since_ms, usize::MAX)
+}
+
+/// races(), the first ``most`` rows of them: the others — a page shows the latest few — not made.
+pub fn races_first(recs: &impl Rows, mode: &str, since_ms: i64, most: usize) -> Vec<Obj> {
+    // (a US stock window is no race: its one order at its own moment — the status's stock section has them)
+    let race = |r: &&Obj| {
+        r.sv("mode") == mode
+            && r.i("start_ms") >= since_ms
+            && !r.sv("rule").starts_with("stock_")
+            && (r.obj("seen").is_some_and(|seen| seen.t("offer_ms")) || r.i("presend_sent") != 0 || orders(r).any(|o| !o.t("live")))
+    };
+    let mut held: Vec<&Obj> = recs.rows().filter(race).collect();
+    held.sort_by_key(|r| -r.i("start_ms"));
+    held.truncate(most);
     let mut rows: Vec<Obj> = vec![];
-    for r in recs.values() {
-        // (a US stock window is no race: its one order at its own moment — the status's stock section has them)
-        if r.s("mode") != mode || r.i("start_ms") < since_ms || r.s("rule").starts_with("stock_") {
-            continue;
-        }
+    for r in held {
         let empty = Obj::new();
         let seen = r.obj("seen").unwrap_or(&empty);
         let ords: Vec<&Obj> = orders(r).filter(|o| !o.t("live")).collect();
-        if !seen.t("offer_ms") && ords.is_empty() && r.i("presend_sent") == 0 {
-            continue;
-        }
         let shown = seen.i("offer_ts");
         let gap = |kind: &str| -> Option<i64> {
             let ms = format!("{kind}_ms");
@@ -1155,7 +1214,6 @@ pub fn races(recs: &Recs, mode: &str, since_ms: i64) -> Vec<Obj> {
         row.insert("orders".into(), Value::Array(out_orders));
         rows.push(row);
     }
-    rows.sort_by_key(|x| -x.i("start_ms"));
     rows
 }
 
@@ -1504,6 +1562,79 @@ pub fn follow_review(rec: &Obj) -> String {
     text
 }
 
+/// What an opening rule's windows since ``since_ms`` came to (their records' "opening": Taker::note_opening), by the threshold
+/// and the price in force now: how many were read at the start ("read"), how many had the premium ("go") and of those settled
+/// how many ended on the rule's side ("go_told", "go_right") — the same of the ones that had it not ("rest_told",
+/// "rest_right") —, and what the book had for those that did: with an offer at the price ("offered"), its cheapest offer's
+/// middle ("best"), the most shares at the price at once on the average ("depth"), when it was first seen (the middle, ms after
+/// the start: "offer"); the windows bought ("bought").
+pub fn opening_stats(recs: &impl Rows, rule: &Rule, mode: &str, since_ms: i64, bps: f64, cents: i64) -> Obj {
+    let mine: Vec<(&Obj, &Obj, f64)> = recs
+        .rows()
+        .filter(|r| r.sv("rule") == rule.key && r.sv("mode") == mode && r.i("start_ms") >= since_ms)
+        .filter_map(|r| r.obj("opening").and_then(|o| o.of("premium").map(|p| (r, o, p))))
+        .collect();
+    let told = |go: bool| -> (usize, usize) {
+        let done: Vec<&Obj> =
+            mine.iter().filter(|(r, _, p)| (*p >= bps) == go && !r.sv("result").is_empty()).map(|(r, _, _)| *r).collect();
+        (done.len(), done.iter().filter(|r| r.sv("result") == rule.side).count())
+    };
+    let go: Vec<&(&Obj, &Obj, f64)> = mine.iter().filter(|(_, _, p)| *p >= bps).collect();
+    let most = cents as f64 / 100.0 + 1e-9;
+    let offered: Vec<&Obj> = go.iter().map(|(_, o, _)| *o).filter(|o| o.of("best").is_some_and(|b| b <= most)).collect();
+    let ((go_told, go_right), (rest_told, rest_right)) = (told(true), told(false));
+    let mut out = Obj::new();
+    for (name, n) in [
+        ("read", mine.len()),
+        ("go", go.len()),
+        ("go_told", go_told),
+        ("go_right", go_right),
+        ("rest_told", rest_told),
+        ("rest_right", rest_right),
+        ("offered", offered.len()),
+        ("bought", mine.iter().filter(|(r, _, _)| filled(r) > DUST).count()),
+    ] {
+        out.insert(name.into(), json!(n));
+    }
+    out.insert("best".into(), mid(go.iter().filter_map(|(_, o, _)| o.of("best")).collect()));
+    out.insert("offer".into(), mid(offered.iter().filter_map(|o| o.of("offer")).collect()));
+    let depth: Vec<f64> = offered.iter().map(|o| o.f("depth")).collect();
+    out.insert("depth".into(), if depth.is_empty() { Value::Null } else { jf(round_to(depth.iter().sum::<f64>() / depth.len() as f64, 1)) });
+    out
+}
+
+/// opening_stats() said: "看了 12 场，5 场开场时溢价 ≥7 基点（已出结果 4 场，涨 4 场），其中 3 场盘口有 ≤75¢ 的（…），买到 3 场；…".
+pub fn opening_text(s: &Obj, word: &str, bps: f64, cents: i64) -> String {
+    if s.i("read") == 0 {
+        return String::new();
+    }
+    let told = |n: i64, right: i64| {
+        if n == 0 { "还没出结果".to_string() } else { format!("已出结果 {n} 场，{word} {right} 场（{:.0}%）", 100.0 * right as f64 / n as f64) }
+    };
+    let mut text = format!("看了 {} 场，{} 场开场时溢价 ≥{} 基点", s.i("read"), s.i("go"), g(bps));
+    if s.i("go") > 0 {
+        text += &format!("（{}）；其中 {} 场盘口有 ≤{cents}¢ 的", told(s.i("go_told"), s.i("go_right")), s.i("offered"));
+        let mut book: Vec<String> = vec![];
+        if let Some(depth) = s.of("depth") {
+            book.push(format!("一次最多平均 {} 份", g(depth)));
+        }
+        if let Some(offer) = s.of("offer") {
+            book.push(format!("首次看到在开场后 {:.1} 秒（中位）", offer / 1000.0));
+        }
+        if !book.is_empty() {
+            text += &format!("（{}）", book.join("、"));
+        }
+        if let Some(best) = s.of("best") {
+            text += &format!("，最低卖价中位 {:.0}¢", best * 100.0);
+        }
+        text += &format!("，买到 {} 场", s.i("bought"));
+    }
+    if s.i("rest_told") > 0 {
+        text += &format!("；溢价不够的{}", told(s.i("rest_told"), s.i("rest_right")));
+    }
+    text
+}
+
 /// A record's fills bought in the window's course (盘中): (shares, what they cost, their P&L — None until settled).
 pub fn course_part(rec: &Obj) -> (f64, f64, Option<f64>) {
     let ords: Vec<&Obj> = orders(rec).filter(|o| o.t("live")).collect();
@@ -1514,10 +1645,10 @@ pub fn course_part(rec: &Obj) -> (f64, f64, Option<f64>) {
     (shares, spent, Some(kept * pay - spent))
 }
 
-pub fn course_stats(recs: &Recs, rule: &str, mode: &str, since_ms: i64) -> Obj {
+pub fn course_stats(recs: &impl Rows, rule: &str, mode: &str, since_ms: i64) -> Obj {
     let rows: Vec<(f64, f64, Option<f64>)> = recs
-        .values()
-        .filter(|r| r.s("rule") == rule && r.s("mode") == mode && r.i("start_ms") >= since_ms)
+        .rows()
+        .filter(|r| r.sv("rule") == rule && r.sv("mode") == mode && r.i("start_ms") >= since_ms)
         .map(course_part)
         .filter(|x| x.0 > DUST)
         .collect();
@@ -1539,10 +1670,10 @@ fn mid_i(xs: Vec<i64>) -> Value {
 }
 
 /// The real orders against the clock since ``since_ms``, None for none.
-pub fn speed_stats(recs: &Recs, since_ms: i64) -> Option<Obj> {
+pub fn speed_stats(recs: &impl Rows, since_ms: i64) -> Option<Obj> {
     let rows: Vec<&Obj> = recs
-        .values()
-        .filter(|r| r.s("mode") == "on" && r.i("start_ms") >= since_ms)
+        .rows()
+        .filter(|r| r.sv("mode") == "on" && r.i("start_ms") >= since_ms)
         .flat_map(orders)
         .filter(|o| o.t("sent_wall"))
         .collect();
@@ -1671,7 +1802,7 @@ mod tests {
     #[test]
     fn a_holiday_evening_is_left_out_of_the_break_s_windows() {
         let day_of = |d: Date| (et_wall_ms(d, 0, 0), et_wall_ms(d.add(1), 0, 0));
-        let keys = ["gold_shut", "oil_shut", "gold_hedge"];
+        let keys = ["gold_shut", "oil_shut", "gold_hedge", "gold_start"];
         let quarters = |key: &str| if key == "gold_hedge" { 3 } else { 4 };
         // Christmas Eve (an early halt, the next day without a session), Thanksgiving, New Year's Eve, Presidents' Day (a
         // Monday); Maundy Thursday (no session the day after) — and an ordinary evening beside each
@@ -1699,7 +1830,8 @@ mod tests {
         }
         // in words, for the rules in use only: gold's and oil's evening on one line, each evening one
         let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let on = RuleSettings::parse(&env(&[("RULE_TAKER", "on"), ("RULE_OIL_SHUT_CENTS", "53")]), None).unwrap();
+        let on = [("RULE_TAKER", "on"), ("RULE_OIL_SHUT_CENTS", "53"), ("RULE_GOLD_START", "off")];
+        let on = RuleSettings::parse(&env(&on), None).unwrap();
         let (from, to) = (et_wall_ms(Date::ymd(2026, 12, 23), 0, 0), et_wall_ms(Date::ymd(2026, 12, 25), 0, 0));
         let said = |s: &RuleSettings, from: i64, to: i64| holiday_text(&holiday_evenings(s, from, to));
         assert_eq!(said(&on, from, to), "12-25 06:00–07:00（黄金休市 4 档、原油休市 4 档）");
@@ -1714,5 +1846,8 @@ mod tests {
         assert_eq!(said(&on, from, et_wall_ms(Date::ymd(2026, 12, 24), 0, 0)), "");
         let off = RuleSettings::parse(&env(&[("RULE_TAKER", "on"), ("RULE_GOLD", "off"), ("RULE_OIL", "off")]), None).unwrap();
         assert_eq!(said(&off, from, to), "");
+        // (one that buys only after the start is in use too)
+        let opening = RuleSettings::parse(&env(&[("RULE_TAKER", "on"), ("RULE_GOLD_SHUT_CENTS", "0"), ("RULE_OIL", "off")]), None).unwrap();
+        assert_eq!(said(&opening, from, to), "12-25 06:00–07:00（黄金休市开场溢价）");
     }
 }

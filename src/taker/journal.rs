@@ -140,9 +140,10 @@ impl Taker {
 
     /// At the start: the journal's orders the records do not hold onto their records as orders whose answer is unknown (looked
     /// for by their hash, never sent again) — but those a later line says are done with (journal_gone), taken off the records
-    /// too should their record have been written before that, and looked for in the match events (check_let_go); then, the store
-    /// written, the journal begun anew — unless some of those are still to be looked for. Lines that cannot be read are told,
-    /// the file as it was kept beside. Some: the journal could not be read (kept as it is, never emptied) — why.
+    /// too should their record have been written before that, and looked for in the match events (check_let_go); a record the
+    /// store never had is made of the line itself. Then, the store written, the journal begun anew — unless some of those are
+    /// still to be looked for. Lines that cannot be read, or belong to no window, are told, the file as it was kept beside.
+    /// Some: the journal could not be read (kept as it is, never emptied) — why.
     pub fn recover(&mut self) -> Option<String> {
         let path = self.journal_path();
         if path.is_empty() {
@@ -163,13 +164,11 @@ impl Taker {
         let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
         let entries: Vec<Value> =
             lines.iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(Value::is_object).collect();
-        if entries.len() < lines.len() {
-            self.tell_unread(&path, lines.len() - entries.len(), lines.len(), !text.ends_with('\n'));
-        }
         let gone: HashSet<String> = entries.iter().filter(|e| e.t("gone")).map(|e| e.s("gone").to_lowercase()).collect();
         self.recover_gone(&gone);
-        for entry in &entries {
-            self.recover_order(entry, &gone);
+        let unplaced = entries.iter().filter(|entry| !self.recover_order(entry, &gone)).count();
+        if entries.len() < lines.len() || unplaced > 0 {
+            self.tell_unread(&path, lines.len() - entries.len(), unplaced, lines.len(), !text.ends_with('\n'));
         }
         let written = self.store.flush(10.0);
         use std::os::unix::fs::OpenOptionsExt;
@@ -202,14 +201,22 @@ impl Taker {
     }
 
     /// ``bad`` of the journal's ``all`` lines could not be read (``torn``: it ends in the middle of one, as a power cut leaves
-    /// it): the file kept beside as it was, and told — an order may be among them.
-    fn tell_unread(&self, path: &str, bad: usize, all: usize, torn: bool) {
+    /// it), or the orders of ``unplaced`` belong to no window there is: the file kept beside as it was, and told — an order may
+    /// be among them.
+    fn tell_unread(&self, path: &str, bad: usize, unplaced: usize, all: usize, torn: bool) {
         let (day, h, m, s, _) = crate::util::wall(self.now(), crate::util::BEIJING_MS);
         let kept = format!("{path}.bad-{day}-{h:02}{m:02}{s:02}");
         let copied = std::fs::copy(path, &kept);
+        let mut why = vec![];
+        if bad > 0 {
+            why.push(format!("有 {bad} 行读不出来{}", if torn { "（最后一行没写完，多半是断电）" } else { "" }));
+        }
+        if unplaced > 0 {
+            why.push(format!("有 {unplaced} 张单对不上哪一场"));
+        }
         self.alarm(&format!(
-            "🚨 规则吃单：订单日志 {all} 行里有 {bad} 行读不出来{}：里面的单可能没找回来，请到 Predict 网站核对持仓和挂单（{}）",
-            if torn { "（最后一行没写完，多半是断电）" } else { "" },
+            "🚨 规则吃单：订单日志 {all} 行里{}：里面的单可能没找回来，请到 Predict 网站核对持仓和挂单（{}）",
+            why.join("、"),
             match copied {
                 Ok(_) => format!("原样存了一份：{kept}"),
                 Err(e) => format!("另存一份也没成：{}", e.kind()),
@@ -236,35 +243,46 @@ impl Taker {
     }
 
     /// One of the journal's lines: its order put back on its record when it is not there — or, let go of since, listed to be
-    /// looked for in the match events.
-    fn recover_order(&mut self, entry: &Value, gone: &HashSet<String>) {
+    /// looked for in the match events, its record there for it (the store may have had none of the window yet: the process
+    /// ended before its writes were through). False: an order of no window there is — its record's own words do not fit.
+    fn recover_order(&mut self, entry: &Value, gone: &HashSet<String>) -> bool {
         let key = entry.s("key");
-        let Some(mut order) = entry.get("order").and_then(Value::as_object).cloned() else { return };
+        let Some(mut order) = entry.get("order").and_then(Value::as_object).cloned() else { return true };
         let hash = order.s("hash");
+        if hash.is_empty() {
+            return false;
+        }
         let kept = self.recs.get(&key);
-        if key.is_empty() || hash.is_empty() || kept.is_some_and(|r| rec_orders(r).any(|o| o.s("hash") == hash)) {
-            return;
+        if kept.is_some_and(|r| rec_orders(r).any(|o| o.s("hash") == hash)) {
+            return true;
         }
-        if gone.contains(&hash.to_lowercase()) {
-            let go = LetGo::new(&key, order);
-            if kept.is_some() && go.due_ms + LET_GO_GIVE_UP_MS > self.now() {
-                self.let_go.insert(hash.to_lowercase(), go);
-            }
-            return;
+        let let_go = gone.contains(&hash.to_lowercase());
+        let go = LetGo::new(&key, order.clone());
+        if let_go && go.due_ms + LET_GO_GIVE_UP_MS <= self.now() {
+            return true;
         }
+        let made = kept.is_none();
         let mut rec = match kept {
             Some(rec) => rec.clone(),
-            None => {
-                let mut r = entry.get("rec").and_then(Value::as_object).cloned().unwrap_or_default();
-                r.insert("orders".into(), json!([]));
-                if r.i("start_ms") < self.now() - KEEP_DAYS * DAY_MS {
-                    return;
-                }
-                r
-            }
+            None => match record_of(entry, &key) {
+                Some(rec) if rec.i("start_ms") < self.now() - KEEP_DAYS * DAY_MS => return true,
+                Some(rec) => rec,
+                None => return false,
+            },
         };
-        if !rec.t("slug") {
-            return;
+        if let_go {
+            if made {
+                self.recs.insert(key.clone(), rec);
+                crate::warn!("规则吃单：订单日志里有一场数据库里还没有的记录，按日志建回来（{key}）");
+            }
+            self.let_go.insert(hash.to_lowercase(), go);
+            // (its count of those let go: at the least the ones listed here — the store's may be older than them)
+            let listed = self.let_go.values().filter(|go| go.key == key).count() as i64;
+            if let Some(rec) = self.recs.get_mut(&key) {
+                rec.insert("presend_gone".into(), json!(rec.i("presend_gone").max(listed)));
+            }
+            self.save_key(&key);
+            return true;
         }
         order.insert("state".into(), json!("unknown"));
         order.insert("error".into(), json!("重启前发出的单，记录里还没有：按哈希核对"));
@@ -273,6 +291,7 @@ impl Taker {
         self.recs.insert(key.clone(), rec);
         self.save_key(&key);
         crate::warn!("规则吃单：订单日志里有一张记录里没有的单（{}），按哈希核对", &hash[..hash.len().min(12)]);
+        true
     }
 
     /// A pre-sent order let go that Predict filled all the same (its match events — ``executed`` —, or its word come late): on
@@ -302,6 +321,15 @@ impl Taker {
             if shares > DUST { format!("{} 份", g(shares)) } else { "份数读不出来".into() }
         ));
     }
+}
+
+/// The record a journal's line was written with, its orders left out — None when its own words do not make a window's: the key
+/// that of its slug and mode, a rule, a start.
+fn record_of(entry: &Value, key: &str) -> Option<Obj> {
+    let mut rec = entry.get("rec").and_then(Value::as_object).cloned()?;
+    let whole = rec.t("slug") && rec.t("rule") && rec.i("start_ms") > 0 && crate::rules::rid(&rec.s("slug"), &rec.s("mode")) == key;
+    rec.insert("orders".into(), json!([]));
+    whole.then_some(rec)
 }
 
 /// The pre-sent orders let go looked for in Predict's match events once they can no longer trade: MATCH_HASHES of them a read,

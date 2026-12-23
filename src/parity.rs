@@ -47,8 +47,9 @@ fn windows_match_python() {
         .map(|d| crate::clock::et_wall_ms(crate::util::Date(d), 17, 0))
         .filter(|t| crate::rules::daily_break(*t) && !crate::rules::hour_break(*t))
         .count();
-    // (a momentum rule is this version's alone: the frozen Python version has none — its windows are checked on their own)
-    let shared: Vec<_> = RULES.iter().filter(|r| !r.momentum && !r.stock()).collect();
+    // (a momentum rule and an opening one are this version's alone: the frozen Python version has neither — their windows are
+    // checked on their own)
+    let shared: Vec<_> = RULES.iter().filter(|r| r.suffix().is_empty() && !r.stock()).collect();
     assert_eq!(shared.len(), rows(&v["windows"]), "a rule of the Python version's is checked by none here");
     for rule in shared {
         let want: Vec<i64> = v["windows"][rule.key].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
@@ -246,6 +247,7 @@ fn settings_match_python() {
             !k.starts_with("RULE_PRESEND_")
                 && !k.starts_with("RULE_GOLD_SHUT_17")
                 && !k.starts_with("RULE_GOLD_HEDGE_")
+                && !k.starts_with("RULE_GOLD_START")
                 && k != "RULE_PAPER_RULES"
                 && k != "RULE_PEERS"
                 && k != "RULE_NOTIFY"
@@ -322,7 +324,9 @@ fn review_matches_python() {
     let now = v["now"].as_i64().unwrap();
     let recs: crate::rules::Recs =
         v["recs"].as_object().unwrap().iter().map(|(k, r)| (k.clone(), r.as_object().unwrap().clone())).collect();
-    let env: Env = [("RULE_TAKER", "on"), ("RULE_GOLD_SHUT_LIVE_CENTS", "80"), ("RULE_MAX_DAY_USD", "300")]
+    // (黄金休市开场溢价 is this version's alone: the frozen Python version has no such rule to list)
+    let env = [("RULE_TAKER", "on"), ("RULE_GOLD_SHUT_LIVE_CENTS", "80"), ("RULE_MAX_DAY_USD", "300"), ("RULE_GOLD_START", "off")];
+    let env: Env = env
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
@@ -351,7 +355,8 @@ fn review_matches_python() {
     }
     assert_eq!(texts.len(), want.len());
     assert_eq!(crate::rules::race_summary(&rows), v["summary"].as_str().unwrap());
-    let csv = crate::review::records_csv(&recs);
+    // (the columns after the shared ones — what each order cost, by its protocol — are this version's alone)
+    let csv = crate::review::csv_of(&recs, crate::review::CSV_SHARED);
     assert_eq!(csv.split("\r\n").count(), v["csv"].as_str().unwrap().split("\r\n").count(), "the csv's lines");
     for (i, (a, b)) in csv.split("\r\n").zip(v["csv"].as_str().unwrap().split("\r\n")).enumerate() {
         assert_eq!(a, b, "csv line {i}");

@@ -1084,7 +1084,9 @@ pub async fn self_check(me: &Me) -> String {
         }
     }
     // (the index of the rules that buy in their windows' course, and of the oil break rule on Binance's premium)
-    if RULES.iter().any(|rule| t.live_cents(rule) > 0 || (rule.follow && crate::rules::live_rule(&t.settings, rule))) {
+    let by_index = |rule: &&Rule| t.live_cents(rule) > 0 || (rule.follow && crate::rules::live_rule(&t.settings, rule));
+    let by_index: Vec<&Rule> = RULES.iter().filter(by_index).collect();
+    if !by_index.is_empty() {
         match &t.index {
             Some(feed) if feed.connected.get() => {
                 let ages: Vec<String> = feed
@@ -1116,10 +1118,14 @@ pub async fn self_check(me: &Me) -> String {
             }
             feed => {
                 let error = feed.as_ref().map(|f| f.error.borrow().clone()).unwrap_or_default();
-                r.no(format!(
-                    "币安指数没连上：盘中吃单、原油休市按价差都不会买{}",
-                    if error.is_empty() { String::new() } else { format!("（{error}）") }
-                ));
+                let error = if error.is_empty() { String::new() } else { format!("（{error}）") };
+                // (needed by none but rules that record only: no real order waits for it)
+                if by_index.iter().any(|rule| t.mode_of(rule) == s.mode) {
+                    r.no(format!("币安指数没连上：盘中吃单、原油休市按价差、黄金休市开场溢价都不会买{error}"));
+                } else {
+                    let names: Vec<&str> = by_index.iter().map(|rule| rule.name).collect();
+                    r.warn(format!("币安指数没连上：只记录的规则（{}）记不下来，真买的不受影响{error}", names.join("、")));
+                }
             }
         }
     }
@@ -1236,7 +1242,7 @@ pub async fn self_check(me: &Me) -> String {
         match t.stock_log.back() {
             Some(last) => {
                 let rows: Vec<&Obj> = last.arr("rows").iter().filter_map(Value::as_object).collect();
-                let failed: Vec<&&Obj> = rows.iter().filter(|r| !r.t("d")).collect();
+                let failed: Vec<&&Obj> = rows.iter().filter(|r| !super::stock::stock_read(r)).collect();
                 text += &format!("；上一批 {}：{} 只读到了币安 K 线", bj(last.i("start"), true), rows.len() - failed.len());
                 if let Some(first) = failed.first() {
                     fine = false;

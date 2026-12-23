@@ -285,7 +285,10 @@ impl Taker {
             rule.name,
             if course { "盘中" } else { "" },
             (limit * Decimal::from(100)).trunc(),
-            lean_text(w)
+            match self.record(slug, Some("paper")).and_then(|r| r.obj("opening")).and_then(|o| o.of("premium")) {
+                Some(raw) => format!("；开场时溢价 {raw:+.1} 基点"),
+                None => lean_text(w),
+            }
         );
         // (the US stocks': dozens of windows a day, told together once a day — Taker::stock_day)
         if rule.stock() {
@@ -323,13 +326,16 @@ impl Taker {
             expiry_for(w.start, super::flow::stop_of(rule), self.now())
         };
         let amounts = limit_amounts(true, to_wei(dec_f64(limit)), to_wei(dec_f64(take))).ok()?;
+        // (an opening rule's orders buy the outcome the market's own rule buys: never one and the same order, whatever the
+        // prices and shares of the two)
         let identity = format!(
-            "rule-v1|{}|{}|{}|{}|{}|{count}",
+            "rule-v1|{}|{}|{}|{}|{}|{count}{}",
             self.config.chain_id,
             wallet.maker.to_lowercase(),
             info.market_id,
             outcome.token,
-            w.start
+            w.start,
+            if rule.opening() { rule.suffix() } else { "" }
         );
         let digest = Sha256::digest(identity.as_bytes());
         let mut head = [0u8; 8];
@@ -468,8 +474,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.fresh = false;
         let indexed = std::mem::take(&mut b.indexed);
         // (an index push's look: in the course, and a follow or momentum rule's before its start — the index decides there too)
-        b.index_wall =
-            if (course || rule.follow || rule.momentum) && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
+        let by_index = course || rule.follow || rule.momentum || rule.opening();
+        b.index_wall = if by_index && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
         if let Some(mid) = b.mid() {
             b.fresh = t.stream.changed.borrow().contains(&mid) && indexed == 0;
             t.stream.changed.borrow_mut().remove(&mid);
@@ -477,18 +483,29 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 watch_due.set(true);
             }
         }
-        if !course && !crate::rules::live_rule_at(&t.settings, rule, b.start) {
+        // (an opening rule buys in the course alone: before it its market is found, its samples are counted)
+        let ahead = if rule.opening() { t.live_cents(rule) > 0 } else { crate::rules::live_rule_at(&t.settings, rule, b.start) };
+        if !course && !ahead {
             b.word = super::off_word(&t.settings, rule).into();
             return Ok(());
         }
         let mut cents = if course { t.live_cents(rule) } else { t.settings.price_at(rule.key, b.start) };
-        // (a momentum rule's seconds in the course are the first minute's: its own price there, not held to the one before)
-        let early = course && now - b.start < LIVE_FULL_MS && !rule.momentum;
+        // (a momentum rule's seconds in the course are the first minute's, and an opening rule's: their own price there, not held
+        // to the one before)
+        let early = course && now - b.start < LIVE_FULL_MS && rule.suffix().is_empty();
         if early {
             cents = cents.min(t.settings.price_at(rule.key, b.start));
         }
         let done = t.finished(slug, rule, course);
         if !done.is_empty() {
+            if rule.opening() && course {
+                // (bought, or recorded once: what the book has for it is looked at to the end of its minute all the same)
+                if let Some((bids, asks)) = b.mid().and_then(|mid| t.stream.book(&mid)) {
+                    let there = total(&offered(&bids, &asks, rule.side, Decimal::from(cents) / Decimal::from(100)));
+                    let best = offered(&bids, &asks, rule.side, Decimal::new(99, 2)).first().map(|l| l.0);
+                    t.note_opening_book(slug, best, there, now - b.start);
+                }
+            }
             if !course && !rule.follow && !rule.stock() {
                 // (its shares all held — pre-sent orders on their way —: the pushed book looked at all the same, so an offer at
                 // the rule's price is on the record from its first sight and ends the pre-sending — the shares that come free
@@ -599,8 +616,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.chosen = lean.side;
             t.record_window(slug, &b); // (its recording's window line says the side from here on: the replay looks at that one)
         }
-        // (RULE_INDEX_HOLD_S: the side said look after look that long — never a second's jump of the index)
-        let left = super::flow::hold_left(&mut b, lean.side, now, t.settings.hold_ms());
+        // (RULE_INDEX_HOLD_S: the side said by one sample of Binance's after another that long — never a second's jump of the
+        // index, never one sample looked at again)
+        let left = super::flow::hold_left(&mut b, lean.side, t.sample_at(rule), t.settings.hold_ms());
         if left > 0 {
             b.word = format!(
                 "{}按价差该买{}（溢价 {:+.1} 基点、预期领先 {:.1} 基点），{}",
@@ -626,20 +644,48 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             super::flow::hold_break(&mut b);
             return Ok(());
         }
-        let left = super::flow::hold_left(&mut b, rule.side, now, t.settings.hold_ms());
+        // (RULE_INDEX_HOLD_S before the start, by the index of the moment; from the start on the quarter's result is a candle
+        // that closed: it changes no more, and nothing is waited out for it)
+        let left = if course { 0 } else { super::flow::hold_left(&mut b, rule.side, t.sample_at(rule), t.settings.hold_ms()) };
         if left > 0 {
-            b.word = format!(
-                "{}上一个 15 分钟跌了，{}",
-                if course { "盘中：" } else { "" },
-                super::flow::hold_word(t.settings.index_hold_s, left)
-            );
+            b.word = format!("上一个 15 分钟跌了，{}", super::flow::hold_word(t.settings.index_hold_s, left));
             b.look_ms = now;
+            return Ok(());
+        }
+    }
+    // -- an opening rule's window: Binance's premium at its start — noted there, once — and in each sample since; the run of
+    // samples may have begun before the start --
+    if rule.opening() {
+        let mut held_t = me.borrow_mut();
+        let t = &mut *held_t;
+        let now = t.now();
+        let mut b = w.borrow_mut();
+        b.look_ms = now; // (looked at: the next due by the window's pace, not at every turn)
+        if !course && now < t.opening_from(&b) {
+            b.word = format!("开场那一刻看币安溢价，≥{} 基点就在开场后 {} 秒内买", g(t.settings.opening.bps), OPENING_UNTIL_MS / 1000);
+            return Ok(());
+        }
+        t.note_opening(slug, &b, now);
+        let why = t.opening_why(slug, &b, now);
+        if !why.is_empty() {
+            b.word = why;
+            super::flow::hold_break(&mut b);
+            return Ok(());
+        }
+        let left = super::flow::hold_left(&mut b, rule.side, t.sample_at(rule), t.settings.hold_ms());
+        if !course {
+            b.word = "溢价够了，等开场".into();
+            return Ok(());
+        }
+        if left > 0 {
+            b.word = format!("溢价够了，{}", super::flow::hold_word(t.settings.index_hold_s, left));
             return Ok(());
         }
     }
     // -- a US stock window: one look, RULE_STOCK_AT_MS before its start, on the side its signal set 8 s before it (stock.rs) --
     if rule.stock() {
-        let t = me.borrow();
+        let mut held_t = me.borrow_mut();
+        let t = &mut *held_t;
         let now = t.now();
         let mut b = w.borrow_mut();
         b.look_ms = now;
@@ -649,13 +695,20 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.word = super::stock::stock_word(&st, b.start, now, stock);
             return Ok(());
         }
+        // (the signal judged again on the settings in force now, its numbers as they were read: a side, a judge or a threshold
+        // changed since it was set)
+        let off = super::stock::stock_changed(&st, b.chosen, stock);
         if now < b.start - stock.at_ms {
-            b.word = format!(
-                "信号买{}（{}），开场前 {} 秒看盘口买",
-                word_of(b.chosen),
-                super::stock::stock_numbers(&st),
-                g(stock.at_ms as f64 / 1000.0)
-            );
+            b.word = if off.is_empty() {
+                format!(
+                    "信号买{}（{}），开场前 {} 秒看盘口买",
+                    word_of(b.chosen),
+                    super::stock::stock_numbers(&st),
+                    g(stock.at_ms as f64 / 1000.0)
+                )
+            } else {
+                off
+            };
             return Ok(());
         }
         if st.t("looked") {
@@ -663,6 +716,13 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             return Ok(());
         }
         b.stock.get_or_insert_with(Obj::new).insert("looked".into(), json!(true));
+        t.stock_record_now(slug, &b);
+        if !off.is_empty() {
+            drop(b);
+            drop(held_t);
+            stock_missed(me, slug, w, format!("{off}，这一场不买"), None);
+            return Ok(());
+        }
     }
     // -- the book --
     let (mid, pushed, asked) = {
@@ -685,9 +745,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if course {
             drop(b);
             let why = t.live_guard(slug, rule, now);
-            // (RULE_INDEX_HOLD_S: gold's judges — lead or premium — saying yes that long; a follow rule's side and the hedge's
-            // gate were held above)
-            let judged = !rule.follow && !rule.momentum;
+            // (RULE_INDEX_HOLD_S: gold's judges — lead or premium — saying yes that long; a follow rule's side, the hedge's gate
+            // and an opening rule's premium were held above)
+            let judged = !rule.follow && rule.suffix().is_empty();
             if !why.is_empty() {
                 let mut held = w.borrow_mut();
                 held.word = format!("盘中：{why}");
@@ -698,7 +758,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
             b = w.borrow_mut();
             if judged {
-                let left = super::flow::hold_left(&mut b, rule.side, now, t.settings.hold_ms());
+                let left = super::flow::hold_left(&mut b, rule.side, t.sample_at(rule), t.settings.hold_ms());
                 if left > 0 {
                     b.word = format!("盘中：{}已经领先，{}", rule.word(), super::flow::hold_word(t.settings.index_hold_s, left));
                     return Ok(());
@@ -796,6 +856,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         if rule.stock() {
             t.stock_found(slug, &mut b, best.first().map(|l| l.0), total(&levels));
+        }
+        if rule.opening() {
+            t.note_opening_book(slug, best.first().map(|l| l.0), total(&levels), now - b.start);
         }
         if levels.is_empty() {
             let shown = (limit * Decimal::from(100)).trunc();
@@ -965,7 +1028,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         if t.settings != settings {
             b.word = "设置刚改过：这一轮不下单，下一轮按新设置重新看".into();
-            b.look_ms = 0;
+            look_again(&mut b);
             return Ok(());
         }
         (take, t.mode_of(rule) == "paper")
@@ -1025,32 +1088,57 @@ fn stock_missed(me: &Me, slug: &str, w: &W, why: String, there: Option<Decimal>)
     }
 }
 
+/// A window whose look came to nothing for the settings changed under it: due again at once on the ones in force — a US stock
+/// window's one look not spent, made again right after this one (flow::look_now).
+fn look_again(b: &mut Win) {
+    b.look_ms = 0;
+    if b.rule().stock() {
+        if let Some(st) = b.stock.as_mut() {
+            st.shift_remove("looked");
+        }
+        b.again = true;
+    }
+}
+
 /// The word of a window held back by Taker::other_side_out().
 const OTHER_SIDE_OUT: &str = "同一场反方向的单还没有结果或没撤完，等它撤掉再买（不和自己的单成交）";
 
 impl Taker {
-    /// Whether the other window on ``key``'s market (黄金休市跌后买跌 beside 黄金休市 4 档: two sides, each followed under its
-    /// own key) has an order that may rest on the book: buying this side would meet it — Predict trades nobody with
-    /// themselves, it drops the taker's order. (Withdrawn a second and a half after it went; a pre-sent one never rests.)
+    /// Whether another window on ``key``'s market that buys the other side (黄金休市跌后买跌 beside 黄金休市 4 档 and
+    /// 黄金休市开场溢价: Down beside Up, each followed under its own key) has an order that may rest on the book: buying this side
+    /// would meet it — Predict trades nobody with themselves, it drops the taker's order. (Withdrawn a second and a half after
+    /// it went; a pre-sent one never rests.)
     pub fn other_side_out(&self, key: &str) -> bool {
+        use crate::rules::{HEDGE_SUFFIX, OPENING_SUFFIX};
         let slug = crate::rules::market_slug(key);
-        let other = if slug == key { format!("{key}{}", crate::rules::HEDGE_SUFFIX) } else { slug.to_string() };
-        self.recs.get(&rid(&other, "on")).is_some_and(|rec| open_orders(rec).iter().any(|o| !o.t("presend")))
+        let others: &[&str] = if key.ends_with(HEDGE_SUFFIX) { &["", OPENING_SUFFIX] } else { &[HEDGE_SUFFIX] };
+        others.iter().any(|suffix| {
+            let rec = self.recs.get(&rid(&format!("{slug}{suffix}"), "on"));
+            rec.is_some_and(|rec| open_orders(rec).iter().any(|o| !o.t("presend")))
+        })
     }
 
-    /// Why a US stock order of ``usd`` may not go out beside those of the windows starting with its own ("" when it may):
-    /// RULE_STOCK_MOST_USD, what a start's US stock windows may cost together.
+    /// Why a US stock order of ``usd`` (0: one on its record already) may not go out beside those of the windows starting with its
+    /// own ("" when it may): RULE_STOCK_MOST_USD, what a start's US stock windows may cost together — by the real records of every
+    /// US stock there is, not by the windows followed now: one taken out of RULE_STOCK_SYMBOLS once its order is out has spent
+    /// its part all the same.
     pub fn stock_over(&self, start: i64, usd: f64) -> String {
         let most = self.settings.stock.most_usd;
         if most <= 0.0 {
             return String::new();
         }
-        let recs = self.track.iter().filter(|(_, w)| {
-            w.try_borrow().map_or_else(|_| false, |b| b.rule().stock() && b.start == start)
-        });
-        let out: f64 = recs.filter_map(|(slug, _)| self.recs.get(&rid(slug, "on"))).flat_map(crate::rules::orders).map(spent).sum();
+        let recs = crate::rules::RULES.iter().filter(|r| r.stock());
+        let recs = recs.filter_map(|r| self.recs.get(&rid(&crate::rules::track_key(r, start), "on")));
+        let out: f64 = recs.flat_map(crate::rules::orders).map(spent).sum();
         if out + usd <= most + 0.005 {
             return String::new();
+        }
+        if usd == 0.0 {
+            return format!(
+                "算上这张单，同一时刻开场的美股要花 ${}，超过合计上限 ${}（RULE_STOCK_MOST_USD），这一场不买",
+                comma(out, 2),
+                g(most)
+            );
         }
         format!(
             "同一时刻开场的美股已经买了 ${}，再买 ${} 会超过合计上限 ${}（RULE_STOCK_MOST_USD），这一场不买",
@@ -1138,7 +1226,9 @@ pub async fn place(
         let mut held_t = me.borrow_mut();
         let t = &mut *held_t;
         if t.settings != settings {
-            w.borrow_mut().word = "设置刚改过：这张单不下了，下一轮按新设置重新看".into();
+            let mut b = w.borrow_mut();
+            b.word = "设置刚改过：这张单不下了，下一轮按新设置重新看".into();
+            look_again(&mut b);
             return Ok(());
         }
         let now = t.now();
@@ -1476,7 +1566,13 @@ pub async fn send_order(
             b.held_back = 0;
             b.look_ms = t.now() + REJECT_PAUSE_MS;
         } else {
-            b.look_ms = 0;
+            look_again(&mut b);
+            if std::mem::take(&mut b.again) {
+                // (a US stock window: nothing else looks at it again within its last seconds)
+                drop(b);
+                drop(t);
+                spawn(super::flow::look_now(me.clone(), slug.clone(), w.clone()));
+            }
         }
     } else {
         b.held_back = 0;

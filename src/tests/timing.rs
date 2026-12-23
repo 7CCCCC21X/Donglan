@@ -283,7 +283,9 @@ fn stock_up(r: &Rig, sym: &str) {
     {
         let mut b = w.borrow_mut();
         b.chosen = "up";
-        let st = json!({"d": 9.9, "s": 11.9, "side": "up", "why": "", "s_asked": true});
+        // (what the reads leave: by either judge Up — a gap of 9 basis points, over half its usual move of 16; D 9.9, S 11.9)
+        let st = json!({"d": 9.9, "mean": 2.0, "close": 100.09, "vol": 16.0, "p8": 100.11, "p8_age": 500, "m": 2.0, "s": 11.9,
+                        "i8": 100.0, "i8_age": 400, "gap": 9.0, "side": "up", "why": "", "s_asked": true});
         b.stock = st.as_object().cloned();
     }
     r.me.borrow_mut().stock_record(&stock_key(sym), &w.borrow());

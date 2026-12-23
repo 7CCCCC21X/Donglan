@@ -847,7 +847,10 @@ fn plan(config: &Config, days: i64) -> i32 {
             None if rules::live_rule(s, rule) => format!("≤{price}¢"),
             None => "盘前不买".into(),
         };
-        if live != 0 {
+        if rule.opening() {
+            let least = util::g(s.opening.bps);
+            state = format!("开场后 60 秒内 ≤{live}¢，开场时溢价 ≥{least} 基点才买{}", if s.paper_rule(rule.key) { "，只记录" } else { "" });
+        } else if live != 0 {
             state += &format!("，盘中 ≤{live}¢");
         }
         if !rules::live_rule(s, rule) && live == 0 {

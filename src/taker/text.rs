@@ -330,11 +330,11 @@ impl Taker {
     }
 
     /// When a rule next begins to buy, its name, its window's start: at the makers' moment (RULE_LEAD_MINUTES; without one the
-    /// start itself stands for it: the book is watched all along), in its own seconds before the start, or in the course. The
-    /// US stocks' — one every quarter hour — only where nothing else is ahead.
+    /// start itself stands for it: the book is watched all along), in its own seconds before the start, or in the course. A
+    /// rule that records only beside real ones, and the US stocks' — one every quarter hour —, only where nothing else is ahead.
     pub fn next_buy(&self, now: i64) -> Option<(i64, &'static str, i64)> {
         let s = &self.settings;
-        let mut next: Option<(bool, i64, i64, &'static str)> = None;
+        let mut next: Option<(u8, i64, i64, &'static str)> = None;
         for w in self.track.values() {
             let Ok(b) = w.try_borrow() else { continue };
             let (rule, start) = (b.rule(), b.start);
@@ -348,15 +348,22 @@ impl Taker {
                 Some(self.moment(&b)).filter(|at| *at != 0).unwrap_or(start)
             };
             let ahead = Some(before).filter(|at| *at > now && s.price_at(rule.key, start) > 0);
-            let course = Some(start + LIVE_START_MS).filter(|at| *at > now && self.live_cents(rule) > 0);
+            let course = Some(super::flow::course_of(rule, start).0).filter(|at| *at > now && self.live_cents(rule) > 0);
             for at in ahead.into_iter().chain(course) {
-                let one = (rule.stock(), at, start, rule.name);
+                let after = if rule.stock() { 2 } else { u8::from(self.mode_of(rule) != s.mode) };
+                let one = (after, at, start, rule.name);
                 if next.is_none_or(|best| one < best) {
                     next = Some(one);
                 }
             }
         }
         next.map(|(_, at, start, name)| (at, name, start))
+    }
+
+    /// next_buy()'s rule, said to record only when it does beside real ones.
+    fn next_name(&self, name: &str) -> String {
+        let paper = RULES.iter().find(|r| r.name == name).is_some_and(|r| self.mode_of(r) != self.settings.mode);
+        format!("{name}{}", if paper { "（只记录）" } else { "" })
     }
 
     /// The status's first lines, for a phone's first screen: whether it buys now, and when it next will; the day's money, and
@@ -374,8 +381,10 @@ impl Taker {
             return vec![buys];
         }
         match self.next_buy(now) {
-            Some((at, name, start)) if at == start => buys += &format!("｜下一场 {}：{name}", bj(start, true)),
-            Some((at, name, start)) => buys += &format!("｜下一次出手 {}：{name}（{} 开场）", bj(at, true), bj(start, false)),
+            Some((at, name, start)) if at == start => buys += &format!("｜下一场 {}：{}", bj(start, true), self.next_name(name)),
+            Some((at, name, start)) => {
+                buys += &format!("｜下一次出手 {}：{}（{} 开场）", bj(at, true), self.next_name(name), bj(start, false));
+            }
             None if self.planned_ms != 0 => buys += "｜接下来一天没有要做的场次",
             None => {}
         }
@@ -444,7 +453,8 @@ impl Taker {
         let now = self.now();
         let s = &self.settings;
         let recs = &self.recs;
-        let in_course = RULES.iter().any(|r| self.live_cents(r) > 0);
+        // (an opening rule buys in the first minute alone: its own line says so)
+        let in_course = RULES.iter().any(|r| !r.opening() && self.live_cents(r) > 0);
         let today = day_of(now);
         let mut head = format!(
             "规则吃单 {}（独立服务）：{}（RULE_TAKER={}{}）｜{}，盘口一有就买，到开场前 {} 秒",
@@ -462,10 +472,11 @@ impl Taker {
                 LIVE_STOP_MS / 1000
             );
         }
-        let by_index = RULES.iter().any(|r| (r.follow || r.momentum) && crate::rules::live_rule(s, r));
+        let by_index = |r: &Rule| (r.follow || r.momentum) && crate::rules::live_rule(s, r) || r.opening() && self.live_cents(r) > 0;
+        let by_index = RULES.iter().any(by_index);
         if s.index_hold_s > 0.0 && (in_course || by_index) {
             head += &format!(
-                "；按币安行情下单的（原油按价差、黄金盘中、跌后买跌）同一个判断要连续 {} 秒才下单（RULE_INDEX_HOLD_S）",
+                "；按币安行情下单的（原油按价差、黄金盘中、跌后买跌、开场溢价）同一个判断要连续 {} 秒才下单（RULE_INDEX_HOLD_S）",
                 g(s.index_hold_s)
             );
         }
@@ -587,7 +598,8 @@ impl Taker {
                 // (the dearest window's: 黄金休市 4 档's may have their own, one of them at least bought before its start)
                 let (cents, during) = (s.top_price(rule.key), self.live_cents(rule));
                 if cents <= 0 && during <= 0 {
-                    lines.push(format!("· {}：不做（价格设为 0）", rule.name));
+                    let why = if rule.opening() { "RULE_GOLD_START=off" } else { "价格设为 0" };
+                    lines.push(format!("· {}：不做（{why}）", rule.name));
                     continue;
                 }
                 let nxt = self.track.values().filter(|w| w.borrow().rule == rule.key).min_by_key(|w| w.borrow().start);
@@ -610,6 +622,26 @@ impl Taker {
                             "盘前不买".into()
                         }
                     )
+                } else if rule.opening() {
+                    let o = &s.opening;
+                    let mut line = format!(
+                        "· {} 买{} ≤{during}¢{}：开场那一刻币安溢价（标记价比指数高多少）≥{} 基点，才在开场后 {} 秒内买",
+                        rule.name,
+                        rule.word(),
+                        if self.mode_of(rule) == "paper" && s.mode == "on" { "（只记录）" } else { "" },
+                        g(o.bps),
+                        OPENING_UNTIL_MS / 1000
+                    );
+                    if o.shares > 0 {
+                        line += &format!("｜每场最多 {} 份", o.shares);
+                    }
+                    let since = now - 30 * DAY_MS;
+                    let seen = crate::rules::opening_stats(recs, rule, self.mode_of(rule), since, o.bps, during);
+                    let seen = crate::rules::opening_text(&seen, rule.word(), o.bps, during);
+                    if !seen.is_empty() {
+                        line += &format!("｜近 30 天{seen}");
+                    }
+                    line
                 } else {
                     let each = if rule.key == "gold_shut" { crate::rules::shut_each_text(s, now) } else { None };
                     format!(
@@ -628,7 +660,7 @@ impl Taker {
                         }
                     )
                 };
-                if during > 0 {
+                if during > 0 && !rule.opening() {
                     let note = if rule.market == "gold" && s.gold_live.by_premium() {
                         format!(
                             "按币安价差：已走的加上价差还会拉的，预期领先 ≥{} 基点才买，中性 {} 基点",
@@ -873,7 +905,7 @@ impl Taker {
             // (for the deployment's commands: whether a restart now would come in the way of a race, and when it would not)
             "busy_in_s": self.busy_in(now).map(|ms| ms / 1000),
             "quiet_at": self.quiet_from(now, RESTART_QUIET_MS).map(|at| bj(at, true)),
-            "next_buy": self.next_buy(now).map(|(at, name, _)| format!("{} {name}", bj(at, true))),
+            "next_buy": self.next_buy(now).map(|(at, name, _)| format!("{} {}", bj(at, true), self.next_name(name))),
         })
     }
 }

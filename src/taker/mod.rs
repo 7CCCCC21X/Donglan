@@ -85,6 +85,14 @@ pub const PREOPEN_RETRY_MS: i64 = 30_000;
 pub const PREOPEN_LOW_BPS: f64 = crate::rules::PREOPEN_LOW_BPS;
 pub const PREOPEN_KEPT: usize = 90;
 
+/// 黄金休市开场溢价 (Rule::opening): the last ms after the start its orders go out …
+pub const OPENING_UNTIL_MS: i64 = 60_000;
+/// … how long before the start it begins to look at Binance's samples, over RULE_INDEX_HOLD_S (its run of them may begin
+/// before the start) …
+pub const OPENING_AHEAD_MS: i64 = 5_000;
+/// … the oldest a sample may be at the start to stand for the premium there, and how long after the start one is waited for.
+pub const OPENING_OLD_MS: i64 = 2_500;
+pub const OPENING_LATE_MS: i64 = 10_000;
 /// 黄金休市跌后买跌 (a momentum rule): its seconds around the start — from HEDGE_FROM_MS before it (to STOP_MS before it), and
 /// its first HEDGE_UNTIL_MS (from LIVE_START_MS).
 pub const HEDGE_FROM_MS: i64 = 60_000;
@@ -234,13 +242,14 @@ pub const ALLOWANCE_LONG_MS: i64 = 3_600_000;
 /// REJECT_PAUSE_MS on: nothing wrong with the window — settings changed under the order, the course's guard, the order's
 /// signed expiry come too near on its way (signed again at the next look), the taker busy at that instant.
 /// (Known by the words they begin with: each said by these names alone.)
-pub const RECHECKED: [&str; 6] = [SETTINGS_MOVED, BY_COURSE, BY_PREMIUM, BY_QUARTER, EXPIRY_NEAR, STATE_BUSY];
+pub const RECHECKED: [&str; 7] = [SETTINGS_MOVED, BY_COURSE, BY_PREMIUM, BY_QUARTER, BY_SIGNAL, EXPIRY_NEAR, STATE_BUSY];
 pub const SETTINGS_MOVED: &str = "规则吃单的设置刚改过，这张单不发了（下一轮按新设置重新判断）";
 pub const EXPIRY_NEAR: &str = "距订单签的到期时间不足 2 分钟（Predict 不收这样的单）：这张不发了，下一轮重新签";
 pub const STATE_BUSY: &str = "内部状态正忙，这张单不发了（下一轮重新判断）";
 pub const BY_COURSE: &str = "盘中：";
 pub const BY_PREMIUM: &str = "按价差：";
 pub const BY_QUARTER: &str = "上一个 15 分钟：";
+pub const BY_SIGNAL: &str = "美股信号：";
 pub const HELD_BACK_MAX: i64 = 3;
 pub const CONFLICT_GRACE_MS: i64 = 90_000;
 pub const CONFLICT_MISSES: i64 = 6;
@@ -352,8 +361,8 @@ pub struct Win {
     pub chosen: &'static str,
     /// that look's premium (the mark price over the index) and the lead it expects on the side chosen, basis points: on the order
     pub lean: Option<(f64, f64)>,
-    /// RULE_INDEX_HOLD_S: the go its looks have said without a break ("": none — a follow rule's side, or the rule's own side
-    /// for a judge's or the hedge's yes), since when, and the last look that said it (flow::hold_left)
+    /// RULE_INDEX_HOLD_S: the go Binance's samples have said without a break ("": none — a follow rule's side, or the rule's own
+    /// side for a judge's or the hedge's yes), the first sample's own time and the last's (flow::hold_left)
     pub streak: &'static str,
     pub streak_from: i64,
     pub streak_seen: i64,
@@ -924,7 +933,7 @@ impl Taker {
 
     /// mode_of() the rule of window key ``slug`` (rules::rule_for_key, kept); the service's for a key of none.
     pub fn mode_for(&self, slug: &str) -> &str {
-        if (self.settings.paper_rules.is_empty() && self.settings.stock.mode != "paper") || self.settings.mode != "on" {
+        if self.settings.one_mode() || self.settings.mode != "on" {
             return &self.settings.mode;
         }
         let known = self.key_rules.borrow().get(slug).copied();
@@ -1123,8 +1132,8 @@ impl Taker {
 
     pub fn index_market(&mut self, slug: &str, w: &Win) {
         if let Some(mid) = w.mid() {
-            // (a momentum rule's window leaves the market to the other rule's window when one follows it)
-            if w.rule().momentum {
+            // (a momentum rule's window, an opening rule's: it leaves the market to the market's own rule when one follows it)
+            if !w.rule().suffix().is_empty() {
                 self.by_market.entry(mid).or_insert_with(|| slug.to_string());
             } else {
                 self.by_market.insert(mid, slug.to_string());
@@ -1159,9 +1168,9 @@ impl Taker {
     pub fn record_window(&self, slug: &str, w: &Win) {
         let (Some(recorder), Some(mid)) = (&self.recorder, w.mid()) else { return };
         let rule = w.rule();
-        if rule.momentum || rule.stock() {
-            // (a momentum rule's market's books are the other rule's window's recording: one market, one recording; a US stock
-            // window's are not recorded: a thousand of them a day)
+        if !rule.suffix().is_empty() || rule.stock() {
+            // (a momentum rule's market's books, an opening rule's, are the other rule's window's recording: one market, one
+            // recording; a US stock window's are not recorded: a thousand of them a day)
             return;
         }
         let mut head = serde_json::Map::new();
@@ -1477,7 +1486,10 @@ impl Taker {
         if let Some(rule) = rule_of(&rec.s("rule")) {
             if rule.follow {
                 // (the premium still says the record's side, by the threshold: before the start as in the course)
-                let why = self.follow_guard(slug, &rec.s("side"), now);
+                let mut why = self.follow_guard(slug, &rec.s("side"), now);
+                if why.is_empty() {
+                    why = self.hold_guard(slug, &rec.s("side"));
+                }
                 if !why.is_empty() {
                     return format!("{BY_PREMIUM}{why}");
                 }
@@ -1488,11 +1500,22 @@ impl Taker {
                     Some(Err(_)) => STATE_BUSY.into(),
                     None => "这一场不在跟踪".into(),
                 };
+                // (its quarter closed by the start: a result, no sample to hold — flow::hold_left)
+                let why = if why.is_empty() && !order.t("live") { self.hold_guard(slug, rule.side) } else { why };
                 if !why.is_empty() {
                     return format!("{BY_QUARTER}{why}");
                 }
+            } else if rule.stock() {
+                // (its signal's side by the settings in force, the start's cost with it within RULE_STOCK_MOST_USD)
+                let why = self.stock_guard(slug, &rec.s("side"), rec.i("start_ms"));
+                if !why.is_empty() {
+                    return format!("{BY_SIGNAL}{why}");
+                }
             } else if order.t("live") {
-                let why = self.live_guard(slug, rule, now);
+                let mut why = self.live_guard(slug, rule, now);
+                if why.is_empty() {
+                    why = self.hold_guard(slug, rule.side);
+                }
                 if !why.is_empty() {
                     return format!("{BY_COURSE}{why}");
                 }
@@ -1541,7 +1564,13 @@ pub fn install(taker: Taker) -> Me {
         let w = weak.clone();
         *index.on_change.borrow_mut() = Some(Rc::new(move |symbol: &str, at: i64| {
             if let Some(me) = w.upgrade() {
-                flow::on_index(&me, symbol, at);
+                flow::on_index(&me, symbol, at, true);
+            }
+        }));
+        let w = weak.clone();
+        *index.on_same.borrow_mut() = Some(Rc::new(move |symbol: &str, at: i64| {
+            if let Some(me) = w.upgrade() {
+                flow::on_index(&me, symbol, at, false);
             }
         }));
         let w = weak.clone();
