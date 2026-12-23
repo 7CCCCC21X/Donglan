@@ -248,12 +248,21 @@ fn stock_mid(sym: &str) -> String {
 /// The windows of ``symbols`` starting together, three minutes before their start, each market found and open, real orders on;
 /// ``pairs`` over that.
 async fn stock_batch(symbols: &[&str], pairs: &[(&str, &str)]) -> Rig {
+    stock_batch_on(symbols, pairs, false).await
+}
+
+/// stock_batch(), its markets on Predict's second protocol (``second``) or on the first.
+async fn stock_batch_on(symbols: &[&str], pairs: &[(&str, &str)], second: bool) -> Rig {
     let list = symbols.join(",");
     let mut all = vec![("RULE_GOLD", "off"), ("RULE_OIL", "off"), ("RULE_STOCK", "on"), ("RULE_STOCK_SYMBOLS", list.as_str())];
     all.extend_from_slice(pairs);
     let r = rig(start() - 3 * 60_000, &all);
     for sym in symbols {
-        r.api.list(&stock_mid(sym), &stock_key(sym), "OPEN");
+        if second {
+            r.api.list_second(&stock_mid(sym), &stock_key(sym), "OPEN");
+        } else {
+            r.api.list(&stock_mid(sym), &stock_key(sym), "OPEN");
+        }
     }
     {
         let mut t = r.me.borrow_mut();
@@ -422,6 +431,137 @@ fn a_batch_of_stocks_costs_no_more_together_than_it_may() {
         assert_eq!(r.created().len(), 3);
         let bad = crate::config::RuleSettings::parse(&env_of(&[("RULE_STOCK_MOST_USD", "-1")]), None).unwrap_err();
         assert!(bad.contains("RULE_STOCK_MOST_USD"), "{bad}");
+    });
+}
+
+/// On Predict's second protocol the fee comes on top: a window of $13.25 may take $13.515 — of the start's cap, and of the money.
+#[test]
+fn a_batch_of_stocks_there_counts_the_fee_on_top() {
+    let batch = |pairs: &'static [(&'static str, &'static str)], usd: u128| async move {
+        let r = stock_batch_on(&["AVGO", "NVDA"], pairs, true).await;
+        r.me.borrow_mut().usdt = Some(usd * WEI / 100);
+        for sym in ["AVGO", "NVDA"] {
+            stock_up(&r, sym);
+            r.push(&stock_mid(sym), next_book(&[("0.52", "40")], &[]));
+        }
+        r.clock.set(start() - 6_640);
+        stock_steps(&r).await;
+        let said: Vec<String> = ["AVGO", "NVDA"].iter().map(|s| stock_said(&r, s)).filter(|s| !s.is_empty()).collect();
+        (r.created().len(), said)
+    };
+    run(async move {
+        let (sent, said) = batch(&[("RULE_STOCK_MOST_USD", "27")], 100_000).await;
+        assert_eq!((sent, said.len()), (1, 1), "{said:?}");
+        assert!(said[0].starts_with("同一时刻开场的美股已经买了 $13.5") && said[0].contains("合计上限 $27（"), "{said:?}");
+        assert_eq!(batch(&[("RULE_STOCK_MOST_USD", "27.03")], 100_000).await, (2, vec![]));
+        // $26.90 at hand, for the day, or to lose in it: enough for two of $13.25, not with their fee — the second not a part of
+        // its own
+        for pairs in [&[][..], &[("RULE_MAX_DAY_USD", "26.9")], &[("RULE_MAX_DAILY_LOSS_USD", "26.9")]] {
+            let (sent, said) = batch(pairs, if pairs.is_empty() { 2_690 } else { 100_000 }).await;
+            assert_eq!((sent, said), (1, vec!["余额或额度只够 24 份，不够 25 份整笔，这一场不买".to_string()]), "{pairs:?}");
+        }
+        // the first of them bought and over: what it cost is its price and the fee, $13.37 — with $13.52 more, $26.89
+        let r = stock_batch_on(&["AVGO", "NVDA"], &[("RULE_STOCK_MOST_USD", "26.8")], true).await;
+        stock_up(&r, "AVGO");
+        {
+            let mut t = r.me.borrow_mut();
+            let order = json!({"protocol": "PREDICT", "hash": "0xa", "state": "final", "shares": 25.0, "limit": 0.53, "filled": 25.0,
+                               "avg": 0.53, "at": start() - 6_000});
+            t.recs.get_mut(&rid(&stock_key("AVGO"), "on")).unwrap().insert("orders".into(), json!([order]));
+        }
+        let over = r.me.borrow().stock_over(start(), 13.515);
+        assert!(over.starts_with("同一时刻开场的美股已经买了 $13.37，再买 $13.52"), "{over}");
+    });
+}
+
+fn avgo_at(start: i64) -> String {
+    format!("avgo-updown-15m-{}", start / 1000)
+}
+
+/// A US stock window is followed for minutes, a batch every quarter hour. Its exchange not approved: told once — not over, and
+/// told anew, with every batch —, asked again between the batches, and over once it is approved.
+#[test]
+fn the_new_exchange_not_approved_is_one_alarm_over_all_the_batches_of_stocks() {
+    run(async {
+        let r = stock_batch_on(&["AVGO"], &[], true).await;
+        r.api.allowed_by.borrow_mut().insert(PREDICT_EXCHANGE, 0);
+        let tg = listening(&r);
+        // (each quarter hour's window listed; the plan every minute, the watch every ten seconds, as the service does them)
+        let start = start();
+        for quarter in 1..=6 {
+            r.api.list_second(&format!("8800{quarter}"), &avgo_at(start + quarter * 15 * 60_000), "OPEN");
+        }
+        let until = |minute: i64| {
+            let (r, tg) = (&r, &tg);
+            async move {
+                let mut said = vec![];
+                while r.clock.get() < start + minute * 60_000 {
+                    r.advance(10_000);
+                    flow::turn(&r.me).await;
+                    let task = r.me.borrow_mut().allowance_task.take();
+                    if let Some(task) = task {
+                        task.await.unwrap();
+                    }
+                    said.extend(taken(tg).into_iter().map(|(text, _)| text).filter(|text| text.contains("授权")));
+                }
+                said
+            }
+        };
+        let followed = || r.me.borrow().track.len();
+        let said = until(3).await; // (its window begun: followed no more)
+        assert_eq!((said.len(), followed()), (1, 0), "{said:?}");
+        assert!(said[0].starts_with("🚨 规则吃单：Predict 新协议的交易所还没授权") && said[0].contains("（1 场，最早"), "{said:?}");
+        let short = r.me.borrow().approval_texts();
+        assert!(short.len() == 1 && short[0].1.contains("（最近一场 "), "{short:?}");
+        assert_eq!(until(63).await, Vec::<String>::new(), "four batches on: said already");
+        // approved between two batches: read within the minute, and its end told as what it is
+        r.api.allowed_by.borrow_mut().insert(PREDICT_EXCHANGE, u128::MAX);
+        assert_eq!(followed(), 0);
+        let said = until(67).await;
+        assert!(said.len() == 1 && said[0].starts_with("✅ 规则吃单：新协议授权恢复了（坏了 1 小时"), "{said:?}");
+        assert!(r.me.borrow().approval_texts().is_empty());
+    });
+    // the rule only recording from now on: nothing needs the approval — over, and not said to be there
+    run(async {
+        let r = stock_batch_on(&["AVGO"], &[], true).await;
+        r.me.borrow_mut().allowance.insert(PREDICT_EXCHANGE.into(), (r.clock.get(), 0));
+        let tg = listening(&r);
+        let watch = |steps: usize| {
+            for _ in 0..steps {
+                r.advance(10_000);
+                r.me.borrow_mut().watch_troubles(r.clock.get());
+            }
+            taken(&tg).into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        assert_eq!(watch(8).len(), 1);
+        r.me.borrow_mut().settings.stock.mode = "paper".into();
+        let said = watch(8);
+        assert!(said.len() == 1 && said[0] == "ℹ️ 规则吃单：新协议授权还没做，但现在没有真实单要用到它，先不提醒了", "{said:?}");
+        assert!(r.me.borrow().needs().is_empty() && r.me.borrow().needed.is_empty());
+    });
+}
+
+/// The same of windows on a protocol unknown here: one alarm for all the batches, and its end not called a recovery.
+#[test]
+fn stocks_on_a_protocol_unknown_are_one_alarm_too() {
+    run(async {
+        let pairs = [("RULE_GOLD", "off"), ("RULE_OIL", "off"), ("RULE_STOCK", "on"), ("RULE_STOCK_SYMBOLS", "AVGO")];
+        let r = rig(start() - 5 * 60_000, &pairs);
+        for quarter in 0..4 {
+            let slug = avgo_at(start() + quarter * 15 * 60_000);
+            r.api.list(&format!("8800{quarter}"), &slug, "OPEN");
+            r.api.protocols.borrow_mut().insert(slug, "PREDICT_V3".into());
+        }
+        let tg = listening(&r);
+        let mut said = vec![];
+        while r.clock.get() < start() + 75 * 60_000 {
+            r.advance(10_000);
+            flow::turn(&r.me).await;
+            said.extend(taken(&tg).into_iter().map(|(text, _)| text).filter(|text| text.contains("协议")));
+        }
+        // (told again after half an hour, as any lasting failure with windows near)
+        assert!(said.len() == 3 && said[0].starts_with("🚨") && said[1].starts_with("🚨"), "{said:?}");
+        assert!(said[2].starts_with("ℹ️ 规则吃单：现在盯着的场次里没有那种协议的市场了（持续了 "), "{said:?}");
     });
 }
 

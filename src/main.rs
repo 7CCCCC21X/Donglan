@@ -791,13 +791,16 @@ async fn check(config: Config, probe_order: bool) -> i32 {
         (Ok(u), Ok(b)) => println!("余额：USDT {}｜签名钱包 BNB {:.4}", util::comma(wallet::from_wei(u), 2), wallet::from_wei(b)),
         (Err(e), _) | (_, Err(e)) => println!("⚠️ 余额没读到：{}", clean_error(&e)),
     }
-    // (all four: which one a market settles on is its isNegRisk × isYieldBearing; the service's /check names the ones in use)
+    // (all of them: which one a market settles on is its protocol, its isNegRisk × isYieldBearing; the service's /check names the
+    // ones in use)
     for key in wallet::EXCHANGES {
         match chain.allowance(key).await {
             Ok(a) => println!(
                 "授权 {key}：{}",
                 if a >= 100_000_000_000_000_000_000 {
                     "✅ 已授权"
+                } else if key == wallet::PREDICT_EXCHANGE {
+                    "ℹ️ 没有授权（Predict 新协议的市场才用到：换过去以后，在网站上用这个账户买一次最小的单）"
                 } else {
                     "❌ 没有授权（在 Predict 网站用这个账户交易一次）"
                 }
@@ -807,7 +810,7 @@ async fn check(config: Config, probe_order: bool) -> i32 {
     }
     if probe_order && api.usable() {
         // an empty order: Predict refuses it as invalid (400) — unless this region may not trade at all (403). Never placed
-        match api.authed("POST", "/orders", Some(Rc::new(br#"{"data":{}}"#.to_vec())), predict::API_TIMEOUT, true, None).await {
+        match api.probe_orders(wallet::Protocol::Legacy).await {
             Ok(_) => println!("⚠️ 下单接口对空订单没有报错（意外），请人工核对"),
             Err(e) => match taker::control::order_probe(&e) {
                 (taker::control::Probe::Usable, text) => println!("✅ {text}"),

@@ -10,6 +10,7 @@ use crate::cards::{CL, STOCKS, WindowCard, XAU};
 use crate::clock::{et_parts, market_shuts};
 use crate::config::RuleSettings;
 use crate::util::{DUST, Obj, Py, bj, bj_clock, g, jf, jopt_f, jopt_i, median, round_to};
+use crate::wallet::Protocol;
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -678,6 +679,49 @@ pub fn order_bps(o: &Obj) -> i64 {
     if o.none("fee_bps") { 200 } else { o.get("fee_bps").map(crate::util::as_i64).unwrap_or(200) }
 }
 
+/// The protocol an order was placed on: its record names Predict's second one (protocol_onto); none named is the first.
+pub fn order_protocol(o: &Obj) -> Protocol {
+    if o.sv("protocol") == Protocol::Predict.name() { Protocol::Predict } else { Protocol::Legacy }
+}
+
+/// What an order's record keeps of its market's protocol, for everything read or asked of it later: nothing on the first one;
+/// on the second its name and its fee's curve.
+pub fn protocol_onto(o: &mut Obj, info: &crate::predict::MarketInfo) {
+    if info.protocol == Protocol::Predict {
+        o.insert("protocol".into(), json!(info.protocol.name()));
+        o.insert("fee_exp".into(), json!(info.fee_exp));
+    }
+}
+
+/// Predict's fee on a share bought at ``price`` on its second protocol, in USDT on top of the price: rate × (p(1 − p))^exponent.
+pub fn fee_on_top(price: f64, bps: i64, exponent: i64) -> f64 {
+    if price > 0.0 && price < 1.0 { bps as f64 / 10_000.0 * (price * (1.0 - price)).powi(exponent.clamp(1, 10) as i32) } else { 0.0 }
+}
+
+/// Predict's fee on an order's fills taken in USDT, on top of their price: the second protocol's — as its match events state it
+/// once they account for every fill (``avg_stated``); until then the rate's, at the order's price. The first takes a buy's in
+/// shares (order_net): none here.
+pub fn order_fee(o: &Obj) -> f64 {
+    if order_protocol(o) == Protocol::Legacy {
+        return 0.0;
+    }
+    if o.is_true("avg_stated") && !o.none("fee_usdt") {
+        return o.f("fee_usdt");
+    }
+    o.f("filled") * fee_on_top(order_avg(o), order_bps(o), if o.none("fee_exp") { 1 } else { o.i("fee_exp") })
+}
+
+/// What an order's fills cost in USDT: its shares at its average price (its limit while Predict states none), and the fee taken
+/// on top of it.
+pub fn order_cost(o: &Obj) -> f64 {
+    o.f("filled") * order_avg(o) + order_fee(o)
+}
+
+/// The most ``shares`` of an order may cost in USDT: at its limit, and with the fee on top at its most (predict::most_of).
+pub fn order_most(o: &Obj, shares: f64) -> f64 {
+    shares * crate::predict::most_of(order_protocol(o), o.f("limit"), order_bps(o))
+}
+
 pub fn orders(rec: &Obj) -> impl Iterator<Item = &Obj> {
     rec.arr("orders").iter().filter_map(Value::as_object)
 }
@@ -686,15 +730,19 @@ pub fn filled(rec: &Obj) -> f64 {
     orders(rec).map(|o| o.f("filled")).sum()
 }
 
-/// What the fills cost in USDT: each order's shares at its average price (its limit while Predict states none).
+/// What the fills cost in USDT (order_cost).
 pub fn cost(rec: &Obj) -> f64 {
-    orders(rec).map(|o| o.f("filled") * order_avg(o)).sum()
+    orders(rec).map(order_cost).sum()
 }
 
 /// The shares the account holds of an order's fills: those bought less the fee Predict takes in shares — the fee its match
-/// events state, once they account for every fill (``avg_stated``); until then the rate's, at the order's price.
+/// events state, once they account for every fill (``avg_stated``); until then the rate's, at the order's price. On the second
+/// protocol all of them: the fee there is USDT on top (order_fee).
 pub fn order_net(o: &Obj) -> f64 {
     let filled = o.f("filled");
+    if order_protocol(o) == Protocol::Predict {
+        return filled;
+    }
     if o.is_true("avg_stated") && !o.none("fee") {
         return (filled - o.f("fee")).max(0.0);
     }
@@ -734,7 +782,9 @@ pub fn untold(o: &Obj) -> f64 {
 /// What an order's record takes from its execution as Predict's match events state it (predict::order_execution): the
 /// average its fills really cost and the fee kept of them, once the events account for every share filled — true then.
 /// Events short of the fills: those they name at their price, the rest at the limit (never booked under what it cost),
-/// and false. A price above the limit is not a buy's: nothing taken, false.
+/// and false. A price above the limit is not a buy's: nothing taken, false. On the second protocol the average is the price
+/// alone, and the fee in USDT is kept apart (``fee_usdt``): every buy there has one, and an average with it in could pass the
+/// limit it was bought under.
 pub fn book_execution(o: &mut Obj, exec: &crate::predict::Execution) -> bool {
     let (filled, limit) = (o.f("filled"), o.f("limit"));
     let known = exec.shares;
@@ -746,12 +796,16 @@ pub fn book_execution(o: &mut Obj, exec: &crate::predict::Execution) -> bool {
         return false;
     }
     o.insert("exec_shares".into(), jf(round_to(known, 6)));
-    let paid = exec.value + exec.fee_usdt;
+    let on_top = order_protocol(o) == Protocol::Predict;
+    let paid = if on_top { exec.value } else { exec.value + exec.fee_usdt };
     if exec.unread == 0 && known >= filled - (DUST + 1e-9 * filled) {
         // (events for more than the order's record shows — it lags them, or names one twice: the part that is the record's)
         let part = if known > filled + (DUST + 1e-9 * filled) { filled / known } else { 1.0 };
         o.insert("avg".into(), jf(round_to(paid / known, 12)));
         o.insert("fee".into(), jf(round_to(exec.fee_shares * part, 12)));
+        if on_top {
+            o.insert("fee_usdt".into(), jf(round_to(exec.fee_usdt * part, 12)));
+        }
         o.insert("avg_stated".into(), json!(true));
         o.shift_remove("exec_error");
         return true;
@@ -785,7 +839,7 @@ pub fn claims(rec: &Obj) -> f64 {
     open_orders(rec).iter().map(|o| (o.f("shares") - o.f("filled")).max(0.0)).sum()
 }
 
-/// The real records' money not yet settled: fills unsettled at their cost, orders not final at their limit.
+/// The real records' money not yet settled: fills unsettled at their cost, orders not final at the most they may.
 pub fn open_cost<'a>(recs: impl IntoIterator<Item = &'a Obj>) -> f64 {
     let mut total = 0.0;
     for rec in recs {
@@ -793,7 +847,7 @@ pub fn open_cost<'a>(recs: impl IntoIterator<Item = &'a Obj>) -> f64 {
             continue;
         }
         for o in orders(rec) {
-            total += if is_final(o.state()) { o.f("filled") * order_avg(o) } else { o.f("shares") * o.f("limit") };
+            total += if is_final(o.state()) { order_cost(o) } else { order_most(o, o.f("shares")) };
         }
     }
     total
@@ -837,8 +891,8 @@ pub fn preopen_note(bps: f64) -> (&'static str, &'static str) {
 pub const FORM_WINDOWS: usize = 10;
 
 /// A rule's last ``n`` settled real windows that bought (the latest ends first): how many won, the average price paid, and
-/// the share that must win at that price for no loss (Predict's fee counted: rate × min(p, 1 − p) of a share, in shares) —
-/// {"n", "wins", "avg", "even", "below"}; None with fewer than ``n``.
+/// the share that must win for no loss — what they cost over the shares held of them, Predict's fee counted as it takes it (in
+/// shares, or in USDT on top) — {"n", "wins", "avg", "even", "below"}; None with fewer than ``n``.
 pub fn recent_form(recs: &Recs, rule: &str, n: usize) -> Option<Obj> {
     let mut done: Vec<&Obj> =
         recs.values().filter(|r| r.s("rule") == rule && r.s("mode") == "on" && !r.none("pnl") && filled(r) > DUST).collect();
@@ -848,10 +902,10 @@ pub fn recent_form(recs: &Recs, rule: &str, n: usize) -> Option<Obj> {
     done.sort_by_key(|r| -r.i("end_ms"));
     let last = &done[..n];
     let wins = last.iter().filter(|r| r.f("pnl") > DUST).count();
-    let (spent, shares): (f64, f64) = last.iter().map(|r| (cost(r), filled(r))).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-    let avg = if shares > 0.0 { spent / shares } else { 0.0 };
-    let bps = last.iter().flat_map(|r| orders(r)).map(order_bps).max().unwrap_or(200);
-    let even = if avg > 0.0 { avg / (1.0 - fee_share(avg, bps)) } else { 1.0 };
+    let sum = |of: &dyn Fn(&Obj) -> f64| last.iter().map(|r| of(r)).sum::<f64>();
+    let (shares, kept) = (sum(&filled), sum(&net));
+    let avg = if shares > 0.0 { sum(&|r| filled(r) * avg_price(r)) / shares } else { 0.0 };
+    let even = if kept > 0.0 { sum(&cost) / kept } else { 1.0 };
     let mut out = Obj::new();
     out.insert("n".into(), json!(n));
     out.insert("wins".into(), json!(wins));
@@ -1454,7 +1508,7 @@ pub fn follow_review(rec: &Obj) -> String {
 pub fn course_part(rec: &Obj) -> (f64, f64, Option<f64>) {
     let ords: Vec<&Obj> = orders(rec).filter(|o| o.t("live")).collect();
     let shares: f64 = ords.iter().map(|o| o.f("filled")).sum();
-    let spent: f64 = ords.iter().map(|o| o.f("filled") * order_avg(o)).sum();
+    let spent: f64 = ords.iter().map(|o| order_cost(o)).sum();
     let Some(pay) = pay_of(rec) else { return (shares, spent, None) };
     let kept: f64 = ords.iter().map(|o| order_net(o)).sum();
     (shares, spent, Some(kept * pay - spent))

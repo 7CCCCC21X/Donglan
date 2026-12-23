@@ -6,7 +6,7 @@ use crate::predict::Gate;
 use crate::predict::{order_fill, outcome_for_side, parse_market};
 use crate::rules::{RULES, live_rule, open_cost};
 use crate::util::{Res, bj, comma, fmt_amount, g, median, round_to};
-use crate::wallet::{build_order, limit_amounts, order_body, to_wei};
+use crate::wallet::{PREDICT_EXCHANGE, Protocol, build_order, limit_amounts, order_body, to_wei};
 
 pub const TEST_MAX_PRICE: &str = "0.02";
 pub const TEST_USD: f64 = 1.0;
@@ -429,10 +429,15 @@ pub async fn replay_chat(me: &Me, args: &str) -> String {
 /// (those neither the record nor the match events state one of).
 pub const PEER_PAGES: usize = 40;
 pub const PEER_RESULTS: usize = 20;
+/// The most windows whose market it reads to know the second protocol's fills by, and the day the first market was listed there
+/// (2026-12-17 00:00 UTC, ms).
+pub const PEER_MARKETS: usize = 60;
+pub const SECOND_PROTOCOL_MS: i64 = 1_797_465_600_000;
 
 /// /peers [昨天 | 12-22 | 天数]: what the accounts of RULE_PEERS bought in the gold and oil rules' windows — Predict's public
 /// match events, read with the service's own key — beside this account's own (peers::text). Reads alone, one page at a time and
-/// never in the race's seconds.
+/// never in the race's seconds. Each account on both protocols; the second's events name a market by its id alone, so the
+/// windows' own markets are read once for them.
 pub async fn peers_chat(me: &Me, args: &str) -> String {
     let (peers, api, now, lead_ms) = {
         let t = me.borrow();
@@ -454,33 +459,44 @@ pub async fn peers_chat(me: &Me, args: &str) -> String {
         crate::peers::rows(span.0, span.1).into_iter().filter(|r| r.start - lead_ms <= now).collect();
     let (after, before) = (span.0 - lead_ms - 10 * 60_000, (span.1 + 15 * 60_000).min(now + 60_000));
     let mut results = std::collections::HashMap::new();
+    let mut markets: Option<crate::peers::Markets> = None;
     let mut accounts = vec![];
     for (name, address) in &peers {
         let mut account = crate::peers::Account::new(name, address);
-        let mut cursor = String::new();
-        for page in 0.. {
-            if page == PEER_PAGES {
-                account.why = format!("他的成交太多，读了 {} 笔就停了", PEER_PAGES * 150);
-                break;
-            }
-            after_the_race(me).await;
-            match api.account_matches(address, after, before, &cursor).await {
-                Ok((events, next)) => {
-                    let oldest = account.add(&events, &mut results);
-                    if oldest > 0 {
-                        account.cut_ms = oldest;
-                    }
-                    cursor = next;
+        for protocol in [Protocol::Legacy, Protocol::Predict] {
+            // (the reading ended early: since when its events are whole)
+            let (mut cursor, mut cut) = (String::new(), 0);
+            for page in 0.. {
+                if page == PEER_PAGES {
+                    account.why = format!("他的成交太多，读了 {} 笔就停了", PEER_PAGES * 150);
+                    break;
                 }
-                Err(e) => {
-                    account.why = format!("读取失败：{}", e.msg);
+                after_the_race(me).await;
+                match api.account_matches(protocol, address, after, before, &cursor).await {
+                    Ok((mut events, next)) => {
+                        if protocol == Protocol::Predict && !events.is_empty() {
+                            if markets.is_none() {
+                                markets = Some(peer_markets(me, &api, &rows, &mut results).await);
+                            }
+                            account.unnamed += crate::peers::named(&mut events, markets.as_ref().unwrap_or(&Default::default()));
+                        }
+                        let oldest = account.add(&events, &mut results);
+                        if oldest > 0 {
+                            cut = oldest;
+                        }
+                        cursor = next;
+                    }
+                    Err(e) => {
+                        account.why = format!("读取失败：{}", e.msg);
+                        break;
+                    }
+                }
+                if cursor.is_empty() {
+                    cut = 0;
                     break;
                 }
             }
-            if cursor.is_empty() {
-                account.cut_ms = 0;
-                break;
-            }
+            account.cut_ms = account.cut_ms.max(cut);
         }
         accounts.push(account);
     }
@@ -488,7 +504,10 @@ pub async fn peers_chat(me: &Me, args: &str) -> String {
     let unknown: Vec<String> = {
         let t = me.borrow();
         let told = |slug: &str, mode: &str| t.recs.get(&rid(slug, mode)).is_some_and(|r| !r.s("result").is_empty());
-        let known = |r: &crate::peers::Row| results.contains_key(&r.slug) || told(&r.slug, "on") || told(&r.slug, "paper");
+        // (its market read a moment ago for its ids: no result there yet)
+        let read = |slug: &str| markets.as_ref().is_some_and(|m| m.values().any(|(of, _)| of == slug));
+        let known =
+            |r: &crate::peers::Row| results.contains_key(&r.slug) || told(&r.slug, "on") || told(&r.slug, "paper") || read(&r.slug);
         rows.iter()
             .filter(|r| r.start + 16 * 60_000 <= now && !known(r) && accounts.iter().any(|a| a.fills.contains_key(&r.slug)))
             .map(|r| r.slug.clone())
@@ -506,6 +525,27 @@ pub async fn peers_chat(me: &Me, args: &str) -> String {
     after_the_race(me).await;
     let t = me.borrow();
     crate::peers::text(&title, span, &rows, &t.recs, &accounts, &results, brief)
+}
+
+/// The windows' markets on the second protocol, each found by its category — the newest PEER_MARKETS windows, none from before
+/// there was one there —, and what those state of their results.
+async fn peer_markets(
+    me: &Me,
+    api: &Rc<PredictApi>,
+    rows: &[crate::peers::Row],
+    results: &mut HashMap<String, String>,
+) -> crate::peers::Markets {
+    let mut markets = Default::default();
+    for row in rows.iter().rev().filter(|r| r.start >= SECOND_PROTOCOL_MS).take(PEER_MARKETS) {
+        after_the_race(me).await;
+        if let Ok(Some(market)) = api.category_market(&row.slug).await {
+            crate::peers::note_market(&mut markets, &row.slug, &market);
+            if let Some(result) = crate::predict::window_result(&market) {
+                results.insert(row.slug.clone(), result.to_string());
+            }
+        }
+    }
+    markets
 }
 
 /// A comparison's mark, taken off however it ends.
@@ -740,6 +780,8 @@ pub async fn self_check(me: &Me) -> String {
                             .filter(|rule| live_rule(&s, rule))
                             .map(|rule| s.shares_for(rule) as f64 * s.top_price(rule.key) as f64 / 100.0)
                             .fold(0.0, f64::max);
+                        // (a window on the second protocol: Predict's fee comes on top)
+                        let need = need.max(t.needs().get(PREDICT_EXCHANGE).map(|o| o.usd).unwrap_or(0.0));
                         let usd = t.usd(None).unwrap_or(0.0);
                         let mut text = format!("余额：USDT {}（可用 {}）", comma(from_wei(usdt), 2), comma(usd, 2));
                         if let Some(bnb) = t.bnb {
@@ -753,18 +795,28 @@ pub async fn self_check(me: &Me) -> String {
                     }
                 }
             }
+            let used = exchanges_in_use(me);
             if chain.is_some() {
-                // the exchanges the markets followed now settle on (each market's isNegRisk × isYieldBearing, as an order
-                // checks it): each must have the USDT allowance, or its orders are refused the moment they are due; with no
-                // market followed yet, all four told (none of them failing the check)
-                let used = exchanges_in_use(me);
+                // the exchanges the markets followed now settle on (each market's protocol, isNegRisk × isYieldBearing, as an
+                // order checks it): each must have the USDT allowance, or its orders are refused the moment they are due; with
+                // no market followed yet, all told (none of them failing the check). The second protocol's always: a word
+                // ahead while no market followed is on it
+                let ahead = !used.is_empty() && !used.contains(PREDICT_EXCHANGE);
                 for key in crate::wallet::EXCHANGES {
-                    if !used.is_empty() && !used.contains(key) {
+                    let second = key == PREDICT_EXCHANGE;
+                    if !used.is_empty() && !used.contains(key) && !second {
                         continue;
                     }
                     let name = exchange_name(key);
                     match super::flow::read_allowance(me, key).await {
                         Ok((_, amount)) if amount >= 100_000_000_000_000_000_000 => r.ok(format!("授权：{name} USDT 额度已授权")),
+                        Ok(_) if second && ahead => r.lines.push(format!(
+                            "ℹ️ 授权：{name} 还没授权——现在用不到（跟踪的市场都还在旧协议上）；Predict 把它们换过去时会提前提醒"
+                        )),
+                        Err(_) if second && ahead => {}
+                        Ok(_) if second && used.contains(key) => {
+                            r.no(format!("授权：{}", super::look::approval_word(key)));
+                        }
                         Ok(_) if used.is_empty() => {
                             r.warn(format!("授权：{name} 没有 USDT 额度（现在没有跟踪的市场，用到它的市场才需要）"))
                         }
@@ -795,17 +847,34 @@ pub async fn self_check(me: &Me) -> String {
                 ));
             }
             if api.usable() {
-                let body = Rc::new(br#"{"data":{}}"#.to_vec());
-                match api.authed("POST", "/orders", Some(body), crate::predict::API_TIMEOUT, true, None).await {
-                    Ok(_) => r.warn("下单接口对空订单没有报错（意外），请用 /test 挂单测试确认"),
-                    Err(e) => match order_probe(&e) {
-                        (Probe::Usable, text) => r.ok(format!("{text}；要连签名一起验证用 /test")),
-                        (Probe::Refused, text) => r.no(text),
-                        (Probe::Unclear, text) => r.warn(text),
-                    },
+                // (each protocol the markets followed are on; none followed yet: the first)
+                let mut protocols = vec![];
+                if used.is_empty() || used.iter().any(|key| *key != PREDICT_EXCHANGE) {
+                    protocols.push(Protocol::Legacy);
+                }
+                if used.contains(PREDICT_EXCHANGE) {
+                    protocols.push(Protocol::Predict);
+                }
+                let mut open: Res<Vec<Obj>> = Ok(vec![]);
+                for protocol in protocols {
+                    let on = if protocol == Protocol::Predict { "新协议的" } else { "" };
+                    match api.probe_orders(protocol).await {
+                        Ok(_) => r.warn(format!("{on}下单接口对空订单没有报错（意外），请用 /test 挂单测试确认")),
+                        Err(e) => match order_probe(&e) {
+                            (Probe::Usable, text) => r.ok(format!("{on}{text}；要连签名一起验证用 /test")),
+                            (Probe::Refused, text) => r.no(format!("{on}{text}")),
+                            (Probe::Unclear, text) => r.warn(format!("{on}{text}")),
+                        },
+                    }
+                    if let Ok(rows) = &mut open {
+                        match api.orders_list(protocol, "OPEN").await {
+                            Ok(more) => rows.extend(more),
+                            Err(e) => open = Err(e),
+                        }
+                    }
                 }
                 // (what the account has on the book now, beside what is on the records: another program's, or one gone missing)
-                match api.orders_list("OPEN").await {
+                match open {
                     Ok(rows) => {
                         let (all, unknown) = (rows.len(), me.borrow().not_ours(&rows).len());
                         if unknown > 0 {
@@ -1214,8 +1283,7 @@ pub fn exchanges_in_use(me: &Me) -> std::collections::BTreeSet<&'static str> {
         .values()
         .filter_map(|w| {
             let w = w.borrow();
-            let info = parse_market(w.market.as_ref()?, fee);
-            Some(crate::wallet::exchange_key(info.neg_risk, info.yield_bearing))
+            Some(parse_market(w.market.as_ref()?, fee).exchange())
         })
         .collect()
 }
@@ -1226,6 +1294,7 @@ pub fn exchange_name(key: &str) -> &'static str {
         "NEG_RISK_CTF_EXCHANGE" => "多结果交易所",
         "YIELD_BEARING_CTF_EXCHANGE" => "收益型交易所",
         "YIELD_BEARING_NEG_RISK_CTF_EXCHANGE" => "收益型多结果交易所",
+        PREDICT_EXCHANGE => "新协议交易所",
         _ => "交易所",
     }
 }
@@ -1397,7 +1466,7 @@ async fn run_order_test(me: &Me) -> String {
     let btc = format!("btc-updown-15m-{}", (now - now % 900_000) / 1000);
     let mut tried: Vec<String> = vec![];
     match api.category_market(&btc).await {
-        Ok(Some(found)) if crate::predict::other_protocol(&found) => tried.push(format!("{btc}：{NEW_PROTOCOL}")),
+        Ok(Some(found)) if crate::predict::protocol_of(&found).is_none() => tried.push(format!("{btc}：{UNKNOWN_PROTOCOL}")),
         Ok(Some(found)) => markets.push((btc, found)),
         _ => {}
     }
@@ -1405,6 +1474,10 @@ async fn run_order_test(me: &Me) -> String {
         let mid = market.s("id");
         let mut market = market;
         match api.market(&mid, false).await {
+            Ok(details) if crate::predict::moved(&market, &details) => {
+                tried.push(format!("{slug}：Predict 刚把它换到了另一种协议上，重新找到以后再测"));
+                continue;
+            }
             Ok(details) => {
                 for (k, v) in details {
                     market.insert(k, v);
@@ -1448,10 +1521,19 @@ async fn run_order_test(me: &Me) -> String {
             tried.push(format!("{slug}：测试单的数量算不出来"));
             continue;
         };
+        if info.protocol == Protocol::Predict {
+            // (its exchange is approved for once, by hand: not yet, and the order would be refused for that alone)
+            let need = to_wei(info.most(TEST_USD + pf));
+            if super::flow::read_allowance(me, info.exchange()).await.is_ok_and(|(_, amount)| amount < need) {
+                tried.push(format!("{slug}：{}", super::look::approval_word(info.exchange())));
+                continue;
+            }
+        }
         let salt = (crate::wallet::keccak(format!("test|{now}|{}", info.market_id).as_bytes())[0] as u64) << 24
             | (now as u64 & 0xff_ffff);
         let order = build_order(
             &wallet,
+            info.exchange(),
             &outcome.token,
             amounts.maker,
             amounts.taker,
@@ -1459,7 +1541,7 @@ async fn run_order_test(me: &Me) -> String {
             now / 1000 + TEST_SECONDS,
             salt % crate::wallet::MAX_SALT,
         );
-        let (digest, signature) = match wallet.sign_order(&order, info.neg_risk, info.yield_bearing) {
+        let (digest, signature) = match wallet.sign_order(&order) {
             Ok(x) => x,
             Err(e) => return format!("❌ 签名失败：{e}"),
         };
@@ -1488,6 +1570,9 @@ async fn run_order_test(me: &Me) -> String {
             "at" => now, "slug" => slug.clone(), "market_id" => info.market_id.clone(), "price" => jf(pf), "shares" => jf(shares),
             "hash" => hash.clone(), "steps" => json!(lines.clone()),
         };
+        if info.protocol == Protocol::Predict {
+            record.insert("most".into(), jf(info.most(pf))); // (what a share may cost with Predict's fee on top)
+        }
         me.borrow_mut().keep_test(&test_key, &record);
         let began = mono();
         // (judged again right before its bytes leave, as a rule order is: the switch, the pause, the stop)
@@ -1498,7 +1583,7 @@ async fn run_order_test(me: &Me) -> String {
                 None => "服务正在停止，不再发单".into(),
             })
         };
-        let oid = match api.create_order(body, Some(gate)).await {
+        let oid = match api.create_order(info.protocol, body, Some(gate)).await {
             Ok(created) => {
                 lines.push(format!("1/4 下单成功：订单 #{}（往返 {:.0} ms）", created.order_id, (mono() - began) * 1000.0));
                 created.order_id
@@ -1527,7 +1612,7 @@ async fn run_order_test(me: &Me) -> String {
                         let pause = me.borrow().lookup_s;
                         crate::sync::sleep(pause).await;
                     }
-                    if let Ok(Some(row)) = api.order("", &digest).await {
+                    if let Ok(Some(row)) = api.order(info.protocol, "", &digest).await {
                         found = row.get("id").filter(|v| crate::util::truthy(v)).map(crate::util::py_str).unwrap_or_default();
                         if !found.is_empty() {
                             break;
@@ -1550,7 +1635,7 @@ async fn run_order_test(me: &Me) -> String {
         };
         let began = mono();
         let mut filled_seen = 0.0_f64; // (fills only grow: the most any step read is the order's)
-        match api.order(&oid, &digest).await {
+        match api.order(info.protocol, &oid, &digest).await {
             Ok(Some(row)) => {
                 let (got, status) = order_fill(&row, shares);
                 filled_seen = got;
@@ -1568,7 +1653,7 @@ async fn run_order_test(me: &Me) -> String {
         }
         let began = mono();
         let mut removed = false;
-        match api.remove_orders(std::slice::from_ref(&oid)).await {
+        match api.remove_orders(info.protocol, std::slice::from_ref(&oid)).await {
             Ok((gone, noop)) => {
                 removed = gone.contains(&oid) || noop.contains(&oid);
                 lines.push(if removed {
@@ -1589,7 +1674,7 @@ async fn run_order_test(me: &Me) -> String {
             let pause = me.borrow().lookup_s;
             for attempt in 0..=TEST_LOOKUPS {
                 crate::sync::sleep(pause / 3.0).await;
-                if let Ok(Some(row)) = api.order(&oid, &digest).await {
+                if let Ok(Some(row)) = api.order(info.protocol, &oid, &digest).await {
                     let (got, status) = order_fill(&row, shares);
                     filled_seen = filled_seen.max(got);
                     if !status.is_empty() && status != "OPEN" {
@@ -1599,7 +1684,7 @@ async fn run_order_test(me: &Me) -> String {
                     }
                 }
                 if attempt == TEST_LOOKUPS / 2 {
-                    if let Ok((gone, noop)) = api.remove_orders(std::slice::from_ref(&oid)).await {
+                    if let Ok((gone, noop)) = api.remove_orders(info.protocol, std::slice::from_ref(&oid)).await {
                         if gone.contains(&oid) || noop.contains(&oid) {
                             removed = true;
                             lines.push("3/4 再撤一次：撤单成功".into());
@@ -1615,7 +1700,7 @@ async fn run_order_test(me: &Me) -> String {
         let spent = |n: f64| {
             if n > crate::util::DUST { format!("（花了约 ${:.2}，这几份照常结算）", n * pf) } else { String::new() }
         };
-        let final_read = match api.order(&oid, &digest).await {
+        let final_read = match api.order(info.protocol, &oid, &digest).await {
             Ok(Some(row)) => {
                 let (got, status) = order_fill(&row, shares);
                 filled_seen = filled_seen.max(got);
@@ -1671,15 +1756,17 @@ async fn run_order_test(me: &Me) -> String {
 /// What one of the operator's tests spent, from its record (by its key): an order test's fills at its price, a trial's at what
 /// they were executed at — at the most its order allowed where that was not read.
 pub fn test_spent(key: &str, found: &Value) -> f64 {
+    // (on the second protocol "most": a share's price and the most Predict's fee on top of it can be)
+    let most = |o: &Value, price: f64| if o.none("most") { price } else { o.f("most") };
     if key.starts_with("test:") {
-        return found.f("filled") * found.f("price");
+        return found.f("filled") * most(found, found.f("price"));
     }
     let step_spent = |step: &Value| {
         if let Some(exec) = step.obj("exec").filter(|e| e.f("value") > 0.0) {
             return exec.f("value") + exec.f("fee_usdt");
         }
         let shares: f64 = step.arr("orders").iter().map(|o| o.f("filled")).sum();
-        shares * if step.sv("kind") == "buy" { step.f("cap") / 100.0 } else { super::trial::TRIAL_CENT }
+        shares * most(step, if step.sv("kind") == "buy" { step.f("cap") / 100.0 } else { super::trial::TRIAL_CENT })
     };
     found.arr("steps").iter().map(step_spent).sum()
 }

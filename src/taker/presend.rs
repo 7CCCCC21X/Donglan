@@ -21,7 +21,7 @@
 use super::look::{Placed, Sending, answered_duplicate, expiry_for, sent_or_not};
 use super::*;
 use crate::predict::{outcome_for_side, parse_market, wei_units};
-use crate::rules::{dec_f64, f64_dec, held};
+use crate::rules::{dec_f64, f64_dec, held, order_protocol, protocol_onto};
 use crate::sync::start_now;
 use crate::util::{DUST, g};
 use crate::wallet::{MAX_SALT, build_order, limit_amounts, market_body, to_wei};
@@ -163,7 +163,13 @@ impl Taker {
         if slice <= Decimal::ZERO {
             return None;
         }
-        let room = self.presend_ceiling(shares, slice).min(self.clamp(Decimal::from(1_000_000), limit, now));
+        // (what a share takes of the money at the most, as the rule's markets found say: the fee on top on the second protocol)
+        let each = |w: &W| {
+            let b = w.try_borrow().ok().filter(|b| b.rule == rule.key)?;
+            Some(crate::predict::most_a_share(b.market.as_ref()?, limit, self.config.fee_bps))
+        };
+        let each = self.track.values().find_map(each).unwrap_or(limit);
+        let room = self.presend_ceiling(shares, slice).min(self.clamp(Decimal::from(1_000_000), each, now));
         let out = (dec_f64((room / slice).floor()) as i64).min(self.settings.presend.part.max(1));
         Some((out, if out > 0 { every.max(PRESEND_FLIGHT_MS / out) } else { 0 }))
     }
@@ -385,6 +391,13 @@ impl Taker {
                 self.presend_stop(&slug, "");
                 self.save_key(&key);
             }
+            "orderNotAccepted" if data.t("settlementId") => {
+                // (one of its fills failed to settle — it was matched, and others of its fills may stand —: no word that it
+                // bought nothing; the order says, read soon)
+                if let Some(o) = self.order_mut(&key, &hash).filter(|o| o.state() == "open") {
+                    o.insert("next_ms".into(), json!(now + FILL_READ_MS));
+                }
+            }
             "orderNotAccepted" => {
                 let reason = super::trial::plain(&data.s("reason"));
                 if reason != "noMarketMatch" {
@@ -516,6 +529,8 @@ impl Taker {
         let ceiling = self.presend_ceiling(shares, dense);
         let slice = if tail { self.presend_tail_slice(shares, limit).min(ceiling) } else { dense };
         let room = ceiling - f64_dec(self.recs.get(&key).map(held).unwrap_or(0.0));
+        let info = parse_market(b.market.as_ref()?, self.config.fee_bps);
+        let usd = info.most(dec_f64(slice * limit));
         let why = if dec_f64(slice * limit) < 1.0 {
             "这一场的份数太少，一张预发单不到 1 美元（Predict 不收）".to_string()
         } else if slice > room {
@@ -531,10 +546,10 @@ impl Taker {
             } else {
                 "再发一张就超过规则份数，等在途的单的结果".to_string()
             }
-        } else if self.clamp(slice, limit, now) < slice {
+        } else if self.clamp(slice, info.most_a_share(limit), now) < slice {
             "USDT 余额、每天上限或日亏损停机线剩的额度不够一张预发单".to_string()
         } else {
-            self.block(dec_f64(slice * limit), None)
+            self.block(usd, None)
         };
         if !why.is_empty() {
             drop(b);
@@ -542,24 +557,22 @@ impl Taker {
             return None;
         }
         let wallet = self.wallet.clone()?;
-        let info = parse_market(b.market.as_ref()?, self.config.fee_bps);
         let (outcome, assumed) = outcome_for_side(b.side(), &info.outcomes);
         let outcome = outcome.filter(|_| assumed.is_empty())?;
         // (the exchange's allowance as last read — none read yet: sent, the real order's way reads it): one known short
         // never sends orders Predict refuses
-        let exchange = crate::wallet::exchange_key(info.neg_risk, info.yield_bearing);
-        if self.allowance.get(exchange).is_some_and(|(_, amount)| *amount < to_wei(dec_f64(slice * limit))) {
+        if self.allowance.get(info.exchange()).is_some_and(|(_, amount)| *amount < to_wei(usd)) {
             drop(b);
-            w.borrow_mut().word =
-                "预发：交易所授权额度不足（在 Predict 网站用这个账户交易一次，或运行 huice 的 python main.py --approve）".into();
+            w.borrow_mut().word = format!("预发：{}", super::look::approval_word(info.exchange()));
             return None;
         }
         let n = self.recs.get(&key).map(|r| r.i("presend_sent")).unwrap_or(0);
         let salt = self.presend_salt(&b, &info.market_id, &outcome.token, n, now);
         let expires = expiry_for(b.start, STOP_MS, now).min(now.div_euclid(1000) + PRESEND_EXPIRY_S);
         let amounts = limit_amounts(true, to_wei(dec_f64(limit)), to_wei(dec_f64(slice))).ok()?;
-        let order = build_order(&wallet, &outcome.token, amounts.maker, amounts.taker, info.fee_bps, expires, salt);
-        let (digest, signature) = wallet.sign_order(&order, info.neg_risk, info.yield_bearing).ok()?;
+        let order =
+            build_order(&wallet, info.exchange(), &outcome.token, amounts.maker, amounts.taker, info.fee_bps, expires, salt);
+        let (digest, signature) = wallet.sign_order(&order).ok()?;
         let hash = digest.to_lowercase();
         let take = Decimal::try_from_i128_with_scale(amounts.taker as i128, 18).map(|d| d.normalize()).unwrap_or(slice);
         let body = Rc::new(market_body(&order, &signature, &digest, amounts.price_per_share, true));
@@ -572,6 +585,7 @@ impl Taker {
         o.insert("filled".into(), json!(0.0));
         o.insert("avg".into(), Value::Null);
         o.insert("fee_bps".into(), json!(info.fee_bps));
+        protocol_onto(&mut o, &info);
         o.insert("at".into(), json!(now));
         o.insert("expires".into(), json!(expires));
         o.insert("presend".into(), json!(n + 1));
@@ -645,7 +659,7 @@ pub fn presend_tick(me: &Me) {
 /// over, the operator told). No answer: looked for by its hash, as any order whose answer is lost.
 pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body: Rc<Vec<u8>>) {
     let _sending = Sending(me.clone(), hash.clone());
-    let api = {
+    let (api, protocol) = {
         let mut t = me.borrow_mut();
         let Some(order) = t.order_of(&key, &hash).cloned() else { return };
         if !t.journal_write(&key, &order) && t.store.persistent() {
@@ -656,10 +670,10 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
         if let Some(o) = t.order_mut(&key, &hash) {
             o.insert("sent_wall".into(), json!(now_ms()));
         }
-        t.api.clone()
+        (t.api.clone(), order_protocol(&order))
     };
     let gate = api.order_gate(&hash);
-    let mut request = std::pin::pin!(api.create_presend(body, gate));
+    let mut request = std::pin::pin!(api.create_presend(protocol, body, gate));
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx))).await;
     me.borrow().record_order(&key, &hash, "order");
     let result = match first {
@@ -670,6 +684,10 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
     let t = &mut *held_t;
     let now = t.now();
     t.decided.remove(&hash);
+    // (its outcome not there: the market moved to Predict's other protocol — found again, and pre-sent for on that one)
+    let gone = result.as_ref().is_err_and(|error| crate::predict::says_moved(&error.code));
+    let window = t.track.get(&slug).filter(|_| gone).cloned();
+    let moved = window.is_some_and(|w| t.refused_as_moved(&w, protocol));
     let Some(o) = t.order_mut(&key, &hash) else { return }; // (its fate came before its answer: dropped already)
     o.insert("answered_wall".into(), json!(now_ms()));
     let mut named = String::new();
@@ -723,7 +741,7 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
         None => t.save_key(&key),
         Some(why) => {
             t.drop_presend(&key, &hash);
-            if !why.is_empty() {
+            if !why.is_empty() && !moved {
                 t.presend_stop(&slug, &format!("Predict 拒收预发单：{why}"));
             }
         }

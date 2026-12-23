@@ -1,11 +1,11 @@
 //! A window's look and its order: the market found, the book (pushed, or read), the offers at the rule's price, matching's
 //! status, the take; the order signed (beforehand when it can be), recorded, journalled and sent.
 use super::*;
-use crate::predict::{MarketInfo, Outcome, book_up_first, outcome_for_side, parse_market, says_duplicate};
+use crate::predict::{MarketInfo, Outcome, book_up_first, most_a_share, outcome_for_side, parse_market, says_duplicate};
 use crate::rules::{Level, claims, dec_f64, f64_dec, filled, held, offered, open_orders, walk, without, word_of};
 use crate::sync::{spawn, start_now};
 use crate::util::{Kind, Res, comma, g, round_to};
-use crate::wallet::{Amounts, MAX_SALT, Order, build_order, exchange_key, limit_amounts, order_body, to_wei};
+use crate::wallet::{Amounts, MAX_SALT, Order, build_order, limit_amounts, order_body, to_wei};
 use sha2::{Digest, Sha256};
 
 fn levels_json(levels: &[Level]) -> Value {
@@ -264,6 +264,7 @@ impl Taker {
         order.insert("limit".into(), jf(dec_f64(limit)));
         order.insert("avg".into(), jf(dec_f64(avg)));
         order.insert("fee_bps".into(), json!(info.fee_bps));
+        crate::rules::protocol_onto(&mut order, &info);
         order.insert("at".into(), json!(self.now()));
         if course {
             order.insert("live".into(), json!(true));
@@ -334,22 +335,30 @@ impl Taker {
         let mut head = [0u8; 8];
         head.copy_from_slice(&digest[..8]);
         let salt = u64::from_be_bytes(head) % MAX_SALT;
-        let order = build_order(wallet, &outcome.token, amounts.maker, amounts.taker, info.fee_bps, expires, salt);
+        let order =
+            build_order(wallet, info.exchange(), &outcome.token, amounts.maker, amounts.taker, info.fee_bps, expires, salt);
         Some((order, amounts, info, outcome, expires))
     }
 
     /// (hash, signature, signed beforehand) — the same fields always make the same order and the same signature, so an order
     /// signed ahead of the offer (presign) is the one the look would sign itself.
-    pub fn sign(&mut self, order: &Order, neg_risk: bool, yield_bearing: bool) -> Result<(String, String, bool), String> {
+    pub fn sign(&mut self, order: &Order) -> Result<(String, String, bool), String> {
         let key = format!(
-            "{neg_risk}|{yield_bearing}|{}|{}|{}|{}|{}|{}|{}",
-            order.salt, order.token_id, order.maker_amount, order.taker_amount, order.fee_rate_bps, order.expiration, order.maker
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            order.exchange,
+            order.salt,
+            order.token_id,
+            order.maker_amount,
+            order.taker_amount,
+            order.fee_rate_bps,
+            order.expiration,
+            order.maker
         );
         if let Some((h, s)) = self.signed.get(&key) {
             return Ok((h.clone(), s.clone(), true));
         }
         let wallet = self.wallet.clone().ok_or("没有签名钱包")?;
-        let (digest, signature) = wallet.sign_order(order, neg_risk, yield_bearing)?;
+        let (digest, signature) = wallet.sign_order(order)?;
         self.signed.insert(key, (digest.clone(), signature.clone()));
         while self.signed.len() > SIGN_CACHE {
             self.signed.shift_remove_index(0);
@@ -387,14 +396,15 @@ pub fn presign(t: &mut Taker, now: i64) {
         }
         let room = Decimal::from(t.settings.shares_for(rule)) - f64_dec(rec.map(held).unwrap_or(0.0));
         let count = rec.filter(|r| r.s("mode") == "on").map(own_count).unwrap_or(0);
-        let take = t.clamp(room, limit, now);
+        let Some(info) = b.market.as_ref().map(|m| parse_market(m, t.config.fee_bps)) else { continue };
+        let take = t.clamp(room, info.most_a_share(limit), now);
         if take < Decimal::ONE || dec_f64(take * limit) < 1.0 {
             continue;
         }
-        if let Some((order, _, info, _, _)) = t.order_for(&b, rule, take, limit, false, count) {
+        if let Some((order, ..)) = t.order_for(&b, rule, take, limit, false, count) {
             drop(b);
             let before = t.signed.len();
-            if t.sign(&order, info.neg_risk, info.yield_bearing).is_ok() && t.signed.len() > before {
+            if t.sign(&order).is_ok() && t.signed.len() > before {
                 t.presigned += 1;
             }
         }
@@ -532,9 +542,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.probe_ms = now + 10 * 60_000;
             return Ok(());
         }
-        if crate::predict::other_protocol(&market) {
-            b.word = NEW_PROTOCOL.into();
-            b.new_protocol = true; // (told: troubles_now)
+        if crate::predict::protocol_of(&market).is_none() {
+            b.word = UNKNOWN_PROTOCOL.into();
+            b.unknown_protocol = true; // (told: troubles_now)
             b.probe_ms = now + 10 * 60_000;
             return Ok(());
         }
@@ -862,6 +872,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let room = Decimal::from(size) - f64_dec(rec.map(held).unwrap_or(0.0));
         let mut take = there.min(room);
         let cents_shown = (limit * Decimal::from(100)).trunc();
+        // (what a share takes of the money at the most: its limit — on the second protocol Predict's fee on top of it too)
+        let each = b.market.as_ref().map(|m| most_a_share(m, limit, t.config.fee_bps)).unwrap_or(limit);
         if t.mode_of(rule) == "on" {
             // (the pre-sent orders on their way are counted whole in ``room`` — held — and in ``fresh`` — claims —, never here)
             let out: Vec<&Obj> = rec.map(open_orders).unwrap_or_default().into_iter().filter(|o| !o.t("presend")).collect();
@@ -890,7 +902,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 && (fresh >= room / Decimal::from(SWEEP_PART) || t.sprinting(&b, now));
             take = if sweep { room } else { fresh.min(room) };
             if let Some(usd_left) = t.usd(None) {
-                let afford = (f64_dec(usd_left.max(0.0)) / limit).floor();
+                let afford = (f64_dec(usd_left.max(0.0)) / each).floor();
                 if afford < Decimal::ONE || dec_f64(afford * limit) < 1.0 {
                     b.word = format!("USDT 余额 ${} 不够一张最小订单", comma(usd_left, 2));
                     return Ok(());
@@ -901,7 +913,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         // (real orders': what a rule only records is a sample of its windows, cut short by no cap)
         if t.settings.max_day_usd != 0.0 && t.mode_of(rule) == "on" {
             let left = t.settings.max_day_usd - t.spent_today(now, "on");
-            take = take.min(f64_dec(left.max(0.0)) / limit);
+            take = take.min(f64_dec(left.max(0.0)) / each);
             if left < 1.0 {
                 b.word = format!(
                     "今天已花 ${}，到了每天上限 ${}（RULE_MAX_DAY_USD）",
@@ -913,7 +925,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         if t.mode_of(rule) == "on" {
             if let Some(left) = t.risk_left(None) {
-                take = take.min(f64_dec(left.max(0.0)) / limit);
+                take = take.min(f64_dec(left.max(0.0)) / each);
                 if left < 1.0 {
                     b.word = format!(
                         "算上没结算的仓位 ${}，今天最坏情况已到 RULE_MAX_DAILY_LOSS_USD 的停机线 {}：不开新单",
@@ -1051,7 +1063,17 @@ impl Taker {
 
 /// What an order cost, or may yet: the fills once it is over, the whole of it before that.
 fn spent(o: &Obj) -> f64 {
-    if crate::rules::is_final(o.state()) { o.f("filled") * crate::rules::order_avg(o) } else { o.f("shares") * o.f("limit") }
+    if crate::rules::is_final(o.state()) { crate::rules::order_cost(o) } else { crate::rules::order_most(o, o.f("shares")) }
+}
+
+/// Why an order's exchange cannot take the USDT it needs: what the account approved it for is short of it. (The second
+/// protocol has an exchange of its own: approved once more, for all its markets.)
+pub fn approval_word(exchange: &str) -> &'static str {
+    if exchange == crate::wallet::PREDICT_EXCHANGE {
+        "Predict 新协议的交易所还没授权（在 Predict 网站用这个账户、在同类市场上手动买一次最小的单，网站会顺带授权；只要一次）"
+    } else {
+        "交易所授权额度不足（在 Predict 网站用这个账户交易一次，或运行 huice 的 python main.py --approve）"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1065,18 +1087,19 @@ pub async fn place(
     limit: Decimal,
     course: bool,
 ) -> Res<()> {
-    let usd = dec_f64(take * limit);
-    let (settings, exchange, cached, api, read_now) = {
+    let (settings, info, usd, cached, api, read_now) = {
         let mut held_t = me.borrow_mut();
         let t = &mut *held_t;
-        let why = t.block(usd, None);
-        if !why.is_empty() {
-            w.borrow_mut().word = why;
-            return Ok(());
-        }
         let b = w.borrow();
         let Some(market) = &b.market else { return Ok(()) };
         let info = parse_market(market, t.config.fee_bps);
+        let usd = info.most(dec_f64(take * limit));
+        let why = t.block(usd, None);
+        if !why.is_empty() {
+            drop(b);
+            w.borrow_mut().word = why;
+            return Ok(());
+        }
         let side = b.side();
         let (outcome, assumed) = outcome_for_side(side, &info.outcomes);
         if outcome.is_none() || !assumed.is_empty() {
@@ -1085,28 +1108,26 @@ pub async fn place(
                 format!("认不出{}的代币：{}", word_of(side), if assumed.is_empty() { "缺字段".to_string() } else { assumed });
             return Ok(());
         }
-        let exchange = exchange_key(info.neg_risk, info.yield_bearing).to_string();
-        let cached = t.allowance.get(&exchange).copied();
+        let cached = t.allowance.get(info.exchange()).copied();
         let now = t.now();
         let mut read_now = false;
         if t.chain.is_some() {
             match cached {
                 Some((at, amount)) if amount >= ALLOWANCE_UNLIMITED => {
                     if now - at > ALLOWANCE_LONG_MS && !crate::sync::running(&t.allowance_task) {
-                        t.allowance_task = Some(spawn(super::flow::read_allowance_quietly(me.clone(), exchange.clone())));
+                        t.allowance_task = Some(spawn(super::flow::read_allowance_quietly(me.clone(), info.exchange())));
                     }
                 }
                 Some((at, _)) if now - at <= ALLOWANCE_MS => {}
                 _ => read_now = true,
             }
         }
-        (t.settings.clone(), exchange, cached, t.api.clone(), read_now)
+        (t.settings.clone(), info, usd, cached, t.api.clone(), read_now)
     };
-    let cached = if read_now { Some(super::flow::read_allowance(me, &exchange).await?) } else { cached };
+    let cached = if read_now { Some(super::flow::read_allowance(me, info.exchange()).await?) } else { cached };
     if let Some((_, amount)) = cached {
         if amount < to_wei(usd) {
-            w.borrow_mut().word =
-                "交易所授权额度不足（在 Predict 网站用这个账户交易一次，或运行 huice 的 python main.py --approve）".into();
+            w.borrow_mut().word = approval_word(info.exchange()).into();
             return Ok(());
         }
     }
@@ -1129,14 +1150,15 @@ pub async fn place(
         let key = rid(slug, "on");
         let (bought, count) = t.recs.get(&key).map(|r| (held(r), own_count(r))).unwrap_or((0.0, 0));
         let room = Decimal::from(t.settings.shares_for(rule)) - f64_dec(bought);
-        let take = t.clamp(take.min(room), limit, now);
+        let take = t.clamp(take.min(room), info.most_a_share(limit), now);
+        let usd = info.most(dec_f64(take * limit));
         if rule.stock() {
             // (whole or not at all, by the records as they stand now — the batch's other windows' orders among them —, and
             // within what the batch may cost)
             let why = if take < room.floor() {
                 format!("余额或额度只够 {take} 份，不够 {} 份整笔，这一场不买", room.floor())
             } else {
-                t.stock_over(b.start, dec_f64(take * limit))
+                t.stock_over(b.start, usd)
             };
             if !why.is_empty() {
                 drop(b);
@@ -1152,20 +1174,23 @@ pub async fn place(
             b.word = OTHER_SIDE_OUT.into();
             return Ok(());
         }
-        let why = t.block(dec_f64(take * limit), None);
+        let why = t.block(usd, None);
         if !why.is_empty() {
             b.word = why;
             return Ok(());
         }
+        let exchange = info.exchange();
         let Some((order, amounts, info, outcome, expires)) = t.order_for(&b, rule, take, limit, course, count) else {
             b.word = format!("认不出{}的代币", word_of(b.side()));
             return Ok(());
         };
+        if order.exchange != exchange {
+            return Ok(()); // (another market under its id meanwhile — moved to the other protocol: looked at again as that)
+        }
         // the record's shares are the ones signed: Predict keeps 5 significant digits of a quantity (a whole number up to the
         // settings' 100 000 keeps every one; a longer one is cut, and its fills are read against what was cut)
         let take = Decimal::try_from_i128_with_scale(amounts.taker as i128, 18).map(|d| d.normalize()).unwrap_or(take);
-        let (digest, signature, ahead) =
-            t.sign(&order, info.neg_risk, info.yield_bearing).map_err(crate::util::RemoteError::new)?;
+        let (digest, signature, ahead) = t.sign(&order).map_err(crate::util::RemoteError::new)?;
         if ahead {
             t.presign_hits += 1;
         }
@@ -1180,6 +1205,7 @@ pub async fn place(
         o.insert("filled".into(), json!(0.0));
         o.insert("avg".into(), Value::Null);
         o.insert("fee_bps".into(), json!(info.fee_bps));
+        crate::rules::protocol_onto(&mut o, &info);
         o.insert("at".into(), json!(now));
         o.insert("expires".into(), json!(expires));
         o.insert("book".into(), levels_json(levels));
@@ -1300,10 +1326,10 @@ pub async fn send_order(
 ) {
     let _sending = Sending(me.clone(), hash.clone());
     // -- the journal: the order's line on disk before its request leaves --
-    let journalled = {
+    let (journalled, protocol) = {
         let mut t = me.borrow_mut();
-        let order = t.order_of(&key, &hash).cloned();
-        order.map(|o| t.journal_write(&key, &o)).unwrap_or(false)
+        let order = t.order_of(&key, &hash).cloned().unwrap_or_default();
+        (!order.is_empty() && t.journal_write(&key, &order), crate::rules::order_protocol(&order))
     };
     if !journalled {
         // no journal line (none open, or the disk refused it): the record itself must be on disk before the request leaves —
@@ -1338,18 +1364,20 @@ pub async fn send_order(
     let gate = api.order_gate(&hash);
     // the request started — its bytes handed to the network in this very turn — and only then, for the recording, written
     // down that it left; then its answer waited for
-    let mut request = std::pin::pin!(api.create_order(body, gate));
+    let mut request = std::pin::pin!(api.create_order(protocol, body, gate));
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx))).await;
     me.borrow().record_order(&key, &hash, "order");
     let result = match first {
         std::task::Poll::Ready(result) => result,
         std::task::Poll::Pending => request.await,
     };
-    let (withdraw, state) = {
+    let gone = result.as_ref().is_err_and(|error| crate::predict::says_moved(&error.code));
+    let (withdraw, state, moved) = {
         let mut t = me.borrow_mut();
         let now = t.now();
         let halted = t.halted();
         t.decided.remove(&hash);
+        let moved = gone && t.refused_as_moved(&w, protocol);
         let mut named = String::new();
         let Some(o) = t.order_mut(&key, &hash) else { return };
         match result {
@@ -1403,7 +1431,7 @@ pub async fn send_order(
         }
         o.insert("answered_wall".into(), json!(now_ms()));
         let state = o.state().to_string();
-        let out = (state == "open" && o.t("id") && halted, state);
+        let out = (state == "open" && o.t("id") && halted, state, moved);
         t.record_order(&key, &hash, "answer");
         t.check_hash(&hash, &named);
         out
@@ -1442,6 +1470,8 @@ pub async fn send_order(
         b.held_back = if held_back { b.held_back + 1 } else { 0 };
         if state_now == "not_sent" && order.t("no_connection") {
             b.look_ms = t.now() + CONNECT_RETRY_MS; // (the network: tried again in a moment, never hammered)
+        } else if moved {
+            b.look_ms = 0; // (its market found again at once: MAX_REJECTS bounds how often)
         } else if !held_back || b.held_back >= HELD_BACK_MAX {
             b.held_back = 0;
             b.look_ms = t.now() + REJECT_PAUSE_MS;

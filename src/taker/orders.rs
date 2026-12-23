@@ -4,8 +4,11 @@ use super::*;
 use crate::predict::{
     DOWN_WORDS, MATCH_HASHES, Resolution, UP_WORDS, order_execution, order_fill, order_final, predict_resolution, won_index_set,
 };
-use crate::rules::{book_execution, cost, filled, in_flight, net, order_avg, pay_of, price_wanted, untold, word_of};
+use crate::rules::{
+    book_execution, cost, filled, in_flight, net, order_avg, order_protocol, pay_of, price_wanted, untold, word_of,
+};
 use crate::util::{DUST, Res, bj, comma, g, round_to};
+use crate::wallet::Protocol;
 
 /// Whether an order may have a rest on the book that is to be withdrawn: Predict gave it an id, and its record was open (or its
 /// answer lost) when last looked at — not a pre-sent one's (a MARKET order: Predict ends it itself), nor one whose withdrawal
@@ -132,7 +135,7 @@ fn tell_over(t: &mut Taker, key: &str, hash: &str) {
 }
 
 pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::util::Res<()> {
-    let (api, id, state, late, resting) = {
+    let (api, protocol, id, state, late, resting) = {
         let mut t = me.borrow_mut();
         t.reads += 1;
         let Some(o) = t.order_mut(key, hash) else { return Ok(()) };
@@ -143,14 +146,14 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
         }
         let state = o.state().to_string();
         let late = now >= o.i("expires") * 1000 + GIVE_UP_MS;
-        let (id, resting) = (o.s("id"), may_rest(o));
-        (t.api.clone(), id, state, late, resting)
+        let (protocol, id, resting) = (order_protocol(o), o.s("id"), may_rest(o));
+        (t.api.clone(), protocol, id, state, late, resting)
     };
     let row = if resting {
         // (its rest is to come off the book: a read that fails, or is not back within READ_PATIENCE_S, does not keep it there —
         // withdrawn unread, and read after)
         let patience = std::time::Duration::from_secs_f64(READ_PATIENCE_S);
-        match tokio::time::timeout(patience, api.order(&id, hash)).await {
+        match tokio::time::timeout(patience, api.order(protocol, &id, hash)).await {
             Ok(Ok(row)) => row,
             failed => {
                 let why = failed.ok().and_then(Res::err).map(|e| clean(&e)).unwrap_or_else(|| format!("{READ_PATIENCE_S} 秒没答复"));
@@ -163,7 +166,7 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
             }
         }
     } else {
-        api.order(&id, hash).await?
+        api.order(protocol, &id, hash).await?
     };
     let to_remove: Option<String> = 'read: {
         let mut t = me.borrow_mut();
@@ -296,7 +299,7 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
     let Some(id) = to_remove else { return Ok(()) };
     // still open: the rest withdrawn (a taker never waits on the book)
     me.borrow().record_order(key, hash, "cancel");
-    let (removed, noop) = api.remove_orders(std::slice::from_ref(&id)).await?;
+    let (removed, noop) = api.remove_orders(protocol, std::slice::from_ref(&id)).await?;
     let mut t = me.borrow_mut();
     if let Some(o) = t.order_mut(key, hash) {
         let every = ask_again_ms(o);
@@ -314,18 +317,18 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
 
 /// One order asked to be withdrawn, unread; not confirmed, asked again at the follow's pace (ask_again_ms).
 pub async fn withdraw_one(me: &Me, key: &str, hash: &str) {
-    let (api, id, now) = {
+    let (api, protocol, id, now) = {
         let mut t = me.borrow_mut();
         let now = t.now();
         let api = t.api.clone();
         let Some(o) = t.order_mut(key, hash) else { return };
         let asked = o.i("removes") + 1;
         o.insert("removes".into(), json!(asked));
-        let out = (api, o.s("id"), now);
+        let out = (api, order_protocol(o), o.s("id"), now);
         t.record_order(key, hash, "cancel");
         out
     };
-    let result = api.remove_orders(std::slice::from_ref(&id)).await;
+    let result = api.remove_orders(protocol, std::slice::from_ref(&id)).await;
     let mut t = me.borrow_mut();
     let Some(o) = t.order_mut(key, hash) else { return };
     match result {
@@ -393,28 +396,52 @@ pub async fn withdraw_at_stop(me: &Me, within: f64) {
     }
 }
 
-/// Orders asked to be withdrawn in one request, each ask counted: the ids Predict named as off the book, and the error in words.
+/// Orders (each its record's key, its hash and its id) asked to be withdrawn at once — in one request, one a protocol when
+/// they are of both —, each ask counted: the hashes of those Predict named as off the book, and the error in words.
 async fn ask_withdrawn(me: &Me, api: &Rc<PredictApi>, resting: &[(String, String, String)]) -> (HashSet<String>, String) {
-    if resting.is_empty() {
-        return (HashSet::new(), String::new());
-    }
+    let mut asked: [Vec<&(String, String, String)>; 2] = Default::default();
     {
         let mut t = me.borrow_mut();
-        for (key, hash, _) in resting {
+        for entry in resting {
+            let (key, hash, _) = entry;
+            let mut protocol = Protocol::Legacy;
             if let Some(o) = t.order_mut(key, hash) {
                 let asked = o.i("removes") + 1;
                 o.insert("removes".into(), json!(asked));
+                protocol = order_protocol(o);
             }
             t.record_order(key, hash, "cancel");
+            asked[usize::from(protocol == Protocol::Predict)].push(entry);
         }
     }
-    let ids: Vec<String> = resting.iter().map(|(_, _, id)| id.clone()).collect();
-    match api.remove_orders(&ids).await {
+    let of = |protocol: Protocol, entries: Vec<&(String, String, String)>| {
+        let ids: Vec<String> = entries.iter().map(|(_, _, id)| id.clone()).collect();
+        let hashes: Vec<String> = entries.iter().map(|(_, hash, _)| hash.clone()).collect();
+        async move {
+            let (off, why) = withdrawn_of(api, protocol, &ids).await;
+            let done: Vec<String> = hashes.into_iter().zip(&ids).filter(|(_, id)| off.contains(*id)).map(|(hash, _)| hash).collect();
+            (done, why)
+        }
+    };
+    let [legacy, predict] = asked;
+    let ((mut done, why), (more, other)) =
+        futures_util::future::join(of(Protocol::Legacy, legacy), of(Protocol::Predict, predict)).await;
+    done.extend(more);
+    (done.into_iter().collect(), if why.is_empty() { other } else { why })
+}
+
+/// One protocol's orders asked to be withdrawn in one request: the ids Predict named as off the book, and the error in words.
+async fn withdrawn_of(api: &Rc<PredictApi>, protocol: Protocol, ids: &[String]) -> (HashSet<String>, String) {
+    if ids.is_empty() {
+        return (HashSet::new(), String::new());
+    }
+    match api.remove_orders(protocol, ids).await {
         Ok((removed, noop)) => (removed.into_iter().chain(noop).collect(), String::new()),
         // (refused as a whole, not for the key's sake: one of them may be what Predict does not take — each asked by itself)
         Err(e) if ids.len() > 1 && (400..500).contains(&e.status()) && ![401, 429].contains(&e.status()) => {
             let (mut done, mut why) = (HashSet::new(), String::new());
-            for got in futures_util::future::join_all(ids.iter().map(|id| api.remove_orders(std::slice::from_ref(id)))).await {
+            let each = ids.iter().map(|id| api.remove_orders(protocol, std::slice::from_ref(id)));
+            for got in futures_util::future::join_all(each).await {
                 match got {
                     Ok((removed, noop)) => done.extend(removed.into_iter().chain(noop)),
                     Err(e) => why = clean(&e),
@@ -507,8 +534,12 @@ async fn withdraw_resting(me: &Me, why: &str) -> String {
     let lost: Vec<&(String, String, String, String)> =
         out.iter().filter(|(_, h, id, st)| id.is_empty() && st == "unknown" && !h.is_empty()).collect();
     if !lost.is_empty() {
-        me.borrow_mut().reads += lost.len() as u64;
-        let rows = futures_util::future::join_all(lost.iter().map(|(_, h, _, _)| api.order("", h))).await;
+        let of: Vec<Protocol> = {
+            let mut t = me.borrow_mut();
+            t.reads += lost.len() as u64;
+            lost.iter().map(|(key, hash, _, _)| t.order_of(key, hash).map(order_protocol).unwrap_or_default()).collect()
+        };
+        let rows = futures_util::future::join_all(lost.iter().zip(of).map(|((_, h, _, _), p)| api.order(p, "", h))).await;
         {
             let mut t = me.borrow_mut();
             for ((key, hash, _, _), row) in lost.iter().zip(rows) {
@@ -531,13 +562,13 @@ async fn withdraw_resting(me: &Me, why: &str) -> String {
     let mut t = me.borrow_mut();
     let now = t.now();
     let mut off = 0;
-    for (key, hash, id) in &resting {
+    for (key, hash, _) in &resting {
         let Some(o) = t.order_mut(key, hash) else { continue };
         if is_final(o.state()) || o.t("removed") || o.state() == "closing" {
             off += 1;
             continue;
         }
-        if done.contains(id) {
+        if done.contains(hash) {
             let left = if o.t("left_ms") { o.i("left_ms") } else { now };
             o.insert("removed".into(), json!(now));
             o.insert("left_ms".into(), json!(left));
@@ -630,11 +661,11 @@ pub fn take_fills(t: &mut Taker, key: &str, hash: &str, row: &Obj) {
 
 /// The fills' real prices. Predict's record of an order states the shares filled, not what they cost: that is in its match
 /// events, read here for every real order with fills they have not accounted for yet — the moment a fill is seen, then
-/// again while they are short of it (EXEC_RETRY_MS on, doubling) — MATCH_HASHES orders a read, the newest fills first, one
-/// read a turn. A record already settled has its P&L worked out again at the prices read; then the fills are told, and the
-/// ones told at another price before summed up in one line.
+/// again while they are short of it (EXEC_RETRY_MS on, doubling) — MATCH_HASHES orders of one protocol a read, the newest
+/// fills first, one read a turn. A record already settled has its P&L worked out again at the prices read; then the fills are
+/// told, and the ones told at another price before summed up in one line.
 pub async fn executions(me: &Me) {
-    let (api, due, more) = {
+    let (api, protocol, due, more) = {
         let mut t = me.borrow_mut();
         if t.pricing.is_empty() {
             tell_repriced(&mut t);
@@ -652,7 +683,11 @@ pub async fn executions(me: &Me) {
         // (more due than this read takes — or none taken while the key cools: the correction is told once, not by halves)
         let cooling = t.cooling() > 0.0;
         let batch = t.exec_batch.clamp(1, MATCH_HASHES);
-        let more = if cooling { !due.is_empty() } else { due.len() > batch };
+        let of = |(_, key, hash): &(i64, String, String)| t.order_of(key, hash).map(order_protocol).unwrap_or_default();
+        let protocol = due.first().map(of).unwrap_or_default();
+        let all = due.len();
+        due.retain(|d| of(d) == protocol); // (each protocol has match events of its own: the other's in the next turn)
+        let more = if cooling { all > 0 } else { all > due.len().min(batch) };
         if cooling {
             due.clear();
         }
@@ -660,11 +695,11 @@ pub async fn executions(me: &Me) {
         if !due.is_empty() {
             t.reads += 1;
         }
-        (t.api.clone(), due, more)
+        (t.api.clone(), protocol, due, more)
     };
     if !due.is_empty() {
         let hashes: Vec<String> = due.iter().map(|d| d.2.clone()).collect();
-        let (read, cut) = match api.matches(&hashes).await {
+        let (read, cut) = match api.matches(protocol, &hashes).await {
             Ok((rows, cut)) => (Ok(rows), cut),
             Err(e) => (Err(e), false),
         };
@@ -736,7 +771,7 @@ pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>,
             stated
         }
     };
-    let priced = stated.then(|| (o.f("filled"), o.f("avg"), o.f("fee")));
+    let priced = stated.then(|| (o.f("filled"), o.f("avg"), o.f("fee"), (!o.none("fee_usdt")).then(|| o.f("fee_usdt"))));
     if stated {
         o.insert("exec_ms".into(), json!(0));
     } else if read.is_ok() && whole && now - since >= EXEC_GIVE_UP_MS {
@@ -766,9 +801,12 @@ pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>,
         o.shift_remove("told_cost");
         fixed = soft.filter(|(shares, was)| *shares > DUST && (was - shares * after).abs() > DUST).map(|(s, was)| (was, s * after));
     }
-    if let (Some((shares, avg, fee)), Some(recorder), Some(rec)) = (priced, &t.recorder, t.recs.get(key)) {
+    if let (Some((shares, avg, fee, fee_usdt)), Some(recorder), Some(rec)) = (priced, &t.recorder, t.recs.get(key)) {
         // (for the recording: what the fills really cost, the moment Predict's match events gave it)
-        let fields = json!({"filled": shares, "avg": avg, "fee": fee});
+        let mut fields = json!({"filled": shares, "avg": avg, "fee": fee});
+        if let Some(usd) = fee_usdt {
+            fields["fee_usdt"] = json!(usd);
+        }
         recorder.order(&rec.s("market_id"), "price", crate::util::now_ms(), hash, fields);
     }
     if let Some((was, is)) = fixed {

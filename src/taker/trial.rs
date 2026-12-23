@@ -12,7 +12,7 @@ use crate::predict::{FINAL_STATUSES, Gate, MarketInfo, Pacer, book_up_first, del
 use crate::predict::{parse_market, wei_units};
 use crate::stream::WalletFeed;
 use crate::util::{bj, brief_error, g, py_str, stamp_ms, truthy};
-use crate::wallet::{MAX_SALT, build_order, keccak, limit_amounts, market_body, to_wei};
+use crate::wallet::{MAX_SALT, Protocol, build_order, keccak, limit_amounts, market_body, to_wei};
 
 pub const TRIAL_NAME: &str = "小单实测";
 pub const TRIAL_USAGE: &str = "用法：/trial（发约 21 张 $1 的市价买单，每张最高 1¢，不会成交，约半分钟）｜/trial buy（另外真实买入约 $1 的涨）｜/trial last（再看一遍上一次的结果）";
@@ -645,8 +645,9 @@ impl Ctx {
         let seed = keccak(format!("trial|{}|{n}", self.at).as_bytes());
         let salt = u64::from_be_bytes([seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7]]) % MAX_SALT;
         let expires = self.pace.wall(self.pace.ms()) / 1000 + TRIAL_EXPIRY_S;
-        let order = build_order(&self.wallet, &self.token, amounts.maker, amounts.taker, self.info.fee_bps, expires, salt);
-        let (digest, signature) = self.wallet.sign_order(&order, self.info.neg_risk, self.info.yield_bearing)?;
+        let (exchange, bps) = (self.info.exchange(), self.info.fee_bps);
+        let order = build_order(&self.wallet, exchange, &self.token, amounts.maker, amounts.taker, bps, expires, salt);
+        let (digest, signature) = self.wallet.sign_order(&order)?;
         // (its hash as the wallet gives it: "0x" and hex digits in small letters — what Predict's reads and events are matched by)
         Ok((Rc::new(market_body(&order, &signature, &digest, amounts.price_per_share, skip)), digest))
     }
@@ -659,7 +660,7 @@ impl Ctx {
 
 /// One order out, and what came back: when it was handed over (ms of the trial), its round trip, its wait and its
 /// connection, Predict's answer — taken ("ok"), refused, never sent, or not known ("lost": Predict may hold it).
-async fn send(me: &Me, api: &PredictApi, pace: &Pace, body: Rc<Vec<u8>>, hash: &str) -> Obj {
+async fn send(me: &Me, api: &PredictApi, protocol: Protocol, pace: &Pace, body: Rc<Vec<u8>>, hash: &str) -> Obj {
     // (judged again right before its bytes leave, as a rule order is: the switch, the pause, the stop)
     let gate: Gate = {
         let weak = Rc::downgrade(me);
@@ -671,7 +672,7 @@ async fn send(me: &Me, api: &PredictApi, pace: &Pace, body: Rc<Vec<u8>>, hash: &
         })
     };
     let sent = pace.ms();
-    let answer = api.create_order(body, Some(gate)).await;
+    let answer = api.create_order(protocol, body, Some(gate)).await;
     let mut order = crate::obj! {
         "sent" => sent, "ms" => pace.ms() - sent, "hash" => hash, "id" => "", "queued" => 0, "connect" => Value::Null,
         "code" => "", "error" => "", "locked" => Value::Null, "locked_raw" => "", "limits" => "", "final" => "",
@@ -703,9 +704,9 @@ async fn send(me: &Me, api: &PredictApi, pace: &Pace, body: Rc<Vec<u8>>, hash: &
     order
 }
 
-pub async fn word(api: &PredictApi, hash: &str) -> Word {
+pub async fn word(api: &PredictApi, protocol: Protocol, hash: &str) -> Word {
     let mut word = Word { status: "查不到".into(), filled: 0.0, error: String::new(), fields: String::new(), id: String::new() };
-    match api.order("", hash).await {
+    match api.order(protocol, "", hash).await {
         Ok(Some(row)) => {
             word.status = plain(&row.s("status").to_uppercase());
             word.filled = wei_units(row.get("amountFilled")).unwrap_or(0.0);
@@ -724,7 +725,7 @@ pub async fn word(api: &PredictApi, hash: &str) -> Word {
 /// One read of the account's orders of a status: is this order among them, where, of how many.
 async fn listed(ctx: &Ctx, status: &str, order: &Obj) -> Value {
     let began = ctx.pace.ms();
-    let answer = ctx.api.orders_list(status).await;
+    let answer = ctx.api.orders_list(ctx.info.protocol, status).await;
     let at = ctx.pace.ms();
     let mut out = crate::obj! {"at" => at - order.i("sent"), "status" => status, "ms" => at - began, "found" => false,
                                "index" => 0, "count" => 0, "error" => ""};
@@ -792,7 +793,7 @@ async fn follow(ctx: &Ctx, order: &mut Obj, lists: bool) -> (Vec<Value>, Vec<Val
     let (mut reads, mut list, mut fields) = (vec![], vec![], String::new());
     for (k, at) in TRIAL_READS_MS.iter().enumerate() {
         ctx.pace.until(sent + at).await;
-        let w = word(&ctx.api, order.sv("hash")).await;
+        let w = word(&ctx.api, ctx.info.protocol, order.sv("hash")).await;
         reads.push(json!({"at": ctx.pace.ms() - sent, "status": w.status, "filled": jf(w.filled), "error": w.error}));
         if read_into(order, &w) {
             fields = w.fields;
@@ -806,7 +807,9 @@ async fn follow(ctx: &Ctx, order: &mut Obj, lists: bool) -> (Vec<Value>, Vec<Val
     }
     ctx.pace.until(sent + TRIAL_SETTLE_MS).await;
     let last = order.sv("final").to_string();
-    if lists && FINAL_STATUSES.contains(&last.as_str()) {
+    // (the second protocol lists no order that closed without a fill)
+    let listed_there = ctx.info.protocol == Protocol::Legacy || last == "FILLED";
+    if lists && listed_there && FINAL_STATUSES.contains(&last.as_str()) {
         list.push(listed(ctx, &last, order).await);
     }
     (reads, list, fields)
@@ -829,7 +832,7 @@ async fn withdraw_open(ctx: &Ctx, orders: &[Obj]) -> (String, bool) {
     }
     let nameless = open.len() - ids.len();
     let more = if nameless > 0 { format!("，另有 {nameless} 张没有订单号") } else { String::new() };
-    match ctx.api.remove_orders(&ids).await {
+    match ctx.api.remove_orders(ctx.info.protocol, &ids).await {
         Ok((gone, noop)) => {
             let removed = ids.iter().filter(|id| gone.contains(id)).count();
             let nothing = ids.iter().filter(|id| !gone.contains(id) && noop.contains(id)).count();
@@ -878,7 +881,7 @@ async fn book_moved(ctx: &Ctx) -> String {
 async fn step_one(ctx: &Ctx) -> Result<Obj, String> {
     budget_wait(&ctx.api, TRIAL_BUDGET_WAIT_S).await;
     let (body, hash) = ctx.order(TRIAL_CENT, TRIAL_SHARES, false).map_err(unmade)?;
-    let mut order = send(&ctx.me, &ctx.api, &ctx.pace, body, &hash).await;
+    let mut order = send(&ctx.me, &ctx.api, ctx.info.protocol, &ctx.pace, body, &hash).await;
     let mut step = crate::obj! {"kind" => "one", "skip" => false, "reads" => json!([]), "lists" => json!([]), "fields" => "",
     "withdrawn" => "", "resting" => false};
     if matches!(order.sv("result"), "ok" | "lost") {
@@ -910,8 +913,9 @@ async fn step_burst(ctx: &Ctx, skip: bool) -> Result<Obj, String> {
         ctx.pace.until(begin + k as i64 * TRIAL_GAP_MS).await;
         let (body, hash) = ctx.order(TRIAL_CENT, TRIAL_SHARES, skip).map_err(unmade)?;
         let (me, api, pace, slots) = (ctx.me.clone(), ctx.api.clone(), ctx.pace.clone(), slots.clone());
+        let protocol = ctx.info.protocol;
         tasks.extend(crate::sync::start_now(async move {
-            let order = send(&me, &api, &pace, body, &hash).await;
+            let order = send(&me, &api, protocol, &pace, body, &hash).await;
             slots.borrow_mut()[k] = Some(order);
         }));
     }
@@ -925,7 +929,7 @@ async fn step_burst(ctx: &Ctx, skip: bool) -> Result<Obj, String> {
         if !matches!(order.sv("result"), "ok" | "lost") {
             continue;
         }
-        let w = word(&ctx.api, order.sv("hash")).await;
+        let w = word(&ctx.api, ctx.info.protocol, order.sv("hash")).await;
         read_into(order, &w);
         let events = ctx.events(order);
         order.insert("events".into(), events);
@@ -960,7 +964,7 @@ async fn step_buy(ctx: &Ctx) -> Result<Obj, String> {
     step.insert("ask".into(), json!(ask));
     step.insert("shares".into(), jf(shares));
     let (body, hash) = ctx.order(cap as f64 / 100.0, shares, false).map_err(unmade)?;
-    let mut order = send(&ctx.me, &ctx.api, &ctx.pace, body, &hash).await;
+    let mut order = send(&ctx.me, &ctx.api, ctx.info.protocol, &ctx.pace, body, &hash).await;
     if matches!(order.sv("result"), "ok" | "lost") {
         let (reads, _, fields) = follow(ctx, &mut order, false).await;
         order.insert("events".into(), ctx.events(&order));
@@ -975,7 +979,7 @@ async fn step_buy(ctx: &Ctx) -> Result<Obj, String> {
                 }
                 step.insert("exec_reads".into(), json!(k + 1));
                 // (a read that failed is one read made, said with why: the next one is waited for)
-                let rows = match ctx.api.matches(std::slice::from_ref(&hash)).await {
+                let rows = match ctx.api.matches(ctx.info.protocol, std::slice::from_ref(&hash)).await {
                     Ok((rows, _)) => {
                         step.insert("exec_error".into(), json!(""));
                         rows
@@ -1115,8 +1119,8 @@ async fn run_trial(me: &Me, buy: bool) -> String {
         Ok(None) => return "❌ 找不到正在进行的 BTC 15 分钟市场，稍后再发 /trial".into(),
         Err(e) => return format!("❌ 读不到 BTC 15 分钟市场：{}", clean(&e)),
     };
-    if crate::predict::other_protocol(&market) {
-        return format!("❌ {TRIAL_NAME}没做：BTC 15 分钟{NEW_PROTOCOL}");
+    if crate::predict::protocol_of(&market).is_none() {
+        return format!("❌ {TRIAL_NAME}没做：BTC 15 分钟{UNKNOWN_PROTOCOL}");
     }
     match api.market(&market.s("id"), false).await {
         Ok(details) => {
@@ -1152,7 +1156,14 @@ async fn run_trial(me: &Me, buy: bool) -> String {
             g(TRIAL_CENT * 100.0)
         );
     }
-    let need = if buy { TRIAL_BUY_USD } else { TRIAL_USD };
+    let need = info.most(if buy { TRIAL_BUY_USD } else { TRIAL_USD });
+    if info.protocol == Protocol::Predict {
+        // (its exchange is approved for once, by hand: not yet, and every order would be refused for that alone)
+        let read = super::flow::read_allowance(me, info.exchange()).await;
+        if read.is_ok_and(|(_, amount)| amount < to_wei(need)) {
+            return format!("❌ {TRIAL_NAME}没做：{}", super::look::approval_word(info.exchange()));
+        }
+    }
     // (the balance is kept read while trading is on; paper and off read none: read now, an old one again)
     let stale = {
         let t = me.borrow();
@@ -1213,13 +1224,17 @@ async fn run_trial(me: &Me, buy: bool) -> String {
             "skip" => step_burst(&ctx, true).await,
             _ => step_buy(&ctx).await,
         };
-        let step = match step {
+        let mut step = match step {
             Ok(step) => step,
             Err(e) => {
                 stopped = e;
                 break;
             }
         };
+        if ctx.info.protocol == Protocol::Predict {
+            let cap = if step.sv("kind") == "buy" { step.f("cap") / 100.0 } else { TRIAL_CENT };
+            step.insert("most".into(), jf(ctx.info.most(cap))); // (what a share may cost with Predict's fee on top)
+        }
         let orders: Vec<Obj> = step.arr("orders").iter().filter_map(|o| o.as_object().cloned()).collect();
         let one = step.sv("kind") == "one";
         let resting = step.t("resting");

@@ -8,7 +8,7 @@ use crate::store::Store;
 use crate::stream::BookStream;
 use crate::taker::{self, Me, Parts, Taker, control, flow, look, orders};
 use crate::util::{Obj, Py, RemoteError, Res, day_of};
-use crate::wallet::Wallet;
+use crate::wallet::{PREDICT_EXCHANGE, Protocol, Wallet};
 use base64::Engine;
 use futures_util::future::LocalBoxFuture;
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 mod confirm;
 mod ledger;
+mod second;
 mod service;
 mod timing;
 
@@ -42,8 +43,32 @@ pub fn market_of(mid: &str, slug: &str, status: &str) -> Obj {
     v.as_object().cloned().unwrap_or_default()
 }
 
+/// The same market on Predict's second protocol: its outcomes' ids there, one past the other.
+pub const POSITION_UP: &str = "906848064663402053215940918584027229085632884270075637995484324021189738496";
+pub const POSITION_DOWN: &str = "906848064663402053215940918584027229085632884270075637995484324021189738497";
+
 /// What happens meanwhile, given a request's path.
 pub type PathHook = Rc<dyn Fn(&str)>;
+
+/// A request's path as the fake answers it: what follows "/v1" — one of the second protocol's whole ("/v2/…").
+fn path_of(url: &str) -> String {
+    url.find("/v2/").map(|i| url[i..].to_string()).unwrap_or_else(|| url.split("/v1").nth(1).unwrap_or("").to_string())
+}
+
+/// An order request's order, on either protocol.
+pub fn order_in(body: &Value) -> &Value {
+    if body["data"]["order"].is_object() { &body["data"]["order"] } else { &body["order"] }
+}
+
+/// Whether an order of the fake's (a row of ``orders``) is one of the second protocol's.
+fn second(row: &Obj) -> bool {
+    row.sv("protocol") == "PREDICT"
+}
+
+/// A refusal with the name Predict gives it.
+pub fn refusal(code: &str) -> RemoteError {
+    RemoteError { code: code.into(), ..RemoteError::new(format!("HTTP 400: {code}")) }
+}
 
 /// What PredictApi asks of Predict, answered from maps; every request recorded.
 #[derive(Default)]
@@ -79,6 +104,8 @@ pub struct FakePredict {
     /// the taker's clock, moved on by ``book_ms`` while a REST book read is out
     pub clock: RefCell<Option<Rc<Cell<i64>>>>,
     pub book_ms: Cell<i64>,
+    /// the chain's nodes this slow (s) to answer
+    pub chain_delay: Cell<f64>,
     /// Predict this slow (s) to answer a market's details (its matching status)
     pub market_delay: Cell<f64>,
     /// … and to answer the requests whose path begins so
@@ -90,7 +117,8 @@ pub struct FakePredict {
     /// not answered for half a minute
     pub order_reads: RefCell<std::collections::VecDeque<&'static str>>,
     /// a cancel answered without naming the ids ("silent": carried out all the same; "ignored": not carried out), naming
-    /// them as nothing to do ("noop": filled or gone already), or naming them as withdrawn and not carrying it out ("phantom")
+    /// them as nothing to do ("noop": filled or gone already), or naming them as withdrawn and not carrying it out ("phantom");
+    /// on the second protocol also "pending" and "rejected", so named and not carried out
     pub remove_mode: Cell<&'static str>,
     /// the USDT allowance per exchange (wallet::EXCHANGES key); one not named has ``chain_allowed``
     pub allowed_by: RefCell<HashMap<&'static str, u128>>,
@@ -133,8 +161,10 @@ pub struct FakePredict {
     /// whole answers to give instead, page by page: the first to a request that names no cursor, then the one after the
     /// page whose ``cursor`` the request names
     pub match_pages: RefCell<Vec<Value>>,
-    /// an account's fills (GET /orders/matches?signerAddress=…): its events, given out so many to a page, within the time asked
+    /// an account's fills (GET /orders/matches?signerAddress=…): its events, given out so many to a page, within the time asked;
+    /// those of the second protocol
     pub account_events: RefCell<HashMap<String, Vec<Value>>>,
+    pub second_events: RefCell<HashMap<String, Vec<Value>>>,
     pub account_page: Cell<usize>,
     /// each order's limit (its pricePerShare, wei) by its hash
     pub limits: RefCell<HashMap<String, u128>>,
@@ -183,6 +213,18 @@ pub fn match_event(hash: &str, shares: u128, price: u128, bps: u128) -> Value {
                "outcome": {"name": "Up", "indexSet": 1, "onChainId": TOKEN_UP}, "fee": {"amount": fee.to_string(), "type": "SHARES"}})
     };
     json!({"market": {"id": 77001}, "taker": party(hash, "Bid", fee), "makers": [party("0xmaker", "Ask", 0)],
+           "amountFilled": shares.to_string(), "priceExecuted": price.to_string(), "transactionHash": format!("0xtx{hash}{shares}"),
+           "settlementId": format!("s{hash}{shares}"), "executedAt": "2026-12-04T00:06:46.000Z"})
+}
+
+/// A match event as the second protocol states one (tests/vectors/predict-rust.json: one of the test network's): ``shares`` (wei)
+/// of the order ``hash`` bought as the taker at ``price``, ``fee`` in USDT (wei) — its market by its id, its outcome by that one's.
+pub fn second_event(hash: &str, shares: u128, price: u128, fee: u128) -> Value {
+    let party = |hash: &str, position: &str, price: u128, fee: u128| {
+        json!({"amount": shares.to_string(), "fee": fee.to_string(), "hash": hash, "positionId": position, "price": price.to_string(),
+               "side": "BID", "signer": "0xsigner"})
+    };
+    json!({"marketId": 77001, "taker": party(hash, POSITION_UP, price, fee), "makers": [party("0xmaker", POSITION_DOWN, WEI - price, 0)],
            "amountFilled": shares.to_string(), "priceExecuted": price.to_string(), "transactionHash": format!("0xtx{hash}{shares}"),
            "settlementId": format!("s{hash}{shares}"), "executedAt": "2026-12-04T00:06:46.000Z"})
 }
@@ -259,8 +301,11 @@ impl FakePredict {
         let hash = order["hash"].as_str().unwrap_or("").to_lowercase();
         let shares: u128 = order["takerAmount"].as_str().unwrap_or("0").parse().unwrap_or(0);
         let limit: u128 = data["pricePerShare"].as_str().unwrap_or("0").parse().unwrap_or(0);
-        let row = json!({"id": oid, "status": "OPEN", "strategy": "MARKET", "amount": shares.to_string(), "amountFilled": "0",
-                         "placed": now, "order": {"hash": hash, "salt": order["salt"]}});
+        let mut row = json!({"id": oid, "status": "OPEN", "strategy": "MARKET", "amount": shares.to_string(), "amountFilled": "0",
+                             "placed": now, "order": {"hash": hash, "salt": order["salt"]}});
+        if data["protocol"] == "PREDICT" {
+            row["protocol"] = json!("PREDICT");
+        }
         self.orders.borrow_mut().insert(hash.clone(), row.as_object().cloned().unwrap_or_default());
         self.limits.borrow_mut().insert(hash.clone(), limit);
         if self.feed.borrow().is_some() {
@@ -285,11 +330,15 @@ impl FakePredict {
                            "remainderCancelled": "0", "settlementIds": ["s1"]}),
                 );
                 event("orderTransactionSubmitted", now + bump + 30, json!({"settlementId": "s1", "kind": "PURCHASE", "isMaker": false, "fill": fill}));
-                let fee = shares / 10_000 * self.match_fee_bps.get() * ask.min(WEI - ask) / ask;
+                let fee = if data["protocol"] == "PREDICT" {
+                    (self.fee_v2(shares, ask).to_string(), "COLLATERAL")
+                } else {
+                    ((shares / 10_000 * self.match_fee_bps.get() * ask.min(WEI - ask) / ask).to_string(), "SHARES")
+                };
                 event(
                     "orderTransactionSuccess",
                     now + bump + 2100,
-                    json!({"settlementId": "s1", "isMaker": false, "fill": fill, "fee": {"amountWei": fee.to_string(), "type": "SHARES"}}),
+                    json!({"settlementId": "s1", "isMaker": false, "fill": fill, "fee": {"amountWei": fee.0, "type": fee.1}}),
                 );
             } else {
                 event("orderNotAccepted", now + bump + 1, json!({"reason": "noMarketMatch", "settlementId": null}));
@@ -303,13 +352,40 @@ impl FakePredict {
         self.markets.borrow_mut().insert(mid.to_string(), market_of(mid, slug, status));
     }
 
+    /// list() on Predict's second protocol: its category names it, its outcomes have ids of their own there (as the test
+    /// network lists such a market: tests/vectors/predict-rust.json).
+    pub fn list_second(&self, mid: &str, slug: &str, status: &str) {
+        self.list(mid, slug, status);
+        self.protocols.borrow_mut().insert(slug.to_string(), "PREDICT".into());
+        let mut markets = self.markets.borrow_mut();
+        let market = markets.get_mut(mid).unwrap();
+        let outcome = |name: &str, set: i64, id: &str| json!({"name": name, "indexSet": set, "onChainId": id, "positionId": id, "status": null});
+        market.insert("outcomes".into(), json!([outcome("Up", 1, POSITION_UP), outcome("Down", 2, POSITION_DOWN)]));
+        for (k, v) in [("makerFeeBps", 0), ("feeExponent", 1), ("decimalPrecision", 2)] {
+            market.insert(k.into(), json!(v));
+        }
+    }
+
     fn ok(data: Value) -> Res<Vec<u8>> {
         Ok(serde_json::to_vec(&json!({"success": true, "data": data})).unwrap_or_default())
+    }
+
+    /// Whether a market listed is on the second protocol, by its category.
+    fn on_second(&self, market: &Obj) -> bool {
+        self.protocols.borrow().get(market.sv("categorySlug")).is_some_and(|p| p == "PREDICT")
+    }
+
+    /// Whether ``id`` is an outcome of a market listed on the protocol (``of_second``).
+    fn outcome_there(&self, id: &str, of_second: bool) -> bool {
+        self.markets.borrow().values().any(|m| self.on_second(m) == of_second && m.arr("outcomes").iter().any(|o| o.sv("onChainId") == id))
     }
 
     fn answer(&self, method: &str, path: &str, body: Option<&[u8]>) -> Res<Vec<u8>> {
         self.calls.borrow_mut().push(format!("{method} {path}"));
         let not_found = || Err(RemoteError::new("HTTP 404: not found"));
+        if path.starts_with("/v2/") {
+            return self.answer_second(method, path, body);
+        }
         if let (true, Some(error)) = (path.starts_with("/auth"), self.auth_error.borrow().as_ref()) {
             return Err(RemoteError::new(error.clone()));
         }
@@ -384,6 +460,11 @@ impl FakePredict {
                 return Err(error);
             }
             let order = &body["data"]["order"];
+            // (a market that moved to the second protocol: the ids its outcomes had are nobody's any more)
+            let moved = self.markets.borrow().values().any(|m| self.on_second(m));
+            if moved && !self.outcome_there(order["tokenId"].as_str().unwrap_or(""), false) {
+                return Err(refusal("create_order_market_token_not_found"));
+            }
             // (as Predict answers an order signed to expire within two minutes of its arrival)
             let expiration: i64 = order["expiration"].as_str().unwrap_or("0").parse().unwrap_or(0);
             if let Some(clock) = self.clock.borrow().as_ref() {
@@ -424,6 +505,10 @@ impl FakePredict {
                 return Err(RemoteError::new("HTTP 400: order id is invalid"));
             }
             self.removed.borrow_mut().extend(ids.clone());
+            // (an order of the second protocol is nothing to this endpoint)
+            if self.orders.borrow().values().any(|row| second(row) && ids.contains(&row.s("id"))) {
+                return Self::ok(json!({"removed": [], "noop": ids}));
+            }
             let mode = self.remove_mode.get();
             if mode != "ignored" && mode != "phantom" {
                 for row in self.orders.borrow_mut().values_mut() {
@@ -448,17 +533,8 @@ impl FakePredict {
             if mode == "error" {
                 return Err(RemoteError::new("HTTP 503: matches unavailable"));
             }
-            if let Some(address) = query.split(['?', '&']).find_map(|part| part.strip_prefix("signerAddress=")) {
-                let word = |name: &str| query.split(['?', '&']).find_map(|part| part.strip_prefix(name)).unwrap_or("");
-                let (after, before) = (word("executedAfter=").parse::<i64>().unwrap(), word("executedBefore=").parse::<i64>().unwrap());
-                let at = |row: &Value| crate::util::stamp_ms(&row.s("executedAt")).unwrap();
-                let mut rows = self.account_events.borrow().get(address).cloned().unwrap_or_default();
-                rows.retain(|row| after < at(row) && at(row) < before);
-                rows.sort_by_key(|row| std::cmp::Reverse(at(row)));
-                let from: usize = word("after=").parse().unwrap_or(0);
-                let to = rows.len().min(from + self.account_page.get().max(1));
-                let next = if to < rows.len() { json!(to.to_string()) } else { Value::Null };
-                return Ok(serde_json::to_vec(&json!({"success": true, "cursor": next, "data": rows[from..to]})).unwrap_or_default());
+            if query.contains("signerAddress=") {
+                return self.account_page(query, &self.account_events);
             }
             let pages = self.match_pages.borrow();
             if !pages.is_empty() {
@@ -473,14 +549,9 @@ impl FakePredict {
             let named = query.split(['?', '&']).find_map(|part| part.strip_prefix("orderHashes=")).unwrap_or("");
             let mut rows = vec![];
             for hash in named.split(',').map(str::to_lowercase) {
-                let filled: u128 = self.orders.borrow().get(&hash).map(|row| row.s("amountFilled").parse().unwrap_or(0)).unwrap_or(0);
-                let filled = if mode == "half" { filled / 2 } else { filled };
-                if filled == 0 || mode == "none" {
-                    continue;
+                if let Some((filled, price)) = self.fills_of(&hash, mode, false) {
+                    rows.push(match_event(&hash, filled, price, self.match_fee_bps.get()));
                 }
-                let limit = self.limits.borrow().get(&hash).copied().unwrap_or(0);
-                let price = if self.exec_price.get() > 0 { self.exec_price.get() } else { limit };
-                rows.push(match_event(&hash, filled, price, self.match_fee_bps.get()));
             }
             return Self::ok(json!(rows));
         }
@@ -490,7 +561,8 @@ impl FakePredict {
             }
             self.settle();
             let status = query.split('&').find_map(|part| part.strip_prefix("status=")).unwrap_or("OPEN");
-            let mut rows: Vec<Obj> = self.orders.borrow().values().filter(|row| row.sv("status") == status).cloned().collect();
+            let mut rows: Vec<Obj> =
+                self.orders.borrow().values().filter(|row| !second(row) && row.sv("status") == status).cloned().collect();
             // (the newest first)
             rows.sort_by_key(|row| std::cmp::Reverse(row.s("id").trim_start_matches("id").parse::<i64>().unwrap_or(0)));
             return Self::ok(json!(rows));
@@ -503,10 +575,216 @@ impl FakePredict {
                 "missing" => return not_found(),
                 _ => {}
             }
-            let Some(row) = self.orders.borrow().get(&hash.to_lowercase()).cloned() else { return not_found() };
+            let Some(row) = self.orders.borrow().get(&hash.to_lowercase()).filter(|row| !second(row)).cloned() else {
+                return not_found();
+            };
             return Self::ok(Value::Object(row));
         }
         Err(RemoteError::new(format!("HTTP 404: {path}")))
+    }
+
+    /// An account's fills, a page of them, as the query asks.
+    fn account_page(&self, query: &str, events: &RefCell<HashMap<String, Vec<Value>>>) -> Res<Vec<u8>> {
+        let word = |name: &str| query.split(['?', '&']).find_map(|part| part.strip_prefix(name)).unwrap_or("");
+        let (after, before) = (word("executedAfter=").parse::<i64>().unwrap(), word("executedBefore=").parse::<i64>().unwrap());
+        let at = |row: &Value| crate::util::stamp_ms(&row.s("executedAt")).unwrap();
+        let mut rows = events.borrow().get(word("signerAddress=")).cloned().unwrap_or_default();
+        rows.retain(|row| after < at(row) && at(row) < before);
+        rows.sort_by_key(|row| std::cmp::Reverse(at(row)));
+        let from: usize = word("after=").parse().unwrap_or(0);
+        let to = rows.len().min(from + self.account_page.get().max(1));
+        let next = if to < rows.len() { json!(to.to_string()) } else { Value::Null };
+        Ok(serde_json::to_vec(&json!({"success": true, "cursor": next, "data": rows[from..to]})).unwrap_or_default())
+    }
+
+    /// What of an order the match events of its protocol account for now, and at what price (wei): None for one with no fill, of
+    /// the other protocol, or no event yet.
+    fn fills_of(&self, hash: &str, mode: &str, of_second: bool) -> Option<(u128, u128)> {
+        let filled: u128 = self.orders.borrow().get(hash).filter(|row| second(row) == of_second)?.s("amountFilled").parse().unwrap_or(0);
+        let filled = if mode == "half" { filled / 2 } else { filled };
+        let limit = self.limits.borrow().get(hash).copied().unwrap_or(0);
+        let price = if self.exec_price.get() > 0 { self.exec_price.get() } else { limit };
+        (filled > 0 && mode != "none").then_some((filled, price))
+    }
+
+    /// The second protocol's fee on a fill, in USDT (wei): rate × p(1 − p) × shares.
+    fn fee_v2(&self, shares: u128, price: u128) -> u128 {
+        (self.match_fee_bps.get() * (price * (WEI - price) / WEI) / 10_000) * (shares / 10_000_000_000) / 100_000_000
+    }
+
+    /// An order asked of the second protocol, checked as Predict documents it (its fields and their kinds, its amounts, its
+    /// hash and signature, its outcome, its expiry, the exchange's allowance): its hash, its shares, its price, whether it takes.
+    fn check_second(&self, body: &Value) -> Res<(String, u128, u128, bool)> {
+        let keys = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<HashSet<String>>()).unwrap_or_default();
+        let named = |names: &str| names.split(' ').map(String::from).collect::<HashSet<String>>();
+        let taking = body["timeInForce"] == "IOC";
+        let (mut given, mut terms) = (keys(body), named("order price timeInForce selfTradePrevention"));
+        if taking {
+            given.remove("reservedBalancePolicy");
+            terms.extend(named("slippageBps isMinAmountOut"));
+        }
+        let order = &body["order"];
+        let whole = |v: &Value| v.as_str().and_then(|s| s.parse::<u128>().ok());
+        let shape = given == terms
+            && (taking || body["timeInForce"] == "GTD")
+            && body["selfTradePrevention"] == "CANCEL_TAKER"
+            && keys(order) == named("salt maker positionId makerAmount takerAmount side expiration builder signature hash")
+            && order["builder"].is_null()
+            && order["side"] == 0;
+        let amounts = (whole(&order["makerAmount"]), whole(&order["takerAmount"]), whole(&body["price"]), whole(&order["salt"]));
+        let ((Some(pays), Some(gets), Some(price), Some(salt)), Some(expires), true) = (amounts, order["expiration"].as_i64(), shape) else {
+            return Err(refusal("bad_request"));
+        };
+        let text = |k: &str| order[k].as_str().unwrap_or("").to_string();
+        if !self.outcome_there(&text("positionId"), true) {
+            return Err(refusal("create_order_position_not_found"));
+        }
+        let wallet = Wallet::new(KEY, 56, "").unwrap();
+        let signed = crate::wallet::build_order(&wallet, PREDICT_EXCHANGE, &text("positionId"), pays, gets, 0, expires, salt as u64);
+        let (hash, signature) = wallet.sign_order(&signed).unwrap();
+        // (the price × the shares, exactly for an order that rests)
+        let worth = (price / 100_000_000) * (gets / 10_000_000_000);
+        let now = self.now() / 1000;
+        for (wrong, code) in [
+            (text("maker") != wallet.maker, "create_order_maker_signer_mismatch"),
+            (text("hash") != hash, "create_order_hash_mismatch"),
+            (text("signature") != signature, "create_order_contract_invalid_signature"),
+            (if taking { pays < worth / 100 * 99 } else { pays != worth }, "create_order_limit_amounts_mismatch"),
+            (price % 10_000_000_000_000_000 != 0, "create_order_price_precision_too_high"),
+            (pays < WEI, "create_order_min_order_value_not_met"),
+            (expires < now + 120, "create_order_expiry_too_soon"),
+            (expires > now + 30 * 86_400, "create_order_expiry_too_far"),
+            (
+                self.allowed_by.borrow().get(PREDICT_EXCHANGE).copied().unwrap_or(self.chain_allowed.get()) < pays,
+                "create_order_insufficient_collateral_allowance",
+            ),
+        ] {
+            if wrong {
+                return Err(refusal(code));
+            }
+        }
+        Ok((hash, gets, price, taking))
+    }
+
+    /// The second protocol's endpoints ("/v2/…"), as Predict documents them: only its own orders are known there.
+    fn answer_second(&self, method: &str, path: &str, body: Option<&[u8]>) -> Res<Vec<u8>> {
+        let said: Value = serde_json::from_slice(body.unwrap_or(b"{}")).unwrap_or_default();
+        assert!(said.get("data").is_none(), "nothing asked there is wrapped: {said}");
+        if path == "/v2/orders" && method == "POST" {
+            if said.as_object().is_none_or(|o| o.is_empty()) {
+                return Err(RemoteError::new(self.empty_order_answer.borrow().clone()));
+            }
+            if let Some(error) = self.create_error.borrow_mut().take() {
+                return Err(error);
+            }
+            let (hash, shares, price, taking) = self.check_second(&said)?;
+            if taking {
+                return self.market_order(&json!({"order": said["order"], "pricePerShare": said["price"], "protocol": "PREDICT",
+                                                 "reservedBalancePolicy": said["reservedBalancePolicy"]}));
+            }
+            let (oid, filled) = (format!("id{}", self.created.borrow().len()), ((self.fill_on_create.get() * 1e18) as u128).min(shares));
+            let (status, filled) = match (self.stp_cancel.get(), filled >= shares) {
+                (true, _) => ("CANCELLED", 0),
+                (_, true) => ("FILLED", filled),
+                _ => ("OPEN", filled),
+            };
+            let row = json!({"id": oid, "status": status, "amount": shares.to_string(), "amountFilled": filled.to_string(),
+                             "protocol": "PREDICT", "order": {"hash": hash}});
+            self.orders.borrow_mut().insert(hash.clone(), row.as_object().cloned().unwrap());
+            self.limits.borrow_mut().insert(hash.clone(), price);
+            return Self::ok(json!({"orderId": oid, "orderHash": hash}));
+        }
+        if path == "/v2/orders/remove" {
+            if self.fail.borrow().contains("remove") {
+                return Err(RemoteError::new("HTTP 503: remove unavailable"));
+            }
+            assert_eq!(said.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["ids".to_string()]), "{said}");
+            let ids: Vec<String> = said.arr("ids").iter().map(crate::util::py_str).collect();
+            self.removed.borrow_mut().extend(ids.clone());
+            let mode = self.remove_mode.get();
+            let (mut removed, mut noop, mut left) = (vec![], vec![], vec![]);
+            for id in ids {
+                let mut orders = self.orders.borrow_mut();
+                match orders.values_mut().find(|row| second(row) && row.sv("id") == id && row.sv("status") == "OPEN") {
+                    None => noop.push(id),
+                    Some(_) if ["pending", "rejected", "ignored"].contains(&mode) => left.push(id),
+                    Some(_) if mode == "noop" => noop.push(id),
+                    Some(row) => {
+                        row.insert("status".into(), json!("CANCELLED"));
+                        removed.push(id);
+                    }
+                }
+            }
+            let named = |which: &str| if mode == which { json!(left) } else { json!([]) };
+            return Ok(serde_json::to_vec(&json!({"success": true, "removed": removed, "noop": noop, "rejected": named("rejected"),
+                                                 "pending": named("pending")}))
+            .unwrap_or_default());
+        }
+        if let (Some(query), "GET") = (path.strip_prefix("/v2/orders/matches"), method) {
+            let mode = self.match_script.borrow_mut().pop_front().unwrap_or(self.match_mode.get());
+            if mode == "error" {
+                return Err(RemoteError::new("HTTP 503: matches unavailable"));
+            }
+            if query.contains("signerAddress=") {
+                return self.account_page(query, &self.second_events);
+            }
+            let named = query.split(['?', '&']).find_map(|part| part.strip_prefix("orderHashes=")).unwrap_or("");
+            assert!(named.split(',').count() <= 25, "{query}");
+            let fills = named.split(',').map(str::to_lowercase).filter_map(|hash| {
+                self.fills_of(&hash, mode, true).map(|(filled, price)| second_event(&hash, filled, price, self.fee_v2(filled, price)))
+            });
+            return Self::ok(json!(fills.collect::<Vec<_>>()));
+        }
+        if let (Some(query), "GET") = (path.strip_prefix("/v2/orders?"), method) {
+            if self.fail.borrow().contains("list") {
+                return Err(RemoteError::new("HTTP 503: orders unavailable"));
+            }
+            self.settle();
+            // (its open ones that rest, and as "FILLED" the closed ones that filled at least in part: none else is listed)
+            let status = query.split('&').find_map(|part| part.strip_prefix("status=")).unwrap_or("OPEN");
+            let listed = |row: &Obj| match status {
+                "OPEN" => row.sv("status") == "OPEN" && row.sv("strategy") != "MARKET",
+                "FILLED" => row.sv("status") != "OPEN" && row.sv("amountFilled") != "0",
+                other => panic!("no such list on the second protocol: {other}"),
+            };
+            let orders = self.orders.borrow();
+            let mut rows: Vec<(&String, &Obj)> = orders.iter().filter(|(_, row)| second(row) && listed(row)).collect();
+            rows.sort_by_key(|(_, row)| std::cmp::Reverse(row.s("id").trim_start_matches("id").parse::<i64>().unwrap_or(0)));
+            return Self::ok(json!(rows.into_iter().map(|(hash, row)| self.second_row(hash, row)).collect::<Vec<_>>()));
+        }
+        if let Some(hash) = path.strip_prefix("/v2/orders/") {
+            self.settle();
+            match self.order_reads.borrow_mut().pop_front().unwrap_or("") {
+                "empty" => return Self::ok(json!({})),
+                "timeout" => return Err(RemoteError::new("网络错误 (TimeoutError: timed out)")),
+                "missing" => return Err(RemoteError::new("HTTP 404: not found")),
+                _ => {}
+            }
+            let hash = hash.to_lowercase();
+            return match self.orders.borrow().get(&hash).filter(|row| second(row)) {
+                Some(row) => Self::ok(self.second_row(&hash, row)),
+                None => Err(RemoteError::new("HTTP 404: not_found")),
+            };
+        }
+        Err(RemoteError::new(format!("HTTP 404: {path}")))
+    }
+
+    /// An order as the second protocol states one.
+    fn second_row(&self, hash: &str, row: &Obj) -> Value {
+        let n = |k: &str| row.s(k).parse::<u128>().unwrap_or(0);
+        let taking = row.sv("strategy") == "MARKET";
+        let reason = match row.sv("status") {
+            "CANCELLED" if taking => json!("NO_MARKET_MATCH"),
+            "CANCELLED" => json!("USER"),
+            "INVALIDATED" => json!("ONCHAIN"),
+            _ => Value::Null,
+        };
+        let limit = self.limits.borrow().get(hash).copied().unwrap_or(0);
+        json!({"id": row.s("id"), "hash": hash, "marketId": 77001, "positionId": POSITION_UP, "side": "BID",
+               "timeInForce": if taking { "IOC" } else { "GTD" }, "price": limit.to_string(), "amount": row.s("amount"),
+               "amountFilled": row.s("amountFilled"), "amountRemaining": (n("amount") - n("amountFilled")).to_string(),
+               "status": row.s("status"), "statusReason": reason, "createdAt": iso(self.now()), "updatedAt": iso(self.now()),
+               "expiresAt": iso(self.now() + 3_600_000), "removalLockedUntil": null})
     }
 
     fn rpc(&self, body: &[u8]) -> Res<Vec<u8>> {
@@ -557,6 +835,9 @@ impl Transport for FakePredict {
                 if self.nodes_down.borrow().iter().any(|n| req.url.contains(n)) {
                     return Err(RemoteError::new("网络错误 (TimeoutError: timed out)"));
                 }
+                if self.chain_delay.get() > 0.0 {
+                    crate::sync::sleep(self.chain_delay.get()).await;
+                }
                 return self.rpc(req.payload.as_deref().map(Vec::as_slice).unwrap_or(b"{}"));
             }
             let key = req.headers.iter().find(|(h, _)| h == "x-api-key").map(|(_, v)| v.clone()).unwrap_or_default();
@@ -571,7 +852,7 @@ impl Transport for FakePredict {
             if self.limited_keys.borrow().contains(&key) {
                 let meanwhile = self.on_429.borrow().clone();
                 if let Some(meanwhile) = meanwhile {
-                    meanwhile(req.url.split("/v1").nth(1).unwrap_or(""));
+                    meanwhile(&path_of(&req.url));
                 }
                 let wait = if self.retry_after.get() > 0 { self.retry_after.get() } else { 30 };
                 return Err(RemoteError::retry("HTTP 429: Rate limit exceeded", wait)); // (refused before anything is done)
@@ -579,14 +860,14 @@ impl Transport for FakePredict {
             if self.unknown_keys.borrow().contains(&key) {
                 return Err(RemoteError::new("HTTP 401: Invalid API key"));
             }
-            let path = req.url.split("/v1").nth(1).unwrap_or("").to_string();
+            let path = path_of(&req.url);
             let method = if req.payload.is_some() { "POST" } else { "GET" };
             if path.starts_with("/auth") && req.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case("authorization")) {
                 self.bearer_to_auth.set(self.bearer_to_auth.get() + 1);
             }
-            if method == "POST" && path == "/orders" {
+            if method == "POST" && (path == "/orders" || path == "/v2/orders") {
                 let raw = req.payload.as_deref().map(Vec::as_slice).unwrap_or(b"{}");
-                if raw != br#"{"data":{}}"# {
+                if raw != br#"{"data":{}}"# && raw != b"{}" {
                     if self.refuse_connect.get() {
                         return Err(RemoteError::no_connection(
                             "连接没建立（网络错误 (ConnectionRefusedError: Connection refused)），请求没有发出",
@@ -612,7 +893,7 @@ impl Transport for FakePredict {
                     let told = self.on_order.borrow().clone();
                     if let Some(told) = told {
                         let body: Value = serde_json::from_slice(raw).unwrap_or_default();
-                        told(body["data"]["order"]["hash"].as_str().unwrap_or(""));
+                        told(order_in(&body)["hash"].as_str().unwrap_or(""));
                     }
                     if self.create_delay.get() > 0.0 {
                         crate::sync::sleep(self.create_delay.get()).await;
@@ -632,10 +913,10 @@ impl Transport for FakePredict {
                 crate::sync::sleep(seconds).await;
             }
             let hung = method == "GET"
-                && path.starts_with("/orders/0x")
+                && (path.starts_with("/orders/0x") || path.starts_with("/v2/orders/0x"))
                 && self.order_reads.borrow().front() == Some(&"hang")
                 && self.order_reads.borrow_mut().pop_front().is_some();
-            if hung || (path == "/orders/remove" && self.fail.borrow().contains("remove_hang")) {
+            if hung || (path.ends_with("/orders/remove") && self.fail.borrow().contains("remove_hang")) {
                 crate::sync::sleep(30.0).await;
             }
             let answer = self.answer(method, &path, req.payload.as_deref().map(Vec::as_slice));
@@ -758,6 +1039,21 @@ impl Rig {
         assert!(w.market.is_some(), "{}", w.word);
     }
 
+    /// found(), the window's market on Predict's second protocol.
+    pub async fn found_second(&self) {
+        {
+            let mut t = self.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+            t.planned_ms = now;
+        }
+        self.api.list_second(MID, &slug_of(start()), "OPEN");
+        flow::turn(&self.me).await;
+        let t = self.me.borrow();
+        let w = t.track.get(&slug_of(start())).expect("the window is followed").borrow();
+        assert!(w.market.is_some(), "{}", w.word);
+    }
+
     pub fn push(&self, mid: &str, data: Value) {
         self.stream.take(mid, &data);
     }
@@ -774,7 +1070,7 @@ impl Rig {
     }
 
     pub fn taker_amount(&self, i: usize) -> u128 {
-        self.created()[i]["data"]["order"]["takerAmount"].as_str().unwrap().parse().unwrap()
+        order_in(&self.created()[i])["takerAmount"].as_str().unwrap().parse().unwrap()
     }
 
     pub fn order(&self, i: usize) -> Obj {
@@ -2965,9 +3261,9 @@ fn bench_hot_path_parts() {
             let b = began.elapsed().as_secs_f64() * 1e6;
             assert_eq!(r.created().len(), 1);
             let wallet = r.me.borrow().wallet.clone().unwrap();
-            let order = crate::wallet::build_order(&wallet, TOKEN_UP, 29 * WEI, 50 * WEI, 200, 1_800_000_000, round as u64);
+            let order = crate::wallet::build_order(&wallet, "CTF_EXCHANGE", TOKEN_UP, 29 * WEI, 50 * WEI, 200, 1_800_000_000, round as u64);
             let began = std::time::Instant::now();
-            let _ = wallet.sign_order(&order, false, false).unwrap();
+            let _ = wallet.sign_order(&order).unwrap();
             let c = began.elapsed().as_secs_f64() * 1e6;
             if round >= 20 {
                 parse.push(a);
@@ -3601,9 +3897,9 @@ fn an_empty_answer_never_closes_an_order_with_an_id() {
         // an order Predict never gave an id to: an empty answer is as good as its 404 (the API's own word for none)
         let api = r.me.borrow().api.clone();
         r.api.order_reads.borrow_mut().push_back("empty");
-        assert!(api.order("", &o.s("hash")).await.unwrap().is_none());
+        assert!(api.order(Protocol::Legacy, "", &o.s("hash")).await.unwrap().is_none());
         r.api.order_reads.borrow_mut().push_back("empty");
-        assert!(api.order("id1", &o.s("hash")).await.is_err());
+        assert!(api.order(Protocol::Legacy, "id1", &o.s("hash")).await.is_err());
     });
 }
 
@@ -5962,7 +6258,7 @@ fn pre_sent_orders_wait_for_no_slot_and_hold_none_of_the_others() {
             .map(|_| {
                 let (api, body) = (api.clone(), body.clone());
                 tokio::task::spawn_local(async move {
-                    let _ = api.create_order(body, None).await;
+                    let _ = api.create_order(Protocol::Legacy, body, None).await;
                 })
             })
             .collect();
@@ -8188,12 +8484,12 @@ fn the_match_events_are_read_page_by_page_and_no_further_than_a_few() {
         let event = |k: u128| match_event("0xaa", k * WEI, WEI / 2, 200);
         let hashes = |w: &[&str]| w.iter().map(|h| h.to_string()).collect::<Vec<String>>();
         // no order named: nothing asked
-        assert_eq!(api.matches(&[]).await.unwrap(), (vec![], false));
-        assert_eq!(api.matches(&hashes(&["", ""])).await.unwrap(), (vec![], false));
+        assert_eq!(api.matches(Protocol::Legacy, &[]).await.unwrap(), (vec![], false));
+        assert_eq!(api.matches(Protocol::Legacy, &hashes(&["", ""])).await.unwrap(), (vec![], false));
         assert!(asked().is_empty());
         // one page and no cursor: the whole of it — the hashes in small letters, the most events a page takes
         *r.api.match_pages.borrow_mut() = vec![json!({"success": true, "cursor": null, "data": [event(1), event(2)]})];
-        let (rows, more) = api.matches(&hashes(&["0xAA", "", "0xbb"])).await.unwrap();
+        let (rows, more) = api.matches(Protocol::Legacy, &hashes(&["0xAA", "", "0xbb"])).await.unwrap();
         assert_eq!((rows.len(), more), (2, false));
         assert_eq!(asked(), ["GET /orders/matches?first=150&orderHashes=0xaa,0xbb"]);
         // the pages a cursor names are followed — the cursor as Predict gave it, written safe for an address
@@ -8204,7 +8500,7 @@ fn the_match_events_are_read_page_by_page_and_no_further_than_a_few() {
             json!({"success": true, "cursor": "", "data": [event(3)]}),
             json!({"success": true, "cursor": "never", "data": [event(4)]}),
         ];
-        let (rows, more) = api.matches(&hashes(&["0xaa"])).await.unwrap();
+        let (rows, more) = api.matches(Protocol::Legacy, &hashes(&["0xaa"])).await.unwrap();
         let sizes: Vec<String> = rows.iter().map(|row| row["amountFilled"].as_str().unwrap().to_string()).collect();
         assert_eq!((sizes, more), (vec![WEI.to_string(), (2 * WEI).to_string(), (3 * WEI).to_string()], false));
         assert_eq!(
@@ -8222,12 +8518,12 @@ fn the_match_events_are_read_page_by_page_and_no_further_than_a_few() {
             json!({"success": true, "cursor": "y", "data": []}),
             json!({"success": true, "cursor": "z", "data": [event(2)]}),
         ];
-        assert_eq!((api.matches(&hashes(&["0xaa"])).await.unwrap().0.len(), asked().len()), (1, 2));
+        assert_eq!((api.matches(Protocol::Legacy, &hashes(&["0xaa"])).await.unwrap().0.len(), asked().len()), (1, 2));
         // MATCH_PAGES pages at the most: that more were left is said
         r.api.calls.borrow_mut().clear();
         *r.api.match_pages.borrow_mut() =
             (0..MATCH_PAGES + 3).map(|k| json!({"success": true, "cursor": format!("c{k}"), "data": [event(k as u128 + 1)]})).collect();
-        let (rows, more) = api.matches(&hashes(&["0xaa"])).await.unwrap();
+        let (rows, more) = api.matches(Protocol::Legacy, &hashes(&["0xaa"])).await.unwrap();
         assert_eq!((rows.len(), more, asked().len()), (MATCH_PAGES, true, MATCH_PAGES));
         // (the last page allowed, and it was the last there is: nothing left)
         r.api.calls.borrow_mut().clear();
@@ -8237,19 +8533,19 @@ fn the_match_events_are_read_page_by_page_and_no_further_than_a_few() {
                 json!({"success": true, "cursor": cursor, "data": [event(k as u128 + 1)]})
             })
             .collect();
-        assert_eq!((api.matches(&hashes(&["0xaa"])).await.unwrap().1, asked().len()), (false, MATCH_PAGES));
+        assert_eq!((api.matches(Protocol::Legacy, &hashes(&["0xaa"])).await.unwrap().1, asked().len()), (false, MATCH_PAGES));
         // more orders than a read may name: the first MATCH_HASHES of them
         r.api.calls.borrow_mut().clear();
         r.api.match_pages.borrow_mut().clear();
         let many: Vec<String> = (0..MATCH_HASHES + 5).map(|k| format!("0x{k:02x}")).collect();
-        api.matches(&many).await.unwrap();
+        api.matches(Protocol::Legacy, &many).await.unwrap();
         let line = asked()[0].clone();
         let named: Vec<&str> = line.split("orderHashes=").nth(1).unwrap().split(',').collect();
         assert_eq!((named.len(), named[0], named[named.len() - 1]), (MATCH_HASHES, "0x00", format!("0x{:02x}", MATCH_HASHES - 1).as_str()));
         // an answer with no list in it is no answer
         for answer in [json!({"success": true}), json!({"success": true, "data": {"rows": []}}), json!({"success": true, "data": null})] {
             *r.api.match_pages.borrow_mut() = vec![answer.clone()];
-            let failed = api.matches(&hashes(&["0xaa"])).await.unwrap_err();
+            let failed = api.matches(Protocol::Legacy, &hashes(&["0xaa"])).await.unwrap_err();
             assert!(failed.to_string().contains("成交记录的应答里没有列表"), "{answer}: {failed}");
         }
     });
@@ -8463,7 +8759,7 @@ fn a_fill_priced_and_not_told_yet_when_the_service_stopped_is_told_when_it_start
         // its price read and booked — and the service stops before the fill is told
         let (key, hash) = (crate::rules::rid(&slug_of(start()), "on"), r.order(0).s("hash"));
         let api = r.me.borrow().api.clone();
-        let read = api.matches(std::slice::from_ref(&hash)).await.map(|(rows, _)| rows);
+        let read = api.matches(Protocol::Legacy, std::slice::from_ref(&hash)).await.map(|(rows, _)| rows);
         {
             let mut t = r.me.borrow_mut();
             let now = t.now();
@@ -9925,14 +10221,14 @@ fn an_order_s_word_as_predict_gives_it() {
         // its status in capitals however Predict writes it, its fills in shares, its id as text
         let row = json!({"id": 7, "status": "cancelled", "amountFilled": "1500000000000000000", "order": {"hash": "0xabc"}});
         r.api.orders.borrow_mut().insert("0xabc".into(), row.as_object().cloned().unwrap());
-        let w = taker::trial::word(&api, "0xabc").await;
+        let w = taker::trial::word(&api, Protocol::Legacy, "0xabc").await;
         assert_eq!((w.status.as_str(), w.filled, w.id.as_str(), w.error.as_str()), ("CANCELLED", 1.5, "7", ""));
         assert_eq!(w.fields, taker::trial::field_names(row.as_object().unwrap()));
         // an order Predict knows nothing of; a read that fails
-        let w = taker::trial::word(&api, "0xnone").await;
+        let w = taker::trial::word(&api, Protocol::Legacy, "0xnone").await;
         assert_eq!((w.status.as_str(), w.filled, w.id.as_str(), w.error.as_str(), w.fields.as_str()), ("查不到", 0.0, "", "", ""));
         r.api.order_reads.borrow_mut().push_back("timeout");
-        let w = taker::trial::word(&api, "0xabc").await;
+        let w = taker::trial::word(&api, Protocol::Legacy, "0xabc").await;
         assert_eq!((w.status.as_str(), w.filled, w.id.as_str(), w.fields.as_str()), ("失败", 0.0, "", ""));
         assert_eq!(w.error, "网络错误 (TimeoutError: timed out)");
     });
@@ -12796,7 +13092,10 @@ fn other_accounts_fills_are_set_beside_this_account_s_own() {
         assert!(text.contains("06:30 黄金休市 4 档") && !text.contains("999"), "{text}");
         // every page read, nothing sent; one at a time
         let calls: Vec<String> = r.api.calls.borrow().iter().filter(|c| c.contains("signerAddress=")).cloned().collect();
-        assert_eq!(calls.iter().filter(|c| c.contains(A)).count(), 3, "{calls:?}");
+        let of = |path: &str| calls.iter().filter(|c| c.starts_with(&format!("GET {path}?first=150&signerAddress={A}&"))).count();
+        assert_eq!((of("/orders/matches"), of("/v2/orders/matches")), (3, 1), "{calls:?}");
+        // (windows of before Predict listed any market on its second protocol: none of theirs is read for it)
+        assert!(!r.api.calls.borrow().iter().any(|c| c.starts_with("GET /categories/")), "{:?}", r.api.calls.borrow());
         assert!(calls[0].starts_with(&format!("GET /orders/matches?first=150&signerAddress={A}&executedAfter=")), "{}", calls[0]);
         assert_eq!(r.api.created.borrow().len(), sent);
         assert!(!r.me.borrow().comparing);
@@ -13131,7 +13430,7 @@ fn a_rest_is_withdrawn_even_while_every_key_cools() {
         let api = r.me.borrow().api.clone();
         r.api.limited_keys.borrow_mut().insert("k".into());
         r.api.retry_after.set(3_600);
-        assert!(api.order("id1", &r.order(0).s("hash")).await.is_err());
+        assert!(api.order(Protocol::Legacy, "id1", &r.order(0).s("hash")).await.is_err());
         let left = api.cooling();
         assert!((50.0..=PredictApi::RETRY_AFTER_MOST).contains(&left), "{left}");
         // still limited: asked, refused, the wait as it was
@@ -13147,7 +13446,7 @@ fn a_rest_is_withdrawn_even_while_every_key_cools() {
         r.advance(taker::FOLLOW_EVERY_MS);
         orders::follow(&r.me).await;
         assert_eq!((api.calls.get() - calls, r.order(0).state()), (2, "cancelling"));
-        assert!(api.order("id1", &r.order(0).s("hash")).await.unwrap_err().msg.contains("限流冷却中"));
+        assert!(api.order(Protocol::Legacy, "id1", &r.order(0).s("hash")).await.unwrap_err().msg.contains("限流冷却中"));
         assert_eq!(api.calls.get() - calls, 2);
     });
 }

@@ -1,6 +1,10 @@
 //! Predict.fun's REST API (api.predict.fun/v1) and the BNB-chain reads an order needs (huice live.PredictApi,
 //! preopen.safe_api / category_market, main.PredictPacer and the market parsers).
 //!
+//! The orders of Predict's second protocol (wallet::Protocol) have endpoints of their own beside /v1 — /v2/orders and what is
+//! under it, their answers alike; everything else — the sign-in, the keys and their budgets, the markets, the books, the
+//! positions — serves both.
+//!
 //! The API key goes in x-api-key on every request; the JWT from the sign-in flow (GET /auth/message → sign → POST /auth) in
 //! Authorization, renewed before it expires or after a 401. Every key has a budget (PREDICT_RATE_PER_MIN, 220 a minute against
 //! Predict's 240): a read waits for its token, an order or a cancel may borrow a burst ahead of the reads. A 429 pauses every
@@ -8,7 +12,7 @@
 //! behind a read.
 use crate::rules::Level;
 use crate::util::{Obj, Py, RemoteError, Res, as_f64, brief_error, clean_error, http_error_text, mono, py_str, truthy};
-use crate::wallet::{Wallet, keccak};
+use crate::wallet::{Protocol, Wallet, keccak};
 use base64::Engine;
 use futures_util::future::LocalBoxFuture;
 use rust_decimal::Decimal;
@@ -265,12 +269,36 @@ pub struct Created {
 
 /// The withdrawal of orders by their ids: the one request that goes out even while every key cools — and one not answered
 /// within REMOVE_TIMEOUT s is given up, to be asked again (asking twice does no harm; a rest left on the book does).
-const REMOVE_PATH: &str = "/orders/remove";
-const ORDERS_PATH: &str = "/orders";
 pub const REMOVE_TIMEOUT: f64 = 4.0;
 
+/// The orders' endpoint of a protocol: placed there, listed there, each read under it.
+const fn orders_path(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Legacy => "/orders",
+        Protocol::Predict => "/v2/orders",
+    }
+}
+
+const fn remove_path(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Legacy => "/orders/remove",
+        Protocol::Predict => "/v2/orders/remove",
+    }
+}
+
+fn withdraws(path: &str) -> bool {
+    path == remove_path(Protocol::Legacy) || path == remove_path(Protocol::Predict)
+}
+
+/// Whether a POST there is an order or a withdrawal: through the orders' own slots.
+fn of_orders(path: &str) -> bool {
+    path == orders_path(Protocol::Legacy) || path == orders_path(Protocol::Predict) || withdraws(path)
+}
+
 pub struct PredictApi {
+    /// "https://api.predict.fun/v1", and the same without its "/v1": what the second protocol's paths ("/v2/…") are put to
     pub base: String,
+    root: String,
     /// the main key (the first of ``keys``)
     pub api_key: String,
     /// the keys, the main one first, then the spares (RULE_API_KEY_2, _3, …): a 429 on the one in use sends the same request
@@ -332,8 +360,10 @@ impl PredictApi {
     pub fn new(base: &str, api_key: &str, wallet: Option<Rc<Wallet>>, per_min: f64, transport: Rc<dyn Transport>) -> PredictApi {
         let base = base.trim_end_matches('/').to_string();
         let host = crate::http::Url::parse(&base).map(|u| u.host).unwrap_or_default();
+        let root = base.strip_suffix("/v1").unwrap_or(&base).to_string();
         PredictApi {
             base,
+            root,
             api_key: api_key.to_string(),
             keys: vec![api_key.to_string()],
             active: Cell::new(0),
@@ -361,6 +391,11 @@ impl PredictApi {
             pre_send: RefCell::new(None),
             last_remove: RefCell::new(String::new()),
         }
+    }
+
+    /// Where a request's path is: under /v1 — a path of the second protocol's ("/v2/…") beside it.
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("/v2/") { format!("{}{path}", self.root) } else { format!("{}{path}", self.base) }
     }
 
     /// The spare keys after the main one (empty ones and repeats left out).
@@ -436,7 +471,7 @@ impl PredictApi {
         let began = mono();
         let trace = Rc::new(crate::http::Trace::default());
         let req = Req {
-            url: format!("{}{path}", self.base),
+            url: self.url(path),
             payload: None,
             timeout: API_TIMEOUT,
             headers: if key.is_empty() { vec![] } else { vec![("x-api-key".to_string(), key.to_string())] },
@@ -512,7 +547,7 @@ impl PredictApi {
             t.entered.set(mono());
         }
         let left = self.cooling();
-        if left > 0.0 && path != REMOVE_PATH {
+        if left > 0.0 && !withdraws(path) {
             return Err(Self::cooling_error(left));
         }
         let payload = if method == "POST" && payload.is_none() { Some(Rc::new(b"{}".to_vec())) } else { payload };
@@ -521,7 +556,7 @@ impl PredictApi {
         let (raw, began) = if trace.as_ref().is_some_and(|t| t.presend.get()) {
             let _slot = self.presend_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
             self.send(path, payload, timeout, gate, trace).await?
-        } else if method == "POST" && matches!(path, ORDERS_PATH | REMOVE_PATH) {
+        } else if method == "POST" && of_orders(path) {
             let _slot = self.order_gate.acquire().await.map_err(|_| RemoteError::new("closed"))?;
             self.send(path, payload, timeout, gate, trace).await?
         } else if priority {
@@ -555,7 +590,7 @@ impl PredictApi {
         let began = mono();
         let trace = Rc::new(crate::http::Trace::default());
         let req = Req {
-            url: format!("{}{path}", self.base),
+            url: self.url(&path),
             payload: None,
             timeout: API_TIMEOUT,
             headers: self.headers_for(0),
@@ -600,7 +635,7 @@ impl PredictApi {
         // one more refusal, and that one changes nothing of the wait)
         let left = self.cooling();
         let forced = left > 0.0;
-        if forced && path != REMOVE_PATH {
+        if forced && !withdraws(path) {
             return Err(Self::cooling_error(left));
         }
         let began = mono();
@@ -633,7 +668,7 @@ impl PredictApi {
                 headers.retain(|(name, _)| name != "Authorization");
             }
             let req = Req {
-                url: format!("{}{path}", self.base),
+                url: self.url(path),
                 payload: payload.clone(),
                 timeout,
                 headers,
@@ -825,25 +860,27 @@ impl PredictApi {
         Some(Rc::new(move || hook(&digest)))
     }
 
-    /// POST /orders -> the order's id and hash; ``body`` the request's bytes made beforehand, ``gate`` its last check (a rule
-    /// order's before_send, the order test's own). A 2xx answer without an order id is no refusal: the order may be there.
-    pub async fn create_order(&self, body: Rc<Vec<u8>>, gate: Option<Gate>) -> Res<Created> {
-        self.create(body, gate, false).await
+    /// POST /orders (of the market's protocol) -> the order's id and hash; ``body`` the request's bytes made beforehand,
+    /// ``gate`` its last check (a rule order's before_send, the order test's own). A 2xx answer without an order id is no
+    /// refusal: the order may be there.
+    pub async fn create_order(&self, protocol: Protocol, body: Rc<Vec<u8>>, gate: Option<Gate>) -> Res<Created> {
+        self.create(protocol, body, gate, false).await
     }
 
     /// create_order() for a pre-sent order: through the pre-sent orders' own slots (PRESEND_PARALLEL).
-    pub async fn create_presend(&self, body: Rc<Vec<u8>>, gate: Option<Gate>) -> Res<Created> {
-        self.create(body, gate, true).await
+    pub async fn create_presend(&self, protocol: Protocol, body: Rc<Vec<u8>>, gate: Option<Gate>) -> Res<Created> {
+        self.create(protocol, body, gate, true).await
     }
 
-    async fn create(&self, body: Rc<Vec<u8>>, gate: Option<Gate>, presend: bool) -> Res<Created> {
+    async fn create(&self, protocol: Protocol, body: Rc<Vec<u8>>, gate: Option<Gate>, presend: bool) -> Res<Created> {
         // (no sign-in to be had: the order never left)
         if let Err(e) = self.ensure_auth().await {
             return Err(RemoteError::not_sent(format!("登录 Predict 没成（{}），请求没有发出", clean_error(&e))));
         }
         let trace = Rc::new(crate::http::Trace::default());
         trace.presend.set(presend);
-        let answer = self.authed_traced("POST", ORDERS_PATH, Some(body), ORDER_TIMEOUT, true, gate, Some(trace.clone())).await?;
+        let path = orders_path(protocol);
+        let answer = self.authed_traced("POST", path, Some(body), ORDER_TIMEOUT, true, gate, Some(trace.clone())).await?;
         let shown = || brief_error(&serde_json::to_string(&answer).unwrap_or_default(), 120);
         let Some(data) = answer.get("data").and_then(Value::as_object) else {
             return Err(RemoteError::new(format!("下单应答没有可读的内容（订单可能已被接受，按哈希核对）：{}", shown())));
@@ -871,20 +908,38 @@ impl PredictApi {
         })
     }
 
-    /// The account's orders of one status (GET /orders?status=…: "OPEN", "FILLED", "CANCELLED" …), the first page of
+    /// An empty order to a protocol's endpoint: never placed — refused as invalid where orders are taken from here (an error
+    /// always; control::order_probe reads it).
+    pub async fn probe_orders(&self, protocol: Protocol) -> Res<Value> {
+        let body = match protocol {
+            Protocol::Legacy => json!({"data": {}}),
+            Protocol::Predict => json!({}),
+        };
+        let bytes = Rc::new(serde_json::to_vec(&body).unwrap_or_default());
+        self.authed("POST", orders_path(protocol), Some(bytes), API_TIMEOUT, true, None).await
+    }
+
+    /// The account's orders of one status on one protocol (GET /orders?status=…: "OPEN", "FILLED", "CANCELLED" …; the second
+    /// protocol lists its "OPEN" ones, and as "FILLED" every closed one that filled at least in part), the first page of
     /// ORDERS_PAGE as Predict gives it.
-    pub async fn orders_list(&self, status: &str) -> Res<Vec<Obj>> {
-        let path = format!("/orders?first={ORDERS_PAGE}&status={}", quote(status));
+    pub async fn orders_list(&self, protocol: Protocol, status: &str) -> Res<Vec<Obj>> {
+        let path = format!("{}?first={ORDERS_PAGE}&status={}", orders_path(protocol), quote(status));
         let answer = self.authed("GET", &path, None, API_TIMEOUT, false, None).await?;
         Ok(answer.arr("data").iter().filter_map(|row| row.as_object().cloned()).collect())
     }
 
-    pub async fn remove_orders(&self, ids: &[String]) -> Res<(Vec<String>, Vec<String>)> {
-        let body = json!({"data": {"ids": ids}});
+    /// Orders of one protocol withdrawn by their ids: those taken off the book, and those that were not on it any more. An
+    /// order in neither list may be on it still — on the second protocol one whose removal the book has not confirmed yet
+    /// ("pending"), or that cannot be taken off yet ("rejected"): asked again.
+    pub async fn remove_orders(&self, protocol: Protocol, ids: &[String]) -> Res<(Vec<String>, Vec<String>)> {
+        let body = match protocol {
+            Protocol::Legacy => json!({"data": {"ids": ids}}),
+            Protocol::Predict => json!({"ids": ids}),
+        };
         let answer = self
             .authed(
                 "POST",
-                REMOVE_PATH,
+                remove_path(protocol),
                 Some(Rc::new(serde_json::to_vec(&body).unwrap_or_default())),
                 REMOVE_TIMEOUT,
                 true,
@@ -897,14 +952,15 @@ impl PredictApi {
         Ok((list("removed"), list("noop")))
     }
 
-    /// One order, open or closed, by its hash (GET /orders/{hash}); None when Predict knows nothing of it (404). An answer
-    /// with no order in it (an empty body, ``{}``) is None only for an order Predict never gave an id to: one it did is
-    /// there, and such an answer says nothing of it — an error, read again later (its fills are never closed on it).
-    pub async fn order(&self, order_id: &str, hash: &str) -> Res<Option<Obj>> {
+    /// One order, open or closed, by its hash on its protocol (GET /orders/{hash}); None when Predict knows nothing of it
+    /// (404). An answer with no order in it (an empty body, ``{}``) is None only for an order Predict never gave an id to: one
+    /// it did is there, and such an answer says nothing of it — an error, read again later (its fills are never closed on it).
+    pub async fn order(&self, protocol: Protocol, order_id: &str, hash: &str) -> Res<Option<Obj>> {
         if hash.is_empty() {
             return Ok(None);
         }
-        let data = match self.authed("GET", &format!("/orders/{}", quote(hash)), None, API_TIMEOUT, false, None).await {
+        let path = format!("{}/{}", orders_path(protocol), quote(hash));
+        let data = match self.authed("GET", &path, None, API_TIMEOUT, false, None).await {
             Ok(d) => d,
             Err(e) if e.status() == 404 => return Ok(None),
             Err(e) => return Err(e),
@@ -931,24 +987,25 @@ impl PredictApi {
         })
     }
 
-    /// The match events some orders took part in (GET /orders/matches?orderHashes=…, public: the API key alone), newest
-    /// first: what each fill was really executed at. At most MATCH_HASHES hashes a read; the pages followed while Predict
-    /// names a next one, MATCH_PAGES at the most — the bool says whether more were left unread.
-    pub async fn matches(&self, hashes: &[String]) -> Res<(Vec<Value>, bool)> {
+    /// The match events some orders of one protocol took part in (GET /orders/matches?orderHashes=…, public: the API key
+    /// alone), newest first: what each fill was really executed at. At most MATCH_HASHES hashes a read; the pages followed
+    /// while Predict names a next one, MATCH_PAGES at the most — the bool says whether more were left unread.
+    pub async fn matches(&self, protocol: Protocol, hashes: &[String]) -> Res<(Vec<Value>, bool)> {
         let named: Vec<String> = hashes.iter().filter(|h| !h.is_empty()).take(MATCH_HASHES).map(|h| quote(&h.to_lowercase())).collect();
         if named.is_empty() {
             return Ok((vec![], false));
         }
         let (mut rows, mut after) = (vec![], String::new());
         for _ in 0..MATCH_PAGES {
-            let mut path = format!("/orders/matches?first=150&orderHashes={}", named.join(","));
+            let mut path = format!("{}/matches?first=150&orderHashes={}", orders_path(protocol), named.join(","));
             if !after.is_empty() {
                 path += &format!("&after={}", quote(&after));
             }
-            let answer = self.call("GET", &path, None, API_TIMEOUT, false, None).await?;
-            let Some(page) = answer.get("data").and_then(Value::as_array) else {
+            let mut answer = self.call("GET", &path, None, API_TIMEOUT, false, None).await?;
+            let Some(Value::Array(page)) = answer.get_mut("data") else {
                 return Err(RemoteError::new("成交记录的应答里没有列表"));
             };
+            let page = fees_named(protocol, std::mem::take(page));
             rows.extend(page.iter().cloned());
             after = answer.get("cursor").filter(|c| truthy(c)).map(py_str).unwrap_or_default();
             if after.is_empty() || page.is_empty() {
@@ -958,11 +1015,20 @@ impl PredictApi {
         Ok((rows, true))
     }
 
-    /// One page of the match events an account took part in, as maker or taker (GET /orders/matches?signerAddress=…, public: the
-    /// API key alone), executed in (after, before) — newest first —, and the cursor of the page after it ("": none).
-    pub async fn account_matches(&self, address: &str, after_ms: i64, before_ms: i64, cursor: &str) -> Res<(Vec<Value>, String)> {
+    /// One page of the match events an account took part in on one protocol, as maker or taker (GET
+    /// /orders/matches?signerAddress=…, public: the API key alone), executed in (after, before) — newest first —, and the
+    /// cursor of the page after it ("": none).
+    pub async fn account_matches(
+        &self,
+        protocol: Protocol,
+        address: &str,
+        after_ms: i64,
+        before_ms: i64,
+        cursor: &str,
+    ) -> Res<(Vec<Value>, String)> {
         let mut path = format!(
-            "/orders/matches?first=150&signerAddress={}&executedAfter={after_ms}&executedBefore={before_ms}",
+            "{}/matches?first=150&signerAddress={}&executedAfter={after_ms}&executedBefore={before_ms}",
+            orders_path(protocol),
             quote(address)
         );
         if !cursor.is_empty() {
@@ -973,7 +1039,7 @@ impl PredictApi {
         match answer.get_mut("data").map(Value::take) {
             Some(Value::Array(page)) => {
                 let next = if page.is_empty() { String::new() } else { next };
-                Ok((page, next))
+                Ok((fees_named(protocol, page), next))
             }
             _ => Err(RemoteError::new("成交记录的应答里没有列表")),
         }
@@ -1063,15 +1129,46 @@ pub struct Unclaimed {
     pub more: bool,
 }
 
-/// The protocol whose orders this program signs, as a category names it.
-pub const PROTOCOL: &str = "LEGACY";
+/// Match events of the second protocol with each party's fee named as the first's names its own: there it is a bare amount,
+/// USDT whichever side it is of (a fee with no type would be taken for shares).
+fn fees_named(protocol: Protocol, mut rows: Vec<Value>) -> Vec<Value> {
+    if protocol == Protocol::Predict {
+        for event in rows.iter_mut().filter_map(Value::as_object_mut) {
+            let of = |v: &mut Value| {
+                if let Some(fee) = v.get_mut("fee").filter(|f| f.is_string() || f.is_number()) {
+                    *fee = json!({"amount": fee.take(), "type": "COLLATERAL"});
+                }
+            };
+            if let Some(taker) = event.get_mut("taker") {
+                of(taker);
+            }
+            if let Some(Value::Array(makers)) = event.get_mut("makers") {
+                makers.iter_mut().for_each(of);
+            }
+        }
+    }
+    rows
+}
 
-/// Whether a market found by its category (category_market) trades on another protocol than the one whose orders this program
-/// signs: every order of ours would be refused there. (Predict began to list new markets on its second one, "PREDICT", on
-/// 2026-12-17; a category that names none is taken as before.)
-pub fn other_protocol(market: &Obj) -> bool {
-    let p = market.s("_protocol");
-    !p.is_empty() && p != PROTOCOL
+/// The protocol a market found by its category (category_market) trades on; None: one unknown to this program — an order of
+/// ours would be refused there. (Predict began to list new markets on its second one on 2026-12-17; a category that names
+/// none is taken as the first's, as before.)
+pub fn protocol_of(market: &Obj) -> Option<Protocol> {
+    Protocol::named(market.sv("_protocol"))
+}
+
+/// Whether an order was refused because its outcome is not there (the error's name): the market moved to the other protocol
+/// since it was found, or it was read wrong — found again by its category before the next order.
+pub fn says_moved(code: &str) -> bool {
+    matches!(code, "create_order_position_not_found" | "create_order_market_token_not_found")
+}
+
+/// Whether a market read again is another one than the ``held`` under the same id: its outcomes' ids are not the same — it
+/// moved to the second protocol (its orders are another kind then, and its old ones void), as its category alone says.
+pub fn moved(held: &Obj, market: &Obj) -> bool {
+    let ids = |m: &Obj| sorted_outcomes(m).iter().map(|o| id_of(o, &TOKEN_FIELDS)).collect::<Vec<_>>();
+    let now = ids(market);
+    !now.is_empty() && now.iter().all(|id| !id.is_empty()) && now != ids(held)
 }
 
 pub fn quote(text: &str) -> String {
@@ -1225,7 +1322,7 @@ pub fn listing_complete(node: &Obj) -> bool {
     LISTING_FULL_FIELDS.iter().all(|k| node.has(k))
         && node.get("outcomes").map(Value::is_array).unwrap_or(false)
         && outcomes.len() >= 2
-        && outcomes.iter().all(|o| o.is_object() && o.t("onChainId") && !o.none("indexSet"))
+        && outcomes.iter().all(|o| o.is_object() && (o.t("onChainId") || o.t("positionId")) && !o.none("indexSet"))
 }
 
 /// The target price (price to beat) a market's details may carry, under whichever name; None when none.
@@ -1391,25 +1488,81 @@ pub struct Outcome {
     pub token: String,
 }
 
+/// The names an outcome's id on the chain has gone by: "positionId" since 2026-12-17, "onChainId" before (the same value, to go
+/// with /v1).
+const TOKEN_FIELDS: [&str; 4] = ["onChainId", "positionId", "tokenId", "token_id"];
+
+fn id_of(outcome: &Obj, names: &[&str]) -> String {
+    names.iter().find(|k| outcome.t(k)).map(|k| outcome.s(k)).unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketInfo {
     pub market_id: String,
     pub outcomes: Vec<Outcome>,
+    pub protocol: Protocol,
     pub fee_bps: i64,
+    /// the second protocol's fee curve (feeExponent; 1 while none is stated)
+    pub fee_exp: i64,
     pub neg_risk: bool,
     pub yield_bearing: bool,
     pub condition_id: String,
     pub status: String,
 }
 
+impl MarketInfo {
+    /// The exchange (wallet::EXCHANGES) its orders are signed for, and the USDT is to be approved for.
+    pub fn exchange(&self) -> &'static str {
+        self.protocol.exchange(self.neg_risk, self.yield_bearing)
+    }
+
+    /// The most an order that costs ``usd`` at its limit takes of the balance (most_of).
+    pub fn most(&self, usd: f64) -> f64 {
+        most_of(self.protocol, usd, self.fee_bps)
+    }
+
+    /// The same of a share at ``limit``, for the sizes' arithmetic (Taker::clamp).
+    pub fn most_a_share(&self, limit: Decimal) -> Decimal {
+        match self.protocol {
+            Protocol::Legacy => limit,
+            Protocol::Predict => limit * (Decimal::ONE + Decimal::new(self.fee_bps.max(0), 4)),
+        }
+    }
+}
+
+/// What a share of ``market`` bought at ``limit`` takes of the balance at the most (MarketInfo::most_a_share), read off the market
+/// itself: its limit on the first protocol, the market's other fields left alone.
+pub fn most_a_share(market: &Obj, limit: Decimal, default_fee: i64) -> Decimal {
+    match protocol_of(market) {
+        Some(Protocol::Predict) => parse_market(market, default_fee).most_a_share(limit),
+        _ => limit,
+    }
+}
+
+/// The most a buy that costs ``usd`` at its limit takes of the balance: that — on the second protocol with Predict's fee on
+/// top, as much as its order must have at hand (rate × what is spent: no fill's is more, the fee of one at p is rate ×
+/// (p(1 − p))^exponent a share).
+pub fn most_of(protocol: Protocol, usd: f64, fee_bps: i64) -> f64 {
+    match protocol {
+        Protocol::Legacy => usd,
+        Protocol::Predict => usd * (1.0 + fee_bps.max(0) as f64 / 10_000.0),
+    }
+}
+
+/// A market's fields as an order needs them. One on a protocol unknown here has no outcome's id: nothing is signed for it.
 pub fn parse_market(market: &Obj, default_fee: i64) -> MarketInfo {
+    let protocol = protocol_of(market);
     let outcomes = sorted_outcomes(market)
         .iter()
         .enumerate()
         .map(|(i, o)| Outcome {
             name: o.s("name"),
             index_set: if o.t("indexSet") { o.i("indexSet") } else { i as i64 + 1 },
-            token: ["onChainId", "tokenId", "token_id"].iter().find(|k| o.t(k)).map(|k| o.s(k)).unwrap_or_default(),
+            token: match protocol {
+                None => String::new(),
+                Some(Protocol::Predict) if o.t("positionId") => o.s("positionId"),
+                Some(_) => id_of(o, &TOKEN_FIELDS),
+            },
         })
         .collect();
     let fee = market.get("feeRateBps").and_then(|v| match v {
@@ -1419,10 +1572,13 @@ pub fn parse_market(market: &Obj, default_fee: i64) -> MarketInfo {
         _ => None,
     });
     let fee = fee.filter(|f| (0..=10_000).contains(f));
+    let curve = if market.none("feeExponent") { 1 } else { market.i("feeExponent") };
     MarketInfo {
         market_id: market.s("id"),
         outcomes,
+        protocol: protocol.unwrap_or_default(),
         fee_bps: fee.unwrap_or(default_fee),
+        fee_exp: if (1..=10).contains(&curve) { curve } else { 1 },
         neg_risk: market.t("isNegRisk"),
         yield_bearing: market.t("isYieldBearing"),
         condition_id: market.s("conditionId"),
@@ -1578,7 +1734,7 @@ pub struct Execution {
     pub value: f64,
     /// Predict's fee on them taken in shares (a buy's: out of the shares bought) …
     pub fee_shares: f64,
-    /// … and taken in USDT (a sell's)
+    /// … and taken in USDT (a sell's; on the second protocol a buy's too)
     pub fee_usdt: f64,
     /// the fills counted
     pub fills: usize,

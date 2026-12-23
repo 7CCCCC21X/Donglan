@@ -281,8 +281,8 @@ pub const WARM_CONNS_MOST: usize = 8;
 pub const STATUS_OLD_MS: i64 = 20 * 60_000;
 pub const SIGN_CACHE: usize = 64;
 
-/// What a market on Predict's second protocol is not bought for.
-pub const NEW_PROTOCOL: &str = "市场在 Predict 的新协议上，这个版本还不会下那种单，不做";
+/// What a market on a protocol of Predict's that this version does not know is not bought for.
+pub const UNKNOWN_PROTOCOL: &str = "市场在 Predict 的一种新协议上，这个版本不认识，不做";
 
 pub fn mode_rank(mode: &str) -> i32 {
     match mode {
@@ -298,8 +298,10 @@ pub struct Win {
     pub rule: &'static str,
     pub start: i64,
     pub market: Option<Obj>,
-    /// Predict lists its market on another protocol than our orders' (predict::other_protocol): not taken as its market
-    pub new_protocol: bool,
+    /// Predict lists its market on a protocol unknown here (predict::protocol_of): not taken as its market
+    pub unknown_protocol: bool,
+    /// how often its market was let go because Predict moved it to its other protocol (flow::find_again)
+    pub moves: u32,
     pub listed_ms: i64,
     pub open_ms: i64,
     pub probe_ms: i64,
@@ -554,6 +556,8 @@ pub struct Taker {
     /// the failures that last (watch.rs), by name, and when they were last looked for
     pub troubles: IndexMap<&'static str, watch::Trouble>,
     pub troubles_ms: i64,
+    /// what the exchanges were last needed for by real orders (Taker::needs)
+    pub needed: std::collections::BTreeMap<&'static str, watch::RealOrders>,
     /// the last turn's moment on this machine's clock (ms) and on the one that only goes on (s): mind_clock
     pub clock_seen: (i64, f64),
     /// the push and index connections' loops that ended by themselves (BookStream::ended, IndexFeed::ended), those said
@@ -806,6 +810,7 @@ impl Taker {
             claiming: None,
             troubles: IndexMap::new(),
             troubles_ms: 0,
+            needed: Default::default(),
             clock_seen: (0, 0.0),
             ended_seen: 0,
             comparing: false,
@@ -1453,7 +1458,7 @@ impl Taker {
         if order.i("expires") * 1000 - now < SEND_MIN_LEFT_MS {
             return EXPIRY_NEAR.into();
         }
-        let why = self.block(order.f("shares") * order.f("limit"), Some(&digest));
+        let why = self.block(crate::rules::order_most(order, order.f("shares")), Some(&digest));
         if !why.is_empty() {
             return why;
         }

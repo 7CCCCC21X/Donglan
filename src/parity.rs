@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// How many rows each table of the vectors holds: a loop over the rows of a file cut short, or written anew with fewer cases,
 /// passes without a word.
-const ROWS: [(&str, &[(&str, usize)]); 10] = [
+const ROWS: [(&str, &[(&str, usize)]); 11] = [
     ("windows.json", &[("windows", 8), ("shuts", 28), ("titles", 27), ("names", 3)]),
     ("wallet.json", &[("wallets", 6), ("amounts", 36), ("to_wei", 13)]),
     ("settings.json", &[("rules", 21), ("config", 29), ("base", 18), ("settle", 3)]),
@@ -22,6 +22,7 @@ const ROWS: [(&str, &[(&str, usize)]); 10] = [
     ("presend-rust.json", &[("runs", 22), ("units", 33)]),
     ("trial.json", &[("runs", 28), ("gates", 26), ("lasts", 7), ("reports", 19), ("units", 120)]),
     ("trial-rust.json", &[("runs", 31), ("gates", 28), ("lasts", 7), ("reports", 19), ("units", 120)]),
+    ("predict-rust.json", &[("wallets", 4), ("fees", 45), ("holds", 45)]),
 ];
 
 fn rows(table: &Value) -> usize {
@@ -73,7 +74,7 @@ fn windows_match_python() {
 
 #[test]
 fn signatures_match_python() {
-    use crate::wallet::{Wallet, build_order, limit_amounts, order_body, to_wei};
+    use crate::wallet::{Wallet, build_order, exchange_key, limit_amounts, order_body, to_wei};
     let v = vectors("wallet.json");
     for w in v["wallets"].as_array().unwrap() {
         let wallet =
@@ -88,6 +89,7 @@ fn signatures_match_python() {
             assert_eq!(a.price_per_share.to_string(), o["pps"].as_str().unwrap());
             let order = build_order(
                 &wallet,
+                exchange_key(o["neg"].as_bool().unwrap(), o["yb"].as_bool().unwrap()),
                 o["token"].as_str().unwrap(),
                 a.maker,
                 a.taker,
@@ -95,7 +97,7 @@ fn signatures_match_python() {
                 o["exp"].as_i64().unwrap(),
                 o["salt"].as_u64().unwrap(),
             );
-            let (hash, sig) = wallet.sign_order(&order, o["neg"].as_bool().unwrap(), o["yb"].as_bool().unwrap()).unwrap();
+            let (hash, sig) = wallet.sign_order(&order).unwrap();
             assert_eq!(hash, o["digest"].as_str().unwrap());
             assert_eq!(sig, o["sig"].as_str().unwrap());
             let body = order_body(&order, &sig, &hash, a.price_per_share);
@@ -117,6 +119,54 @@ fn signatures_match_python() {
     }
     for row in v["to_wei"].as_array().unwrap() {
         assert_eq!(to_wei(row[0].as_f64().unwrap()).to_string(), row[1].as_str().unwrap(), "{row}");
+    }
+}
+
+/// Predict's second protocol (this version's alone: the Python version has none): its orders signed by another implementation of
+/// EIP-712 (eth-account), the bodies its documentation asks for, its fee and what a buy must have at hand worked out in
+/// decimals.
+#[test]
+fn the_second_protocol_s_orders_and_fees_are_what_others_make_them() {
+    use crate::wallet::{PREDICT_EXCHANGE, Protocol, Wallet, build_order, limit_amounts, market_body, order_body, to_wei};
+    let v = vectors("predict-rust.json");
+    // (a Predict account's signature names its validator: here in the letters of its checksum)
+    let hex_of = |text: &Value| Value::String(text.as_str().unwrap().to_lowercase());
+    let mut signed = 0;
+    for w in v["wallets"].as_array().unwrap() {
+        let wallet =
+            Wallet::new(w["key"].as_str().unwrap(), w["chain"].as_i64().unwrap(), w["account"].as_str().unwrap()).unwrap();
+        assert_eq!(wallet.maker, w["maker"].as_str().unwrap());
+        for o in w["orders"].as_array().unwrap() {
+            let a = limit_amounts(true, to_wei(o["price"].as_f64().unwrap()), to_wei(o["shares"].as_f64().unwrap())).unwrap();
+            let salt: u64 = o["salt"].as_str().unwrap().parse().unwrap();
+            let (position, exp) = (o["position"].as_str().unwrap(), o["exp"].as_i64().unwrap());
+            let order = build_order(&wallet, PREDICT_EXCHANGE, position, a.maker, a.taker, 200, exp, salt);
+            let (hash, sig) = wallet.sign_order(&order).unwrap();
+            assert_eq!((hash.as_str(), sig.to_lowercase().as_str()), (o["hash"].as_str().unwrap(), o["sig"].as_str().unwrap()), "{o}");
+            for (name, raw) in [
+                ("gtd", order_body(&order, &sig, &hash, a.price_per_share)),
+                ("ioc", market_body(&order, &sig, &hash, a.price_per_share, false)),
+                ("ioc_skip", market_body(&order, &sig, &hash, a.price_per_share, true)),
+            ] {
+                let mut body = serde_json::from_slice::<Value>(&raw).unwrap();
+                body["order"]["signature"] = hex_of(&body["order"]["signature"]);
+                assert_eq!(body, o[name], "{name}");
+            }
+            signed += 1;
+        }
+    }
+    assert_eq!(signed, 16);
+    let n = |row: &Value, i: usize| row[i].as_f64().unwrap();
+    for row in v["fees"].as_array().unwrap() {
+        let got = crate::rules::fee_on_top(n(row, 0), row[1].as_i64().unwrap(), row[2].as_i64().unwrap()) * n(row, 3);
+        assert!((got - n(row, 4)).abs() < 1e-9, "{row}: {got}");
+    }
+    for row in v["holds"].as_array().unwrap() {
+        // (never less than Predict asks for, and more by the fee's part under the price at the most)
+        let (price, bps, shares) = (n(row, 0), row[1].as_i64().unwrap(), n(row, 3));
+        let got = crate::predict::most_of(Protocol::Predict, price * shares, bps);
+        let over = got - n(row, 4);
+        assert!((-1e-9..=bps as f64 / 10_000.0 * price * shares + 1e-9).contains(&over), "{row}: {got}");
     }
 }
 

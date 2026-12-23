@@ -1,4 +1,4 @@
-//! What the service says of itself and what it will not do: markets on Predict's other protocol, wins nobody claimed, CME's
+//! What the service says of itself and what it will not do: markets on a protocol it does not know, wins nobody claimed, CME's
 //! holidays and the notifications changed while it runs, a settings file that cannot be read, the status's first lines.
 use super::*;
 use crate::util::{DAY_MS, Date, bj};
@@ -21,7 +21,7 @@ async fn turn(r: &Rig) {
     flow::turn(&r.me).await;
 }
 
-// -- Predict's other protocol --
+// -- a protocol of Predict's unknown here (its second one: tests/second.rs) --
 
 #[test]
 fn a_market_on_another_protocol_is_never_bought_and_told_long_before() {
@@ -35,11 +35,11 @@ fn a_market_on_another_protocol_is_never_bought_and_told_long_before() {
         let r = rig(start() - 7 * 3_600_000, &day);
         let tg = listening(&r);
         r.api.list(MID, &slug_of(start()), "OPEN");
-        r.api.protocols.borrow_mut().insert(slug_of(start()), "PREDICT".into());
+        r.api.protocols.borrow_mut().insert(slug_of(start()), "PREDICT_V3".into());
         turn(&r).await;
         let w = r.me.borrow().track.get(&slug_of(start())).cloned().unwrap();
-        assert_eq!(w.borrow().word, taker::NEW_PROTOCOL);
-        assert!(w.borrow().new_protocol && w.borrow().market.is_none());
+        assert_eq!(w.borrow().word, taker::UNKNOWN_PROTOCOL);
+        assert!(w.borrow().unknown_protocol && w.borrow().market.is_none());
         // not a market of ours: its book not watched, nothing signed for it beforehand
         assert!(!r.stream.wanted.borrow().contains(MID) && !r.me.borrow().by_market.contains_key(MID));
         // an alarm after five minutes, hours before its makers' moment — once
@@ -52,10 +52,10 @@ fn a_market_on_another_protocol_is_never_bought_and_told_long_before() {
         }
         let said = taken(&tg);
         assert_eq!(said.len(), 1, "{said:?}");
-        let want = "🚨 规则吃单：Predict 把这些规则的市场放到了新协议上，这个版本不会下那种单，到时一张都买不到：黄金休市 4 档（1 场，最早 11-19 06:00）";
+        let want = "🚨 规则吃单：Predict 把这些规则的市场放到了一种新协议上，这个版本不认识，到时一张都买不到：黄金休市 4 档（1 场，最早 11-19 06:00）";
         assert!(said[0].1 && said[0].0.starts_with(want), "{said:?}");
         let check = control::self_check(&r.me).await;
-        assert!(check.contains("❌ Predict 把这些规则的市场放到了新协议上"), "{check}");
+        assert!(check.contains("❌ Predict 把这些规则的市场放到了一种新协议上"), "{check}");
         assert!(check.contains("结论：❌"), "{check}");
         // its makers' moment: offers on its book, and nothing goes out — no pre-sent order either
         r.clock.set(start() - 5 * 3_600_000 + 2_000);
@@ -94,17 +94,17 @@ fn a_category_that_names_no_protocol_or_ours_trades_as_ever() {
 }
 
 #[test]
-fn the_operator_s_tests_send_nothing_to_the_other_protocol() {
+fn the_operator_s_tests_send_nothing_to_a_protocol_unknown_here() {
     run(async {
         let r = rig(start() - 3 * 3_600_000, &[]);
         let now = r.clock.get();
         let btc = format!("btc-updown-15m-{}", (now - now % 900_000) / 1000);
         r.api.list("9001", &btc, "OPEN");
-        r.api.protocols.borrow_mut().insert(btc.clone(), "PREDICT".into());
+        r.api.protocols.borrow_mut().insert(btc.clone(), "PREDICT_V3".into());
         let said = control::order_test(&r.me).await;
-        assert!(said.contains(&format!("{btc}：{}", taker::NEW_PROTOCOL)), "{said}");
+        assert!(said.contains(&format!("{btc}：{}", taker::UNKNOWN_PROTOCOL)), "{said}");
         let said = taker::trial::trial(&r.me, "").await;
-        assert_eq!(said, format!("❌ 小单实测没做：BTC 15 分钟{}", taker::NEW_PROTOCOL));
+        assert_eq!(said, format!("❌ 小单实测没做：BTC 15 分钟{}", taker::UNKNOWN_PROTOCOL));
         assert!(r.created().is_empty());
     });
 }

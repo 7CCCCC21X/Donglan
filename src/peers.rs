@@ -5,7 +5,8 @@ use crate::cards::{CL, XAU};
 use crate::predict::{named_up, wei_units};
 use crate::rules::{RULES, Recs, avg_price, filled, market_name, orders, rid, windows, word_of};
 use crate::util::{BEIJING_MS, DAY_MS, DUST, Date, Obj, Py, bj, bj_clock, g, money, py_str, round_to, stamp_ms};
-use serde_json::Value;
+use crate::wallet::Protocol;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What an account did with one side of one window.
@@ -33,8 +34,9 @@ impl Leg {
 pub struct Fills {
     pub up: Leg,
     pub down: Leg,
-    /// Predict's fee taken in USDT
+    /// Predict's fee in USDT: out of what sales brought, and on top of what buys cost (the second protocol's)
     pub fee_usd: f64,
+    pub fee_on_top: f64,
     /// its first buy: when Predict executed it
     pub first_ms: i64,
     /// shares bought by orders of its own resting on the book (as the maker)
@@ -48,8 +50,9 @@ impl Fills {
         self.up.bought + self.down.bought
     }
 
+    /// What its buys took of the balance, a fee on top of them with it (as rules::cost counts this account's own).
     pub fn spent(&self) -> f64 {
-        self.up.cost + self.down.cost
+        self.up.cost + self.down.cost + self.fee_on_top
     }
 
     /// The window's outcome for it ("up", "down", "split"): None while there is no result.
@@ -75,7 +78,56 @@ pub struct Account {
     pub cut_ms: i64,
     /// why it did, in words
     pub why: String,
+    /// its fills on Predict's second protocol in markets not known here (named()): in no window
+    pub unnamed: usize,
     seen: HashSet<String>,
+}
+
+/// The windows' markets on the second protocol, by their ids: each its slug and its outcomes' ids, Up's and Down's.
+pub type Markets = HashMap<String, (String, [String; 2])>;
+
+/// A window's market as Predict lists it, noted for named(); nothing of one on the first protocol (its events name
+/// themselves), or whose two outcomes cannot be told apart.
+pub fn note_market(markets: &mut Markets, slug: &str, market: &Obj) {
+    if crate::predict::protocol_of(market) != Some(Protocol::Predict) {
+        return;
+    }
+    let info = crate::predict::parse_market(market, 0);
+    let of = |side: &str| {
+        let (outcome, assumed) = crate::predict::outcome_for_side(side, &info.outcomes);
+        outcome.filter(|_| assumed.is_empty()).map(|o| o.token)
+    };
+    if let (Some(up), Some(down)) = (of("up"), of("down")) {
+        markets.insert(info.market_id, (slug.to_string(), [up, down]));
+    }
+}
+
+/// Match events of the second protocol put as the first's put theirs, for Account::add: there an event names its market by its
+/// id alone, a party its outcome by the outcome's id and its way as "side". An event of a market not among ``markets`` is left
+/// without one (add() passes it over); how many those are comes back.
+pub fn named(events: &mut [Value], markets: &Markets) -> usize {
+    let mut others = 0;
+    for event in events.iter_mut().filter_map(Value::as_object_mut) {
+        let Some((slug, ids)) = event.get("marketId").and_then(|id| markets.get(&py_str(id))) else {
+            others += 1;
+            continue;
+        };
+        event.insert("market".into(), json!({"categorySlug": slug}));
+        let party = |p: &mut Value| {
+            let Some(p) = p.as_object_mut() else { return };
+            let id = p.s("positionId");
+            let name = ids.iter().position(|x| *x == id).map(|i| ["Up", "Down"][i]).unwrap_or("");
+            p.insert("outcome".into(), json!({"name": name}));
+            p.insert("quoteType".into(), json!(p.s("side")));
+        };
+        if let Some(taker) = event.get_mut("taker") {
+            party(taker);
+        }
+        if let Some(Value::Array(makers)) = event.get_mut("makers") {
+            makers.iter_mut().for_each(party);
+        }
+    }
+    others
 }
 
 impl Account {
@@ -134,7 +186,9 @@ impl Account {
                 let fee = party.obj("fee");
                 let paid = fee.and_then(|f| wei_units(f.get("amount"))).unwrap_or(0.0);
                 let in_usd = fee.is_some_and(|f| text(f.get("type")).trim().to_uppercase() == "COLLATERAL");
-                if in_usd {
+                if in_usd && buys {
+                    fills.fee_on_top += paid;
+                } else if in_usd {
                     fills.fee_usd += paid;
                 }
                 let leg = if up { &mut fills.up } else { &mut fills.down };
@@ -406,6 +460,9 @@ pub fn text(
         if a.cut_ms > 0 || !a.why.is_empty() {
             let since = if a.cut_ms > 0 { format!("只读到 {} 以后的成交", bj(a.cut_ms, true)) } else { "成交没读到".to_string() };
             note = format!("（⚠️ {since}：{}）", a.why);
+        }
+        if a.unnamed > 0 {
+            note += &format!("（另有 {} 笔在新协议的别的市场上，没算）", a.unnamed);
         }
         told(&a.name, &all, &by, note);
     }

@@ -6,20 +6,58 @@ use crate::rules::{RULES, filled, held, in_flight, live_price_of, live_rule, liv
 use super::watch::Side;
 use crate::sync::{running, sleep, spawn, start_now};
 use crate::util::{Res, bj, fmt_amount, g, round_to};
-use crate::wallet::exchange_key;
 use std::str::FromStr;
 
 fn status_open(market: &Obj) -> bool {
     market.s("tradingStatus").to_uppercase() == "OPEN"
 }
 
-fn with_slug(market: Obj, slug: &str) -> Obj {
+/// A market read again by its id, in the place of the one ``held``: what its category alone says of it — its slug, its
+/// protocol — kept. None: another one under that id since (predict::moved), its orders of another kind.
+fn read_again(held: Option<&Obj>, market: Obj) -> Option<Obj> {
+    let held = held?;
+    if crate::predict::moved(held, &market) {
+        return None;
+    }
     let mut m = market;
-    m.insert("categorySlug".into(), json!(slug));
-    m
+    for k in ["categorySlug", "_protocol"] {
+        if let Some(v) = held.get(k) {
+            m.insert(k.into(), v.clone());
+        }
+    }
+    Some(m)
 }
 
 impl Taker {
+    /// A window's market held no more: Predict moved it to its other protocol since — its id as it was, its outcomes' new —,
+    /// as a read of it or an order refused said. Found again by its category at the next look.
+    pub fn find_again(&mut self, w: &mut Win) {
+        let Some(mid) = w.mid() else { return };
+        w.moves += 1;
+        (w.market, w.open_ms, w.probe_ms, w.probes) = (None, 0, 0, 0);
+        (w.rushed, w.rush_reads, w.offer, w.offer_orderable) = (false, 0, false, false);
+        w.word = "Predict 把这个市场换到了另一种协议上：重新找".into();
+        self.let_go_market(&mid);
+        self.note(&format!("{} {}：Predict 把市场换到了另一种协议上，重新找", w.rule().name, bj(w.start, true)));
+    }
+
+    /// An order of window ``w``'s for ``protocol`` refused because its outcome is not there (predict::says_moved): its market
+    /// found again — true; true as well when it was let go already (the order was for the one before). False: found again
+    /// before, and refused all the same — no move, a refusal like any other.
+    pub fn refused_as_moved(&mut self, w: &W, protocol: crate::wallet::Protocol) -> bool {
+        let mut b = w.borrow_mut();
+        let first = b.moves == 0;
+        match &b.market {
+            Some(market) if crate::predict::protocol_of(market) == Some(protocol) => {
+                if first {
+                    self.find_again(&mut b);
+                }
+                first
+            }
+            _ => true,
+        }
+    }
+
     pub fn live_cents(&self, rule: &Rule) -> i64 {
         live_price_of(&self.settings, rule)
     }
@@ -1292,7 +1330,7 @@ pub fn start_warm(me: &Me) {
 /// One tick's work: the plan, the pace, the looks that are due, a REST read beside the pushes, the orders signed
 /// beforehand, the follow-ups and the results.
 pub async fn turn(me: &Me) {
-    let (order, warm) = {
+    let (order, warm, planned) = {
         let mut t = me.borrow_mut();
         t.ticks += 1;
         t.mind_clock();
@@ -1301,7 +1339,8 @@ pub async fn turn(me: &Me) {
         t.feed_upkeep(now);
         t.watch_troubles(now);
         t.follow_marks(now);
-        if now - t.planned_ms >= PLAN_EVERY_MS {
+        let planned = now - t.planned_ms >= PLAN_EVERY_MS;
+        if planned {
             t.plan(now);
             t.planned_ms = now;
         }
@@ -1324,10 +1363,13 @@ pub async fn turn(me: &Me) {
                 (b.mid().map(|m| !changed.contains(&m)).unwrap_or(true), b.start)
             });
         }
-        (order, warm)
+        (order, warm, planned)
     };
     if warm {
         start_warm(me);
+    }
+    if planned {
+        read_approvals(me);
     }
     let off = me.borrow().settings.mode == "off";
     if !off {
@@ -1415,14 +1457,18 @@ async fn rush_run(me: Me, slug: String, w: W) {
                 Err(e) => w.borrow_mut().rush_error = clean(&e),
                 Ok(market) => {
                     let opened = {
-                        let t = me.borrow();
+                        let mut t = me.borrow_mut();
                         let same = t.track.get(&slug).is_some_and(|x| Rc::ptr_eq(x, &w));
                         let mut b = w.borrow_mut();
                         if !same || b.market.is_none() {
                             return;
                         }
                         let open = status_open(&market);
-                        b.market = Some(with_slug(market, &slug));
+                        let Some(market) = read_again(b.market.as_ref(), market) else {
+                            t.find_again(&mut b);
+                            return;
+                        };
+                        b.market = Some(market);
                         if open {
                             if b.open_ms == 0 {
                                 b.open_ms = t.now();
@@ -1496,9 +1542,16 @@ async fn warm_inner(me: &Me) -> Res<()> {
             Err(error) => return Err(error),
         };
         let mut b = w.borrow_mut();
+        if b.market.is_none() {
+            continue; // (let go meanwhile)
+        }
         let open = status_open(&market);
         let status = market.s("tradingStatus");
-        b.market = Some(with_slug(market, &slug));
+        let Some(market) = read_again(b.market.as_ref(), market) else {
+            me.borrow_mut().find_again(&mut b);
+            continue;
+        };
+        b.market = Some(market);
         b.status_ms = now;
         if seen_open {
             if !open && !status.is_empty() {
@@ -1523,23 +1576,20 @@ async fn warm_inner(me: &Me) -> Res<()> {
         if t.settings.mode != "on" || !t.block(0.0, None).is_empty() {
             return Ok(());
         }
-        let mut exchanges: Vec<String> = t
+        let exchanges: std::collections::BTreeSet<&'static str> = t
             .track
             .values()
-            .filter_map(|w| w.borrow().market.as_ref().map(|m| parse_market(m, t.config.fee_bps)))
-            .map(|info| exchange_key(info.neg_risk, info.yield_bearing).to_string())
+            .filter_map(|w| w.borrow().market.as_ref().map(|m| parse_market(m, t.config.fee_bps).exchange()))
             .collect();
-        exchanges.sort();
-        exchanges.dedup();
         (t.api.clone(), t.chain.clone(), exchanges)
     };
     api.renew_auth().await?; // (a busy stretch begun with a token good for all of it)
     if let Some(chain) = chain {
         for exchange in exchanges {
-            let got = chain.allowance(&exchange).await?;
+            let got = chain.allowance(exchange).await?;
             let mut t = me.borrow_mut();
             let now = t.now();
-            t.allowance.insert(exchange, (now, got));
+            t.allowance.insert(exchange.to_string(), (now, got));
         }
     }
     let due = {
@@ -1827,14 +1877,18 @@ pub async fn verify_status(me: Me, slug: String, w: W) {
         Err(e) => me.borrow_mut().note(&format!("撮合状态没读到：{}", clean(&e))),
         Ok(market) => {
             let nudge = {
-                let t = me.borrow();
+                let mut t = me.borrow_mut();
                 let same = t.track.get(&slug).is_some_and(|x| Rc::ptr_eq(x, &w));
                 let mut b = w.borrow_mut();
                 if !same || b.market.is_none() {
                     return;
                 }
                 let open = status_open(&market);
-                b.market = Some(with_slug(market, &slug));
+                let Some(market) = read_again(b.market.as_ref(), market) else {
+                    t.find_again(&mut b);
+                    return;
+                };
+                b.market = Some(market);
                 b.status_ms = now.max(b.status_ms);
                 if open && b.open_ms == 0 {
                     b.open_ms = t.now();
@@ -2008,10 +2062,33 @@ pub async fn read_allowance(me: &Me, exchange: &str) -> Res<(i64, u128)> {
     Ok(pair)
 }
 
-pub async fn read_allowance_quietly(me: Me, exchange: String) {
-    if let Err(e) = read_allowance(&me, &exchange).await {
+pub async fn read_allowance_quietly(me: Me, exchange: &'static str) {
+    if let Err(e) = read_allowance(&me, exchange).await {
         me.borrow_mut().note(&format!("交易所授权额度没读到（沿用上一次的）：{}", clean(&e)));
     }
+}
+
+/// The exchanges the windows' real orders go to (Taker::needs), each plan's time: one not asked yet what the account approved it
+/// for is asked now — the day before its first window, not in its last minute —, one short of an order (Taker::approval_texts)
+/// again until it is not: approved meanwhile, the orders go out and its alarm ends by themselves.
+fn read_approvals(me: &Me) {
+    let due: Vec<&'static str> = {
+        let t = me.borrow();
+        if t.chain.is_none() || running(&t.allowance_task) {
+            return;
+        }
+        let wanted = t.needs();
+        wanted.iter().filter(|(e, o)| t.allowance.get(**e).is_none_or(|(_, a)| *a < crate::wallet::to_wei(o.usd))).map(|(e, _)| *e).collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let of = me.clone();
+    me.borrow_mut().allowance_task = Some(spawn(async move {
+        for exchange in due {
+            read_allowance_quietly(of.clone(), exchange).await;
+        }
+    }));
 }
 
 pub async fn read_strike(me: Me, slug: String, w: W) {

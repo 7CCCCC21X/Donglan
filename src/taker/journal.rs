@@ -7,8 +7,10 @@
 //! moment later: a power cut within those milliseconds may lose the line of an order already on its way.
 use super::*;
 use crate::predict::{MATCH_HASHES, order_execution};
+use crate::rules::order_protocol;
 use crate::sync::spawn;
 use crate::util::{DUST, g};
+use crate::wallet::Protocol;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -322,12 +324,26 @@ pub fn check_let_go(me: &Me) {
 }
 
 async fn look_for_let_go(me: Me, hashes: Vec<String>) {
+    // (each protocol's orders in its own match events)
+    let (legacy, predict): (Vec<String>, Vec<String>) = {
+        let t = me.borrow();
+        let legacy = |h: &String| t.let_go.get(h).is_none_or(|go| order_protocol(&go.order) == Protocol::Legacy);
+        hashes.into_iter().partition(legacy)
+    };
+    for (protocol, hashes) in [(Protocol::Legacy, legacy), (Protocol::Predict, predict)] {
+        if !hashes.is_empty() {
+            look_among(&me, protocol, &hashes).await;
+        }
+    }
+}
+
+async fn look_among(me: &Me, protocol: Protocol, hashes: &[String]) {
     let api = {
         let mut t = me.borrow_mut();
         t.reads += 1;
         t.api.clone()
     };
-    let read = api.matches(&hashes).await;
+    let read = api.matches(protocol, hashes).await;
     let mut t = me.borrow_mut();
     let now = t.now();
     let (rows, short) = match read {
@@ -335,7 +351,7 @@ async fn look_for_let_go(me: Me, hashes: Vec<String>) {
         Err(e) => (vec![], clean(&e)),
     };
     let mut given_up = 0;
-    for hash in &hashes {
+    for hash in hashes {
         let exec = order_execution(&rows, hash);
         if exec.shares > DUST || exec.unread > 0 {
             t.take_back(hash, exec.shares, true);

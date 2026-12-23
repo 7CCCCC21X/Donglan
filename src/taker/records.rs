@@ -5,7 +5,7 @@
 //! A record is changed through get_mut, insert and shift_remove alone: each marks it, and the lists are put right before they
 //! are next read. Nothing has to remember to tell them.
 use super::orders::review_due;
-use crate::rules::{Recs, filled, in_flight, is_final, never_placed, order_avg, orders};
+use crate::rules::{Recs, filled, in_flight, is_final, never_placed, order_cost, order_most, orders};
 use crate::util::{DUST, Obj, Py};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,7 +19,7 @@ pub struct Counted {
     pub real: bool,
     /// its word is final
     pub over: bool,
-    /// its fills at their price; the whole of it, and what of it is not filled, at its limit (USDT)
+    /// what its fills cost; the whole of it, and what of it is not filled, at the most it may (USDT)
     pub spent: f64,
     pub whole: f64,
     pub rest: f64,
@@ -37,14 +37,14 @@ impl Counted {
         if over && filled <= 0.0 {
             return None;
         }
-        let (shares, limit) = (o.f("shares"), o.f("limit"));
+        let shares = o.f("shares");
         Some(Counted {
             hash: o.s("hash"),
             real: !o.t("paper") && !never_placed(state),
             over,
-            spent: filled * order_avg(o),
-            whole: shares * limit,
-            rest: (shares - filled).max(0.0) * limit,
+            spent: order_cost(o),
+            whole: order_most(o, shares),
+            rest: order_most(o, (shares - filled).max(0.0)),
             at: o.i("at"),
             filled_ms: o.i("filled_ms"),
             expires_ms: o.i("expires") * 1000,
@@ -223,13 +223,17 @@ mod tests {
             let ms = |k: &str| o[k].as_i64().unwrap_or(0);
             let state = o["state"].as_str().unwrap();
             let over = ["final", "rejected"].contains(&state);
+            // (a buy of the second protocol: the fee in USDT on top of its fills, and as much as its rate asks held for the rest)
+            let second = o["protocol"] == json!("PREDICT");
+            let avg = if n("avg") > 0.0 { n("avg") } else { n("limit") };
+            let (fee, most) = if second { (0.02 * avg * (1.0 - avg), 1.02) } else { (0.0, 1.0) };
             (!over || n("filled") > 0.0).then(|| Counted {
                 hash: o["hash"].as_str().unwrap().into(),
                 real: state != "rejected" && o["paper"] != json!(true),
                 over,
-                spent: n("filled") * if n("avg") > 0.0 { n("avg") } else { n("limit") },
-                whole: n("shares") * n("limit"),
-                rest: (n("shares") - n("filled")) * n("limit"),
+                spent: n("filled") * avg + n("filled") * fee,
+                whole: n("shares") * (n("limit") * most),
+                rest: (n("shares") - n("filled")) * (n("limit") * most),
                 at: ms("at"),
                 filled_ms: ms("filled_ms"),
                 expires_ms: ms("expires") * 1000,
@@ -293,7 +297,8 @@ mod tests {
                                 r,
                                 crate::obj! {"hash" => format!("o{step}"), "state" => state, "filled" => filled, "shares" => 60.0,
                                     "limit" => 0.5, "avg" => [0.0, 0.25][roll(2)], "at" => step, "filled_ms" => [0, step][roll(2)],
-                                    "expires" => roll(3) * step as usize, "paper" => roll(4) == 0},
+                                    "expires" => roll(3) * step as usize, "paper" => roll(4) == 0,
+                                    "protocol" => if roll(2) == 0 { Value::Null } else { json!("PREDICT") }},
                             ),
                             5 if roll(4) == 0 => {
                                 r.insert("orders".into(), json!([]));

@@ -419,7 +419,7 @@ fn an_order_with_no_sign_in_to_be_had_never_left() {
         let api = r.me.borrow().api.clone();
         api.jwt.borrow_mut().clear();
         *r.api.auth_error.borrow_mut() = Some("HTTP 503: auth unavailable".into());
-        let e = api.create_order(Rc::new(b"{\"data\":{\"order\":{}}}".to_vec()), None).await.err().unwrap();
+        let e = api.create_order(Protocol::Legacy, Rc::new(b"{\"data\":{\"order\":{}}}".to_vec()), None).await.err().unwrap();
         assert_eq!(e.kind, Kind::NotSent, "{e:?}");
         assert!(e.msg.starts_with("登录 Predict 没成（") && e.msg.ends_with("请求没有发出"), "{}", e.msg);
         assert!(matches!(look::sent_or_not(&e), look::Placed::NotSent) && r.created().is_empty());
@@ -428,7 +428,7 @@ fn an_order_with_no_sign_in_to_be_had_never_left() {
         api.ensure_auth().await.unwrap();
         *r.api.create_error.borrow_mut() = Some(RemoteError::new("HTTP 401: token expired"));
         *r.api.auth_error.borrow_mut() = Some("HTTP 503: auth unavailable".into());
-        let e = api.create_order(Rc::new(b"{\"data\":{\"order\":{}}}".to_vec()), None).await.err().unwrap();
+        let e = api.create_order(Protocol::Legacy, Rc::new(b"{\"data\":{\"order\":{}}}".to_vec()), None).await.err().unwrap();
         assert_eq!(e.status(), 401, "{e:?}");
         assert!(e.msg.contains("（重新登录没成：HTTP 503"), "{}", e.msg);
         assert!(matches!(look::sent_or_not(&e), look::Placed::Refused));

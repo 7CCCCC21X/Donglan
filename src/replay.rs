@@ -421,7 +421,12 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
             }
             "price" => {
                 ours += 1;
-                let fee = if num(l, "fee") > 0.0 { format!("，手续费 {} 份", g(num(l, "fee"))) } else { String::new() };
+                // (in shares; on Predict's second protocol in USDT)
+                let fee = match (num(l, "fee"), num(l, "fee_usdt")) {
+                    (shares, _) if shares > 0.0 => format!("，手续费 {} 份", g(shares)),
+                    (_, usd) if usd > 0.0 => format!("，手续费 ${}", g(crate::util::round_to(usd, 4))),
+                    _ => String::new(),
+                };
                 Some(format!(
                     "{at}  我们  {whose}成交价：均价 {}¢ × {} 份{fee}（Predict 的成交记录）",
                     g(num(l, "avg") * 100.0),

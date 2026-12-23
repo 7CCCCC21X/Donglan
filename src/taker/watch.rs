@@ -3,8 +3,11 @@
 //! windows while it still does, and its end told too; and the background tasks kept running: one that ended by itself is said
 //! and started again.
 use super::*;
+use crate::rules::{RULES, live_rule};
 use crate::sync::{running, spawn};
 use crate::util::{bj, comma};
+use crate::wallet::PREDICT_EXCHANGE;
+use std::collections::BTreeMap;
 
 /// How often the lasting failures are looked for (ms); how long one lasts before it is told — and with the taker needing
 /// speed within TROUBLE_SOON_MS —; told again after this long, still there, ahead of such a stretch; and how long one must be
@@ -15,6 +18,11 @@ pub const TROUBLE_NEAR_MS: i64 = 60_000;
 pub const TROUBLE_SOON_MS: i64 = 15 * 60_000;
 pub const TROUBLE_AGAIN_MS: i64 = 30 * 60_000;
 pub const TROUBLE_OVER_MS: i64 = 60_000;
+/// An approval missing is the operator's to make, and nothing gets better for waiting: told again no sooner than this. Markets on
+/// a protocol unknown here must be gone this long to be over: a US stock window is followed for minutes, a batch every quarter
+/// hour.
+pub const APPROVAL_AGAIN_MS: i64 = 3 * 3_600_000;
+pub const MOVED_OVER_MS: i64 = 20 * 60_000;
 /// A balance this old, with its reads failing, is a trouble (ms).
 pub const BALANCE_OLD_MS: i64 = 10 * 60_000;
 /// This machine's clock and Predict's this far apart (ms) is a trouble: every moment here — the makers', a window's stop — is
@@ -45,6 +53,21 @@ pub struct Trouble {
     pub text: String,
 }
 
+/// What the real orders one exchange settles come to (Taker::real_orders; none of its windows followed now: Taker::needs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RealOrders {
+    /// the most one of them takes of the balance (USDT)
+    pub usd: f64,
+    pub names: Vec<&'static str>,
+    pub windows: usize,
+    pub first: i64,
+}
+
+fn each_once<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: std::collections::BTreeSet<&str> = names.collect();
+    names.into_iter().collect::<Vec<_>>().join("、")
+}
+
 impl Taker {
     /// What keeps this taker from trading, or from seeing, at ``now``: each failure's name and its words.
     pub fn troubles_now(&self, now: i64) -> Vec<(&'static str, String)> {
@@ -68,6 +91,13 @@ impl Taker {
         }
         if let Some(moved) = self.moved_text() {
             out.push(("市场协议", moved));
+        }
+        let (second, first): (Vec<_>, Vec<_>) =
+            self.approval_texts().into_iter().partition(|(exchange, _)| *exchange == PREDICT_EXCHANGE);
+        for (name, short) in [("新协议授权", second), ("交易所授权", first)] {
+            if !short.is_empty() {
+                out.push((name, short.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("；")));
+            }
         }
         if !self.by_market.is_empty() && !self.stream.connected() {
             let why = self.stream.error();
@@ -113,24 +143,89 @@ impl Taker {
         out
     }
 
-    /// The windows followed whose markets our orders cannot be sent to (predict::other_protocol), in words — known a day ahead,
-    /// when Predict lists them; None while there is none.
+    /// The windows followed whose markets our orders cannot be sent to (on a protocol unknown here), in words — known a day
+    /// ahead, when Predict lists them; None while there is none.
     pub fn moved_text(&self) -> Option<String> {
         let moved: Vec<(&'static str, i64)> = self
             .track
             .values()
-            .filter_map(|w| w.try_borrow().ok().filter(|b| b.new_protocol && b.market.is_none()).map(|b| (b.rule().name, b.start)))
+            .filter_map(|w| w.try_borrow().ok().filter(|b| b.unknown_protocol && b.market.is_none()).map(|b| (b.rule().name, b.start)))
             .collect();
         let first = moved.iter().map(|(_, start)| *start).min()?;
-        let mut names: Vec<&str> = moved.iter().map(|(name, _)| *name).collect();
-        names.sort();
-        names.dedup();
         Some(format!(
-            "Predict 把这些规则的市场放到了新协议上，这个版本不会下那种单，到时一张都买不到：{}（{} 场，最早 {}）",
-            names.join("、"),
+            "Predict 把这些规则的市场放到了一种新协议上，这个版本不认识，到时一张都买不到：{}（{} 场，最早 {}）",
+            each_once(moved.iter().map(|(name, _)| *name)),
             moved.len(),
             bj(first, true)
         ))
+    }
+
+    /// The real orders of the windows followed, by the exchange they go to (their markets found): the most one of them takes
+    /// of the balance, whose they are, and the first window's start.
+    pub fn real_orders(&self) -> BTreeMap<&'static str, RealOrders> {
+        let mut out: BTreeMap<&'static str, RealOrders> = Default::default();
+        for w in self.track.values() {
+            let Ok(b) = w.try_borrow() else { continue };
+            let rule = b.rule();
+            let Some(market) = b.market.as_ref().filter(|_| self.mode_of(rule) == "on") else { continue };
+            let info = crate::predict::parse_market(market, self.config.fee_bps);
+            let cents = self.settings.top_price(rule.key).max(self.settings.live_price(rule.key));
+            let usd = info.most(self.settings.shares_for(rule) as f64 * cents as f64 / 100.0);
+            let of = out.entry(info.exchange()).or_insert(RealOrders { usd: 0.0, names: vec![], windows: 0, first: b.start });
+            of.usd = of.usd.max(usd);
+            of.names.push(rule.name);
+            of.windows += 1;
+            of.first = of.first.min(b.start);
+        }
+        out
+    }
+
+    /// What the exchanges are needed for: real_orders(), and of one that none of the windows followed now goes to what it was
+    /// last needed for (``needed``), while a rule of that takes real orders still. A US stock window is followed for minutes
+    /// only: between two batches its exchange wants the approval as much.
+    pub fn needs(&self) -> BTreeMap<&'static str, RealOrders> {
+        let now = self.real_orders();
+        let real = |r: &Rule| self.mode_of(r) == "on" && (live_rule(&self.settings, r) || self.live_cents(r) > 0);
+        let still = |name: &&'static str| {
+            RULES.iter().any(|r| r.name == *name && real(r)) && !now.values().any(|orders| orders.names.contains(name))
+        };
+        let mut out = self.needed.clone();
+        for orders in out.values_mut() {
+            orders.windows = 0;
+            orders.names.retain(still);
+        }
+        out.retain(|_, orders| !orders.names.is_empty());
+        out.extend(now);
+        out
+    }
+
+    /// The exchanges the account has not approved for as much USDT as an order of theirs takes (needs(); as last read — one not
+    /// read yet is not among them), each in words: whose windows, the first, and what the operator is to do.
+    pub fn approval_texts(&self) -> Vec<(&'static str, String)> {
+        let short = |exchange: &str, usd: f64| self.allowance.get(exchange).is_some_and(|(_, a)| *a < crate::wallet::to_wei(usd));
+        self.needs()
+            .into_iter()
+            .filter(|(exchange, orders)| short(exchange, orders.usd))
+            .map(|(exchange, orders)| {
+                let first = bj(orders.first, true);
+                let when = if orders.windows > 0 { format!("{} 场，最早 {first}", orders.windows) } else { format!("最近一场 {first}") };
+                let whose = each_once(orders.names.iter().copied());
+                (exchange, format!("{}，到时一张都买不到：{whose}（{when}）", super::look::approval_word(exchange)))
+            })
+            .collect()
+    }
+
+    /// What is said once a failure that was told is gone: right again — or, of what only windows ask for, that none does any more.
+    fn over_text(&self, name: &str, trouble: &Trouble) -> String {
+        let lasted = lasted_text(trouble.last - trouble.since);
+        let needed = |second: bool| self.needs().keys().any(|exchange| (*exchange == PREDICT_EXCHANGE) == second);
+        match name {
+            "市场协议" => format!("ℹ️ 规则吃单：现在盯着的场次里没有那种协议的市场了（持续了 {lasted}）"),
+            "新协议授权" | "交易所授权" if !needed(name == "新协议授权") => {
+                format!("ℹ️ 规则吃单：{name}还没做，但现在没有真实单要用到它，先不提醒了")
+            }
+            _ => format!("✅ 规则吃单：{name}恢复了（坏了 {lasted}）"),
+        }
     }
 
     /// This machine's clock CLOCK_OFF_MS or more from Predict's, in words (BookStream::clock_off); None while it is not.
@@ -195,6 +290,7 @@ impl Taker {
             return;
         }
         self.troubles_ms = now;
+        self.needed = self.needs();
         let here = self.troubles_now(now);
         for (name, text) in here {
             let t = self.troubles.entry(name).or_insert_with(|| Trouble { since: now, ..Default::default() });
@@ -218,7 +314,7 @@ impl Taker {
             let due = if t.told == 0 {
                 lasted >= if near { TROUBLE_NEAR_MS } else { TROUBLE_MS }
             } else {
-                near && now - t.told >= TROUBLE_AGAIN_MS
+                near && now - t.told >= if name.ends_with("授权") { APPROVAL_AGAIN_MS } else { TROUBLE_AGAIN_MS }
             };
             if due {
                 let ahead = if near { "，马上就有场次" } else { "" };
@@ -228,11 +324,12 @@ impl Taker {
             }
         }
         // (gone for TROUBLE_OVER_MS: over — said when it was told)
+        let gone = |name: &str| if name == "市场协议" { MOVED_OVER_MS } else { TROUBLE_OVER_MS };
         let over: Vec<&'static str> =
-            self.troubles.iter().filter(|(_, t)| now - t.last >= TROUBLE_OVER_MS).map(|(name, _)| *name).collect();
+            self.troubles.iter().filter(|(name, t)| now - t.last >= gone(name)).map(|(name, _)| *name).collect();
         for name in over {
             if let Some(t) = self.troubles.shift_remove(name).filter(|t| t.told > 0) {
-                said.push(format!("✅ 规则吃单：{name}恢复了（坏了 {}）", lasted_text(t.last - t.since)));
+                said.push(self.over_text(name, &t));
             }
         }
         for text in said {
