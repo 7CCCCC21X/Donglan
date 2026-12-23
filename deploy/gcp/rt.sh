@@ -7,6 +7,8 @@
 #   bash deploy/gcp/rt.sh unlock          解除上面的加固
 #   bash deploy/gcp/rt.sh nosa            去掉虚拟机的服务账号（早期部署的机器带着项目默认的；要停机约 1 分钟，会先问）
 #   bash deploy/gcp/rt.sh update          代码更新后：重新上传代码、编译、跑测试、重启（设置不动）
+#   bash deploy/gcp/rt.sh rollback        更新后不对劲：换回更新前的那个版本并重启（不用重新编译，几秒；再运行一次换回来）。更新时新版本
+#                                         起不来，会自动换回去
 #   RT_IMPL=python bash deploy/gcp/rt.sh update   换回 Python 版（备用）；RT_IMPL=rust 再换回 Rust 版（记录、设置都通用）
 #   bash deploy/gcp/rt.sh env [文件]      上传新的设置文件（默认 ./ruletaker.env）并重启
 #   bash deploy/gcp/rt.sh edit            直接在虚拟机上改设置文件（nano），检查无误才重启——私钥不用再留在 Cloud Shell
@@ -148,7 +150,16 @@ upload_code() {
   (cd "$ROOT" && tar czf - --exclude=__pycache__ --exclude=venv --exclude=target \
       Cargo.toml Cargo.lock rustfmt.toml src web tests deploy/gcp python/ruletaker python/tests python/requirements.txt python/requirements.lock) \
     | ssh_to "$name" "$zone" --command "sudo mkdir -p /opt/ruletaker && sudo rm -rf /opt/ruletaker/src /opt/ruletaker/web /opt/ruletaker/tests \
-        /opt/ruletaker/deploy /opt/ruletaker/python/ruletaker /opt/ruletaker/python/tests && sudo tar xzf - -C /opt/ruletaker"
+        /opt/ruletaker/deploy /opt/ruletaker/python/ruletaker /opt/ruletaker/python/tests && sudo tar xzf - -C /opt/ruletaker \
+        && echo '$(build_id)' | sudo tee /opt/ruletaker/BUILD >/dev/null"
+}
+
+build_id() {  # the commit uploaded (with a + when files here differ from it): the version the service shows; no git: nothing
+  local id
+  id="$(git -C "$ROOT" rev-parse --short=9 HEAD 2>/dev/null || true)"
+  [[ "$id" =~ ^[0-9a-f]+$ ]] || return 0
+  git -C "$ROOT" diff --quiet HEAD -- src Cargo.toml Cargo.lock web 2>/dev/null || id="$id+"
+  echo "$id"
 }
 
 upload_env() {
@@ -326,6 +337,13 @@ case "$cmd" in
   update)
     upload_code "$VM" "$ZONE"
     setup
+    ;;
+  rollback)
+    # The version before the last update, kept on the VM beside the one in use: checked against today's settings, put back, the
+    # service restarted. The sources there stay the newer ones: the next update builds and installs them again.
+    vm_has "grep -q '^  rollback)' /opt/ruletaker/deploy/gcp/vm-key.sh" \
+      || die "虚拟机上的版本还没有这个命令：先运行一次 bash deploy/gcp/rt.sh update"
+    remote "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh rollback"
     ;;
   edit)
     # The settings file edited where it lives (root's, on the VM): the key need not be kept in Cloud Shell to change a setting.

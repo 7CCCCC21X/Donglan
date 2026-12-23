@@ -23,7 +23,9 @@ install -d -m 750 -o root -g ruletaker /etc/ruletaker
 install -d -m 755 "$APP/bin"
 
 # The settings file first (it holds the private key): whatever fails further down, it is never left lying in /tmp.
+ENV_NEW=""
 if [ -f /tmp/ruletaker.env ]; then
+  ENV_NEW=1
   install -m 640 -o root -g ruletaker /tmp/ruletaker.env /etc/ruletaker/ruletaker.env
   shred -u /tmp/ruletaker.env 2>/dev/null || rm -f /tmp/ruletaker.env
   echo "== 设置文件已更新：/etc/ruletaker/ruletaker.env（root 所有，只有服务自己的用户组能读） =="
@@ -67,6 +69,9 @@ if [ "$IMPL" = "rust" ]; then
   [ -n "$CARGO" ] || { echo "!! Ubuntu 源里没有 1.85 以上的 Rust 工具链（rustc-1.xx）：换 Ubuntu 24.04 镜像，或用 RT_IMPL=python" >&2; exit 1; }
   dpkg -s build-essential >/dev/null 2>&1 || apt_install build-essential pkg-config ca-certificates
   export CARGO_HOME="$APP/.cargo" CARGO_TARGET_DIR="$APP/target"
+  # (which commit this is — rt.sh leaves it beside the sources —: shown in the status, the log and Telegram)
+  RULETAKER_BUILD="$(tr -cd '0-9A-Za-z.+-' < "$APP/BUILD" 2>/dev/null | head -c 24 || true)"
+  export RULETAKER_BUILD
   echo "== 编译（$($CARGO --version)；依赖按 Cargo.lock 锁定的版本和哈希；第一次约 3～5 分钟，之后只编译改动） =="
   "$CARGO" build --release --locked --quiet
   echo "== 离线测试 =="
@@ -99,6 +104,20 @@ if [ "$IMPL" = "rust" ]; then
     echo "$out" | grep -E "test result" | tail -1
   fi
   install -m 755 "$APP/target/release/ruletaker" "$APP/bin/ruletaker.new"
+  # The settings as they are, read by the new version before it takes the old one's place: one it refuses leaves the version
+  # running, and the one a crash or a reboot would start, as they were. (A settings file just uploaded: checked further down,
+  # once its key and secrets are in the encrypted keeping.)
+  if [ -z "$ENV_NEW" ] && [ -f /etc/ruletaker/ruletaker.env ] && [ -x "$APP/bin/ruletaker" ]; then
+    if ! RT_RUN="$APP/bin/ruletaker.new" bash "$APP/deploy/gcp/vm-key.sh" run plan --env /etc/ruletaker/ruletaker.env >/dev/null; then
+      rm -f "$APP/bin/ruletaker.new"
+      echo "!! 新版本不认现在的设置（原因见上面）：服务没有动，还是原来的版本在运行。用 rt.sh edit 改好设置再更新" >&2
+      exit 1
+    fi
+  fi
+  # (the one replaced kept beside it: put back below should the new one not start, or by rt.sh rollback)
+  if [ -x "$APP/bin/ruletaker" ] && ! cmp -s "$APP/bin/ruletaker" "$APP/bin/ruletaker.new"; then
+    cp -p "$APP/bin/ruletaker" "$APP/bin/ruletaker.keep" && mv -f "$APP/bin/ruletaker.keep" "$APP/bin/ruletaker.prev"
+  fi
   mv -f "$APP/bin/ruletaker.new" "$APP/bin/ruletaker"
   rm -f /etc/systemd/system/ruletaker.service.d/python.conf
 else
@@ -136,8 +155,10 @@ bash "$APP/deploy/gcp/vm-key.sh" status
 echo "== 设置自检 =="
 bash "$APP/deploy/gcp/vm-key.sh" run plan --env /etc/ruletaker/ruletaker.env   # (a setting that does not parse stops here)
 systemctl restart ruletaker
-sleep 3
-if ! systemctl is-active --quiet ruletaker; then
+up=""
+if bash "$APP/deploy/gcp/vm-key.sh" up; then
+  up=1
+else
   # Not started. Under the unit's sandbox, a line an older kernel or systemd refuses fails the start before the program runs,
   # with one of systemd's own exit codes (200 to 242), and a system call it filters kills the program with SIGSYS (31): those
   # lines undone by a drop-in, the rest as it is, the service started again — and that undone too when it still does not
@@ -157,8 +178,9 @@ if ! systemctl is-active --quiet ruletaker; then
     install -m 644 "$APP/deploy/gcp/ruletaker-relaxed.conf" /etc/systemd/system/ruletaker.service.d/relaxed.conf
     systemctl daemon-reload
     systemctl restart ruletaker
-    sleep 3
-    if ! systemctl is-active --quiet ruletaker; then
+    if bash "$APP/deploy/gcp/vm-key.sh" up; then
+      up=1
+    else
       rm -f /etc/systemd/system/ruletaker.service.d/relaxed.conf
       systemctl daemon-reload
       echo "!! 不加那几项限制也没起来：不是沙箱的问题，沙箱照旧。原因看日志：bash deploy/gcp/rt.sh logs"
@@ -169,5 +191,22 @@ if ! systemctl is-active --quiet ruletaker; then
     echo "!! 服务没起来（$ended，不是沙箱设置的问题，沙箱照旧）：原因看上面的日志，或 bash deploy/gcp/rt.sh logs"
   fi
 fi
+BACK=""
+if [ -z "$up" ] && [ "$IMPL" = rust ] && [ -x "$APP/bin/ruletaker.prev" ] && ! cmp -s "$APP/bin/ruletaker.prev" "$APP/bin/ruletaker"; then
+  # The new version does not come up on this machine: the one before it put back at once, rather than no service at all.
+  echo "!! 新版本起不来：换回更新前的版本…"
+  if bash "$APP/deploy/gcp/vm-key.sh" rollback; then
+    up=1
+    BACK=1
+  fi
+fi
 systemctl --no-pager --lines=15 status ruletaker || true
-echo "== 现在运行的是：$([ "$IMPL" = rust ] && echo "Rust 版（$APP/bin/ruletaker）" || echo "Python 版（$APP/python）") =="
+if [ -z "$up" ]; then
+  echo "❌ 服务没有在运行：看日志 bash deploy/gcp/rt.sh logs" >&2
+  exit 1
+fi
+if [ -n "$BACK" ]; then
+  echo "⚠️ 更新没成功：现在运行的是更新前的版本（原因见上面的日志，发给开发者）" >&2
+  exit 1
+fi
+echo "== 现在运行的是：$([ "$IMPL" = rust ] && echo "Rust 版（$APP/bin/ruletaker，$("$APP/bin/ruletaker" --version 2>/dev/null || true)）" || echo "Python 版（$APP/python）") =="

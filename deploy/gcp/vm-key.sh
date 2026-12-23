@@ -18,7 +18,12 @@
 #                             PREDICT_ACCOUNT, checked before anything changes; kept encrypted; the service restarted on it
 #   bash vm-key.sh put NAME   one setting (its value from standard input; rt.sh set) replaced — every line of it — or added,
 #                             checked the way the service reads it, the service restarted; a check that fails puts it back. A
-#                             secret (SECRETS) goes to the encrypted store, never into the file; an empty one is taken out
+#                             secret (SECRETS) goes to the encrypted store, never into the file; an empty one is taken out.
+#                             A name the service does not know is refused, and a value the bot or the page has saved another
+#                             one over is said not to be in force
+#   bash vm-key.sh up         whether the service just (re)started is really running: 0 it is, 1 it is not
+#   bash vm-key.sh rollback   the version before the last update put back (rt.sh rollback) — first proved to take today's
+#                             settings —, the service restarted on it; run again: the newer one back
 #   bash vm-key.sh run ARGS   the service's command line (plan, check, …) run the way the service runs: its user, its key
 #   bash vm-key.sh measure [RATE]  the latency measurement (rt.sh latency) the same way, with the API keys kept encrypted
 #                             opened for it — never the private key (RULE_TAKER=off: a measurement needs none); RATE: this
@@ -33,7 +38,7 @@
 # (the service's unit file), RT_CREDS
 # (systemd-creds), RT_SYSTEMD_RUN (systemd-run), RT_SYSTEMCTL (systemctl), RT_RUN (the command line), RT_AS (how the
 # service's user runs a command: "sudo -u ruletaker"; "" runs it as is), RT_TPM=1 (a TPM to try), RT_WAIT (seconds a
-# restart is given) stand in for the VM's own.
+# restart is given), RT_BIN (the service's program), RT_CURL (curl) stand in for the VM's own.
 set -uo pipefail
 umask 077
 F="${RT_ENV:-/etc/ruletaker/ruletaker.env}"
@@ -51,7 +56,9 @@ SKIND=""
 CREDS="${RT_CREDS:-systemd-creds}"
 SDRUN="${RT_SYSTEMD_RUN:-systemd-run}"
 SYSTEMCTL="${RT_SYSTEMCTL:-systemctl}"
-WAIT="${RT_WAIT:-3}"
+WAIT="${RT_WAIT:-25}"
+BIN="${RT_BIN:-/opt/ruletaker/bin/ruletaker}"
+CURL="${RT_CURL:-curl}"
 read -r -a AS <<< "${RT_AS-sudo -u ruletaker}"
 if [ -n "${RT_RUN:-}" ]; then
   read -r -a RUN <<< "$RT_RUN"
@@ -433,10 +440,25 @@ stores_back() {  # the kept key and secrets as stores_aside found them (none the
   done
 }
 
+is_up() {  # the service just (re)started is really running: its page answers — opened only once its settings, its database and
+  # its key are in order; a start that fails may stay "active" a while, telling Telegram why. No page to be had by the end
+  # of WAIT (its port taken): what systemd says
+  local port left="$WAIT"
+  port="$(setting STATUS_PORT)"
+  case "$port" in ''|*[!0-9]*) port=8080 ;; esac
+  while :; do
+    "$SYSTEMCTL" is-active --quiet ruletaker || return 1
+    if "$CURL" -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/healthz" 2>/dev/null; then return 0; fi
+    [ "$left" -gt 0 ] || break
+    left=$((left - 1))
+    sleep 1
+  done
+  "$SYSTEMCTL" is-active --quiet ruletaker
+}
+
 restart() {
   "$SYSTEMCTL" restart ruletaker
-  sleep "$WAIT"
-  if "$SYSTEMCTL" is-active --quiet ruletaker; then
+  if is_up; then
     echo "✅ 服务已重启"
   else
     echo "❌ 服务没起来：sudo journalctl -u ruletaker -n 50 看原因（bash deploy/gcp/rt.sh logs）"
@@ -450,7 +472,44 @@ run_cli() {  # the command line, as the service runs it (its kept key and secret
   as_service ${props[@]+"${props[@]}"} -- "${RUN[@]}" "$@"
 }
 
+known_setting() {  # known_setting NAME: 1, and said, when the service knows no setting of this name (a slip of the pen would
+  # change nothing, and say it had)
+  local said code
+  said="$(run_cli settings "$1" --env "$F" 2>/dev/null)"
+  code=$?
+  [ "$code" = 4 ] || return 0   # (the Python version has no such command, and answers otherwise: not refused)
+  printf '%s\n' "$said"
+  return 1
+}
+
+in_force() {  # in_force [NAME]: what of the settings file is not what the service runs with, said: values the bot or the page
+  # saved others over, names it does not know. NAME asked of alone: 1 when its value is not the one in force
+  local said code
+  said="$(run_cli settings "$@" --env "$F" 2>/dev/null)"
+  code=$?
+  case "$code" in 0|1|3) ;; *) return 0 ;; esac
+  [ -z "$said" ] || printf '%s\n' "$said"
+  [ "$code" != 3 ]
+}
+
 case "${1:-}" in
+  up)
+    is_up
+    ;;
+  rollback)
+    [ -x "$BIN.prev" ] || { echo "❌ 没有上一个版本可退（更新成功一次之后才有）：什么都没改"; exit 1; }
+    if cmp -s "$BIN.prev" "$BIN"; then echo "❌ 上一个版本和现在的一样：什么都没改"; exit 1; fi
+    now_run=("${RUN[@]}")
+    RUN=("$BIN.prev")
+    if ! run_cli plan --env "$F" > /dev/null; then
+      echo "!! 上一个版本不认现在的设置（原因见上面）：什么都没改，服务照旧运行"
+      exit 1
+    fi
+    RUN=("${now_run[@]}")
+    cp -p "$BIN" "$BIN.swap" && mv -f "$BIN.prev" "$BIN" && mv -f "$BIN.swap" "$BIN.prev" || { echo "❌ 程序文件没换成"; exit 1; }
+    echo "已换回上一个版本（$("$BIN" --version 2>/dev/null || echo 版本不明)）；再运行一次 rollback 换回来"
+    restart || exit 1
+    ;;
   move)
     move
     key_ok=$?
@@ -461,7 +520,7 @@ case "${1:-}" in
     move || echo "   （设置照旧检查、照旧重启）"
     move_secrets || echo "   （设置照旧检查、照旧重启）"
     if run_cli plan --env "$F" > /dev/null; then
-      restart && echo "已保存，服务按新设置运行"
+      restart && { echo "已保存，服务按新设置运行"; in_force || true; }
     else
       echo "!! 设置文件有误（见上面），服务没有重启、还在按原来的设置运行：再运行 bash deploy/gcp/rt.sh edit 改正"
       exit 1
@@ -510,7 +569,7 @@ case "${1:-}" in
     move_secrets || echo "   （设置照旧检查、照旧重启）"
     if run_cli plan --env "$F" > /dev/null; then
       drop_copy "$F.prev" "$STORE.prev" "$SSTORE.prev"
-      restart && echo "已保存，服务按新设置运行"
+      restart && { echo "已保存，服务按新设置运行"; in_force || true; }
     else
       stores_back
       put_back
@@ -556,6 +615,7 @@ case "${1:-}" in
     [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || { echo "❌ 设置名只能是大写字母、数字和下划线（例：RULE_WS_CONNECTIONS）：什么都没改"; exit 2; }
     [ "$name" != PREDICT_PRIVATE_KEY ] || { echo "❌ 私钥用 bash deploy/gcp/rt.sh key 换（会加密保存，不放进设置文件）：什么都没改"; exit 2; }
     [ -f "$F" ] || { echo "❌ 没有设置文件 $F：什么都没改"; exit 1; }
+    known_setting "$name" || { echo "   什么都没改"; exit 2; }
     IFS= read -r value || true
     value="${value%$'\r'}"
     case "$value" in
@@ -599,7 +659,8 @@ case "${1:-}" in
     if run_cli plan --env "$F" > /dev/null; then
       drop_copy "$F.prev"
       echo "✅ $name 已写进设置文件"
-      restart && echo "服务按新设置运行"
+      restart || exit 1
+      if in_force "$name"; then echo "服务按新设置运行"; else echo "!! 服务重启了，但 $name 没有按设置文件的值生效（见上一行）"; fi
     else
       put_back
       echo "!! 这个值服务不认（原因见上面）：设置文件已恢复原样，服务没有重启、照旧运行"
@@ -643,7 +704,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "用法：bash vm-key.sh move | apply | set（私钥从标准输入）| put 设置名（值从标准输入）| run 参数… | status"
+    echo "用法：bash vm-key.sh move | apply | set（私钥从标准输入）| put 设置名（值从标准输入）| run 参数… | up | rollback | status"
     exit 2
     ;;
 esac
