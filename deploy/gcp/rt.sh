@@ -9,7 +9,7 @@
 #   bash deploy/gcp/rt.sh update          代码更新后：重新上传代码、编译、跑测试、重启（设置不动）
 #   bash deploy/gcp/rt.sh rollback        更新后不对劲：换回更新前的那个版本并重启（不用重新编译，几秒；再运行一次换回来）。更新时新版本
 #                                         起不来，会自动换回去
-#   RT_IMPL=python bash deploy/gcp/rt.sh update   换回 Python 版（备用）；RT_IMPL=rust 再换回 Rust 版（记录、设置都通用）
+#   RT_IMPL=python bash deploy/gcp/rt.sh update   换回 Python 版（已停用，停在旧规则，连不上推送）；RT_IMPL=rust 再换回 Rust 版（记录、设置都通用）
 #   bash deploy/gcp/rt.sh env [文件]      上传新的设置文件（默认 ./ruletaker.env）并重启
 #   bash deploy/gcp/rt.sh edit            直接在虚拟机上改设置文件（nano），检查无误才重启——私钥不用再留在 Cloud Shell
 #   bash deploy/gcp/rt.sh set 名 [值]     改一项设置，不用编辑器（手机上也能用）：例 rt.sh set RULE_WS_CONNECTIONS 3；不写值就
@@ -38,12 +38,16 @@
 #   bash deploy/gcp/rt.sh pause|resume    暂停 / 恢复开新单
 #   bash deploy/gcp/rt.sh mode off|paper|on   运行中切换模式（不会高于设置文件里的 RULE_TAKER）
 #   bash deploy/gcp/rt.sh restart|stop|start|ssh
+#   bash deploy/gcp/rt.sh reboot          重启整台虚拟机（系统更新装好后要重启才生效时；audit 会提示），服务自己起来，约 1 分钟
 #   bash deploy/gcp/rt.sh probe ZONE      在别的区域临时开一台小机器量延迟（推送延迟、读盘口），量完自动删除（例：asia-southeast1-b；
 #                                         只带 API Key——从虚拟机的设置文件读，不带私钥）
 #   bash deploy/gcp/rt.sh delete          删除虚拟机（数据一起删掉，先确认）
 #
+# 会重启服务的命令（update、env、set、edit、key、rollback、restart、stop、reboot、nosa）先问服务离下一次抢单还有多久：快到了或正在抢，
+# 就要输入 yes 才做（一定要现在做、不想被问：前面加 RT_NOW=1）。update 编译到一半进了抢单时段：装好但不重启，过后 rt.sh restart
+#
 # 可用环境变量改默认值：PROJECT（默认 gcloud 当前项目）ZONE（asia-northeast1-b）VM（ruletaker）MACHINE（e2-standard-2）
-#   RT_IMPL（rust | python：默认 Rust 版；换过之后一直用换成的那个，直到再指定）
+#   RT_IMPL（rust | python：默认 Rust 版；换过之后一直用换成的那个，直到再指定。Python 版已停用：停在旧规则，不再更新）
 set -euo pipefail
 
 PROJECT="${PROJECT:-$(gcloud config get-value project 2>/dev/null || true)}"
@@ -65,7 +69,9 @@ case "${RT_IMPL:-}" in
 esac
 if [ "${RT_IMPL:-}" = python ] && [ "${RT_PYTHON_OK:-}" != yes ]; then
   # (the Python version is frozen at an older rule set: switched to by mistake, the trading changes without a word)
-  echo "注意：Python 版停在旧版本，没有这些（换过去它们全部不起作用，有的会按旧规则买）："
+  echo "注意：Python 版已停用，停在旧版本，没有这些（换过去它们全部不起作用，有的会按旧规则买）。更新后不对劲请用 rt.sh rollback，不要换它："
+  echo "  · 推送压缩：Predict 从 12-14 起拒绝不压缩的推送连接，它连不上推送，只能轮流读盘口"
+  echo "  · 预发单每场最多多买多少的硬上限（RULE_PRESEND_OVER_SHARES）、节假日晚上不做休市里的规则"
   echo "  · 原油休市 4 档按币安价差选边（Python 版还是固定买跌）和盘中门槛"
   echo "  · 黄金休市 4 档每场单独设价、黄金休市跌后买跌、黄金盘中按价差判断"
   echo "  · RULE_PAPER_RULES（单条规则只记录）、日亏损停机线算上没结算的仓位、新的预发单设置"
@@ -105,6 +111,90 @@ ssh_to() {  # ssh_to NAME ZONE [gcloud compute ssh arguments...] — through IAP
   fi
 }
 
+SECRET_NAMES='PREDICT_API_KEY|RULE_API_KEY(_[2-9])?|TELEGRAM_BOT_TOKEN|TELEGRAM_COMMAND_TOKEN|STATUS_KEY|BSC_RPC_URL'   # (vm-key.sh's SECRETS)
+
+really_shut() {  # (audit) whether the lockdown is in force: by what the project's firewall rules really say of this machine — not by
+  # the rule's name being there — and by trying the door from here, outside
+  local rules vm said ip
+  rules="$(gcloud compute firewall-rules list "${G[@]}" --format=json 2>/dev/null || true)"
+  vm="$(gcloud compute instances describe "$VM" "${G[@]}" "${Z[@]}" --format=json 2>/dev/null || true)"
+  said="$(RT_RULES="$rules" RT_VM="$vm" python3 - "$RULE_DENY" "$IAP_RANGE" <<'PY' 2>/dev/null || true
+import json, os, sys
+name, iap = sys.argv[1:3]
+rules, vm = json.loads(os.environ["RT_RULES"]), json.loads(os.environ["RT_VM"])
+last = lambda url: (url or "").rsplit("/", 1)[-1]
+nic = (vm.get("networkInterfaces") or [{}])[0]
+tags = set((vm.get("tags") or {}).get("items") or [])
+accounts = {a.get("email") for a in vm.get("serviceAccounts") or []}
+
+def off(r):
+    # why this rule has nothing to say of what reaches this machine ("": it has)
+    to, who = r.get("targetTags") or [], r.get("targetServiceAccounts") or []
+    if r.get("disabled"):
+        return "被停用了"
+    if r.get("direction", "INGRESS") != "INGRESS":
+        return "不是管入站的"
+    if last(r.get("network")) != last(nic.get("network")):
+        return "在另一个网络上"
+    if (to or who) and not set(to) & tags and not set(who) & accounts:
+        return "管不到这台机器（网络标签对不上）"
+    return ""
+
+deny = next((r for r in rules if r.get("name") == name), None)
+if deny is None:
+    print("⚠️ 还没加固：运行 bash deploy/gcp/rt.sh lockdown（封掉所有入站连接）")
+else:
+    why = off(deny)
+    if not why and not any(d.get("IPProtocol") == "all" for d in deny.get("denied") or []):
+        why = "没有封掉全部协议"
+    if not why and "0.0.0.0/0" not in (deny.get("sourceRanges") or []):
+        why = "没有封掉所有来源"
+    above = [
+        r for r in rules
+        if not off(r) and r.get("allowed") and r.get("priority", 1000) < deny.get("priority", 1000) and (r.get("sourceRanges") or []) != [iap]
+    ]
+    if why:
+        print(f"⚠️ 封锁规则 {name} 在，但{why}：加固没有生效，再运行一次 bash deploy/gcp/rt.sh unlock 和 bash deploy/gcp/rt.sh lockdown")
+    elif above:
+        names = "、".join(f"{r['name']}（来源 {' '.join(r.get('sourceRanges') or r.get('sourceTags') or ['?'])}）" for r in above)
+        print(f"⚠️ 封锁规则在，但这些规则排在它前面、照样放人进来：{names}。不是你要的就在 Google Cloud 控制台的防火墙里删掉")
+    else:
+        print("✅ 已加固（lockdown，按项目里的规则逐条核对过）：公网连不进这台机器，SSH 只走 Google 登录的 IAP 通道")
+print("ip=" + next((a["natIP"] for a in nic.get("accessConfigs") or [] if a.get("natIP")), ""))
+PY
+)"
+  if [ -z "$said" ]; then
+    echo "⚠️ 项目的防火墙规则没读到，没法核对加固在不在（账号没有权限、或网络不通）"
+    return 0
+  fi
+  printf '%s\n' "$said" | sed '/^ip=/d'
+  ip="$(printf '%s\n' "$said" | sed -n 's/^ip=\([0-9.]*\)$/\1/p')"
+  if [ -z "$ip" ]; then
+    echo "✅ 这台机器没有对外的 IP 地址"
+  elif timeout 6 bash -c "exec 3<>/dev/tcp/$ip/22" 2>/dev/null; then
+    echo "⚠️ 从这里（外网）直接连得上它的 SSH 端口：公网上谁都能敲这扇门（只认密钥）。封掉它：bash deploy/gcp/rt.sh lockdown"
+  else
+    echo "✅ 从这里（外网）直接连它的 SSH 端口：连不上"
+  fi
+}
+
+probe_gone() {  # the throwaway machine deleted, and proved gone; else said, with the command that does it
+  local left
+  trap '' INT TERM HUP   # (a second Ctrl+C does not cut the clean-up short — nor gcloud's part of it)
+  trap - EXIT
+  echo "删除临时虚拟机 $name…（约 1 分钟，先别关窗口）"
+  for _ in 1 2 3; do
+    gcloud compute instances delete "$name" "${G[@]}" --zone "$zone" --quiet >/dev/null 2>&1 || true
+    if left="$(gcloud compute instances list "${G[@]}" --filter="name=$name" --format='value(name)' 2>/dev/null)" && [ -z "$left" ]; then
+      echo "✅ 已删除"
+      return 0
+    fi
+    sleep "${RT_PROBE_WAIT:-5}"
+  done
+  echo "⚠️ 没能确认临时虚拟机已删掉，它开着就在计费（最多 1 小时后 Google 自动删）。自己删：" >&2
+  echo "   gcloud compute instances delete $name --project $PROJECT --zone $zone --quiet" >&2
+}
+
 kill_tree() {  # a process and everything it started (gcloud starts ssh, ssh the IAP helper)
   local p
   [ -n "${1:-}" ] || return 0  # (none given: nothing to stop — never a pgrep -P with no parent named)
@@ -128,8 +218,9 @@ wait_ssh() {
   die "虚拟机 $name 两分钟内没法 SSH 登录"
 }
 
-create_vm() {  # create_vm NAME ZONE MACHINE DISK [NETWORK TAG]
+create_vm() {  # create_vm NAME ZONE MACHINE DISK [NETWORK TAG [GCLOUD ARGUMENTS...]]
   local name="$1" zone="$2" machine="$3" disk="$4" tag="${5:-}"
+  shift $(( $# < 5 ? $# : 5 ))
   local tags=()
   [ -z "$tag" ] || tags=(--tags "$tag")
   gcloud services enable compute.googleapis.com "${G[@]}" >/dev/null
@@ -142,18 +233,23 @@ create_vm() {  # create_vm NAME ZONE MACHINE DISK [NETWORK TAG]
     --network-tier PREMIUM \
     --no-service-account --no-scopes \
     --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
-    --labels app=ruletaker ${tags[@]+"${tags[@]}"}
+    --labels app=ruletaker ${tags[@]+"${tags[@]}"} "$@"
 }
 
 upload_code() {
   local name="$1" zone="$2"
   echo "上传代码…"
+  # (root's own once there, whoever's they are here; and never under a build of an earlier run still going on — vm-setup.sh's
+  # lock: a connection cut on the way leaves it working to its end)
   # The sources only (the Rust version and the Python one beside it); the build and its cache stay on the VM (target/, .cargo/).
   # (the settings' example too: the tests there read it — it holds no value of anyone's)
   (cd "$ROOT" && tar czf - --exclude=__pycache__ --exclude=venv --exclude=target \
       Cargo.toml Cargo.lock rustfmt.toml ruletaker.env.example src web tests deploy/gcp python/ruletaker python/tests python/requirements.txt python/requirements.lock) \
-    | ssh_to "$name" "$zone" --command "sudo mkdir -p /opt/ruletaker && sudo rm -rf /opt/ruletaker/src /opt/ruletaker/web /opt/ruletaker/tests \
-        /opt/ruletaker/deploy /opt/ruletaker/python/ruletaker /opt/ruletaker/python/tests && sudo tar xzf - -C /opt/ruletaker \
+    | ssh_to "$name" "$zone" --command "if ! sudo flock -n /run/ruletaker-setup.lock true; then \
+          echo '!! 上一次更新还在虚拟机上跑（断线后它会自己做完）：过几分钟再运行一次' >&2; exit 9; fi; \
+        sudo mkdir -p /opt/ruletaker && sudo rm -rf /opt/ruletaker/src /opt/ruletaker/web /opt/ruletaker/tests \
+        /opt/ruletaker/deploy /opt/ruletaker/python/ruletaker /opt/ruletaker/python/tests \
+        && sudo tar xzf - --no-same-owner -C /opt/ruletaker \
         && echo '$(build_id)' | sudo tee /opt/ruletaker/BUILD >/dev/null"
 }
 
@@ -165,17 +261,39 @@ build_id() {  # the commit uploaded (with a + when files here differ from it): t
   echo "$id"
 }
 
+tested() {  # what GitHub's own run of the tests (.github/workflows/tests.yml) says of the commit about to be sent; nothing to be had —
+  # no answer, another host, files changed here since —: nothing said. The VM tests it all the same before it is put in place.
+  local id url said
+  id="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" && url="$(git -C "$ROOT" remote get-url origin 2>/dev/null)" || return 0
+  git -C "$ROOT" diff --quiet HEAD -- src web tests Cargo.toml Cargo.lock 2>/dev/null || return 0
+  [[ "$url" =~ github\.com[:/]([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$ ]] || return 0
+  said="$(curl -fsS -m 6 "https://api.github.com/repos/${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}/commits/$id/check-runs" 2>/dev/null | python3 -c '
+import json, sys
+runs = [(r.get("status"), r.get("conclusion")) for r in json.load(sys.stdin).get("check_runs", [])]
+bad = [c for s, c in runs if s == "completed" and c not in ("success", "neutral", "skipped")]
+print("" if not runs else "bad" if bad else "running" if any(s != "completed" for s, _ in runs) else "good")' 2>/dev/null || true)"
+  case "$said" in
+    good) echo "✅ 这个版本（${id:0:9}）在 GitHub 上的自动测试全部通过" ;;
+    running) echo "（这个版本（${id:0:9}）在 GitHub 上的自动测试还没跑完；虚拟机上照样先测一遍，没通过就不换）" ;;
+    bad) echo "⚠️ 这个版本（${id:0:9}）在 GitHub 上的自动测试没通过：虚拟机上照样先测一遍，没通过就不换；着急的话先别更新，把这行发给开发者" ;;
+  esac
+}
+
 upload_env() {
   local file="${1:-$ROOT/ruletaker.env}"
   [ -f "$file" ] || die "找不到设置文件 $file：先 cp ruletaker.env.example ruletaker.env 再填好"
   grep -qE '^(RULE_API_KEY|PREDICT_API_KEY)=.+' "$file" || echo "提醒：$file 里 RULE_API_KEY / PREDICT_API_KEY 都是空的，paper / on 模式启动不了"
   echo "上传设置文件 $file（走 SSH 加密通道，只存在虚拟机的 /etc/ruletaker/ruletaker.env，root 所有、权限 640）…"
-  ssh_to "$VM" "$ZONE" --command "umask 077; cat > /tmp/ruletaker.env" < "$file"
+  # A name of this run's own, handed to vm-setup.sh: a file left there by a run cut short is never taken for this one's (it
+  # deletes those). A VM whose vm-setup.sh is from before looks for the one name it knows.
+  ENV_THERE="/tmp/ruletaker.env"
+  if vm_has "grep -qs RT_ENV_NEW /opt/ruletaker/deploy/gcp/vm-setup.sh"; then ENV_THERE="/tmp/ruletaker.env.$(date +%s)-$$"; fi
+  ssh_to "$VM" "$ZONE" --command "umask 077; cat > $ENV_THERE" < "$file"
   ENV_UPLOADED="$file"
 }
 
 setup() {
-  remote "sudo ${RT_IMPL:+RT_IMPL=$RT_IMPL }bash /opt/ruletaker/deploy/gcp/vm-setup.sh"
+  remote "sudo ${RT_IMPL:+RT_IMPL=$RT_IMPL }${RT_NOW:+RT_NOW=1 }${ENV_THERE:+RT_ENV_NEW=$ENV_THERE }bash /opt/ruletaker/deploy/gcp/vm-setup.sh"
   echo "网页控制台：bash deploy/gcp/rt.sh console（等它显示 ✅ 再点网页预览）｜手机上随时用：Telegram 发 /menu"
 }
 
@@ -201,6 +319,23 @@ remind_env() {  # the settings file left in this shell holds the private key or 
 vm_call() {  # vm_call WORDS...: deploy/gcp/vm-call.sh run on the VM as root (the service's own pages, at 127.0.0.1). The words
   # are fixed ones of this script (a mode is checked against off|paper|on first) and quoted again for the remote shell.
   ssh_to "$VM" "$ZONE" --command "sudo bash -s -- $(printf '%q ' "$@")" < "$ROOT/deploy/gcp/vm-call.sh"
+}
+
+quiet_or_ask() {  # quiet_or_ask MINUTES: what follows restarts the service within MINUTES from now: said, and asked, when a
+  # race is that near (vm-call.sh near: the running service's own word, or the usual hours when it has none). Not running, or
+  # out of reach: nothing to ask — a restart can only help, and what follows says what it cannot reach.
+  [ -z "${RT_NOW:-}" ] || return 0
+  local said left ok=""
+  said="$(vm_call near 2>/dev/null | tr -d '\r' || true)"
+  left="${said%%$'\n'*}"
+  case "$left" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$left" -lt $(($1 * 60)) ] || return 0
+  if [ "$left" -lt 60 ]; then echo "⚠️ 现在是抢单时段：重启的几秒里不看盘口、不发单，正好碰上就错过这一场。"
+  else echo "⚠️ 再过 $((left / 60)) 分钟就是抢单时段，这件事要重启服务（最多要 $1 分钟）。"; fi
+  [ "$said" = "$left" ] || echo "   ${said#*$'\n'}"
+  if [ -t 0 ]; then read -r -p "还是现在做？输入 yes 继续：" ok || true; fi
+  [ "$ok" = yes ] || die "什么都没动，服务照旧运行。过了这段再运行一次（一定要现在做：前面加 RT_NOW=1）"
+  RT_NOW=1
 }
 
 cmd="${1:-help}"
@@ -233,6 +368,7 @@ case "$cmd" in
   deploy)
     if gcloud compute instances describe "$VM" "${G[@]}" "${Z[@]}" >/dev/null 2>&1; then
       echo "虚拟机 $VM 已经在 $ZONE：直接更新"
+      quiet_or_ask 20
     else
       echo "在 $ZONE（东京）创建虚拟机 $VM（$MACHINE）…"
       create_vm "$VM" "$ZONE" "$MACHINE" 20GB "$TAG"
@@ -310,7 +446,7 @@ case "$cmd" in
       exit 0
     fi
     echo "虚拟机 $VM 带着服务账号 $sa。去掉它要先停机：服务会先撤掉挂着的单，约 1 分钟后随机器重新启动。"
-    echo "不要在抢单前后几分钟做（对手挂单时刻、开场前后）。"
+    quiet_or_ask 5
     read -r -p "现在停机去掉服务账号？输入 yes 确认：" ok
     [ "$ok" = "yes" ] || die "没有改动"
     gcloud compute instances stop "$VM" "${G[@]}" "${Z[@]}"
@@ -338,6 +474,8 @@ case "$cmd" in
     echo "已解除加固：SSH 端口恢复成 Google Cloud 默认的对外可连（仍然只认密钥、不认密码）。再加固：bash deploy/gcp/rt.sh lockdown"
     ;;
   update)
+    tested
+    quiet_or_ask 20
     upload_code "$VM" "$ZONE"
     setup
     ;;
@@ -346,6 +484,7 @@ case "$cmd" in
     # service restarted. The sources there stay the newer ones: the next update builds and installs them again.
     vm_has "grep -q '^  rollback)' /opt/ruletaker/deploy/gcp/vm-key.sh" \
       || die "虚拟机上的版本还没有这个命令：先运行一次 bash deploy/gcp/rt.sh update"
+    quiet_or_ask 3
     remote "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh rollback"
     ;;
   edit)
@@ -355,8 +494,9 @@ case "$cmd" in
     # pasted into it kept encrypted and taken out again, and only then the restart. A copy that does not pass is opened again
     # or given up: the service, and the file it starts with, as they were.
     # (A VM still on the version before: edited in place, checked and restarted as before.)
+    quiet_or_ask 3
     ssh_to "$VM" "$ZONE" --command "if sudo grep -q '^  edit)' /opt/ruletaker/deploy/gcp/vm-key.sh 2>/dev/null; then \
-        sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh edit; \
+        sudo ${RT_NOW:+RT_NOW=1 }bash /opt/ruletaker/deploy/gcp/vm-key.sh edit; \
       else sudo nano /etc/ruletaker/ruletaker.env; \
       if [ -f /opt/ruletaker/deploy/gcp/vm-key.sh ]; then sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh apply; \
       elif sudo -u ruletaker \$($RUN_ON_VM) plan --env /etc/ruletaker/ruletaker.env >/dev/null; then \
@@ -378,7 +518,9 @@ case "$cmd" in
       # (a secret: kept encrypted on the VM — never written into the settings file there by an older version)
       vm_has "grep -q ruletaker_secrets /opt/ruletaker/deploy/gcp/vm-key.sh" \
         || die "虚拟机上的版本还不会加密保存 $name：先运行 bash deploy/gcp/rt.sh update，再设它（什么都没改）"
+      if [ $# -ge 2 ] && [ -n "$2" ]; then typed=1; fi
     fi
+    quiet_or_ask 3
     if [ $# -ge 2 ]; then
       value="$2"
     else
@@ -386,8 +528,14 @@ case "$cmd" in
       IFS= read -r -s -p "$name 的值（屏幕上不显示）：" value || true
       echo
     fi
-    printf '%s\n' "$value" | ssh_to "$VM" "$ZONE" --command "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh put $name"
+    code=0
+    printf '%s\n' "$value" | ssh_to "$VM" "$ZONE" --command "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh put $name" || code=$?
     value=""
+    if [ -n "${typed:-}" ]; then
+      echo "⚠️ 这个值是写在命令里的，会留在 Cloud Shell 的命令历史（~/.bash_history）。清掉它：history -c && shred -u ~/.bash_history"
+      echo "   下次只写名字：bash deploy/gcp/rt.sh set $name，回车后再粘贴（屏幕上不显示，也不进命令历史）"
+    fi
+    [ "$code" = 0 ] || exit "$code"
     ;;
   key)
     # A new private key: pasted here without being shown (not echoed, not in the shell's history, never on a command line),
@@ -396,6 +544,7 @@ case "$cmd" in
     # and restarts the service on it.
     vm_has "test -f /opt/ruletaker/deploy/gcp/vm-key.sh" \
       || die "虚拟机上的版本还不会加密保存私钥：先运行 bash deploy/gcp/rt.sh update（它会顺便把设置文件里的私钥收进加密保存）"
+    quiet_or_ask 3
     echo "换私钥：粘贴新的私钥（64 位十六进制，0x 可省）后按回车。屏幕上不会显示，也不会进命令历史。"
     echo "（先核对它在链上是不是 PREDICT_ACCOUNT 的控制钥匙，不对就什么都不改；对了才加密保存、重启服务——别在抢单前后几分钟做）"
     newkey=""
@@ -422,20 +571,24 @@ case "$cmd" in
     else
       echo "✅ 命令历史里没有私钥"
     fi
+    named="$(grep -soE "(rt\.sh set[[:space:]]+|(^|[[:space:];])(export[[:space:]]+)?)($SECRET_NAMES)([[:space:]]+|=)[^[:space:]#;|&]{8,}" "$HOME/.bash_history" \
+      | grep -oE "($SECRET_NAMES)" | sort -u | paste -sd ' ' - || true)"
+    if [ -n "$named" ]; then
+      echo "⚠️ 命令历史 ~/.bash_history 里有写在命令里的 Key、令牌（$named）：history -c && shred -u ~/.bash_history；以后用 rt.sh set 只写名字，回车后再粘贴"
+    else
+      echo "✅ 命令历史里没有 Key、令牌"
+    fi
     echo "-- Google Cloud 项目 $PROJECT --"
     sa="$(gcloud compute instances describe "$VM" "${G[@]}" "${Z[@]}" --format='value(serviceAccounts[].email)' 2>/dev/null || true)"
     if [ -z "$sa" ]; then echo "✅ 虚拟机不带服务账号（进了机器也拿不到操作项目的令牌）"; else echo "⚠️ 虚拟机带着服务账号 $sa：去掉它运行 bash deploy/gcp/rt.sh nosa（停机约 1 分钟）"; fi
-    if [ ${#IAP[@]} -gt 0 ]; then
-      echo "✅ 已加固（lockdown）：公网连不进这台机器，SSH 只走 Google 登录的 IAP 通道"
-    else
-      echo "⚠️ 还没加固：运行 bash deploy/gcp/rt.sh lockdown（封掉所有入站连接）"
-    fi
+    really_shut
     who="$(gcloud projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --format='value(bindings.members)' 2>/dev/null \
       | grep -E '^(user|group|domain):|allUsers|allAuthenticatedUsers' | sort -u | tr '\n' ' ' || true)"
     echo "项目里有权限的人（都能 SSH 进机器读到私钥，应该只有你自己）：${who:-（读不到：账号没有查看权限）}"
     ssh_to "$VM" "$ZONE" --command "sudo bash -s" < "$ROOT/deploy/gcp/vm-audit.sh"
     ;;
   env)
+    quiet_or_ask 20
     upload_env "${1:-}"
     setup
     remind_env
@@ -614,7 +767,28 @@ case "$cmd" in
     mv "$dir/$name.part" "$dir/$name"
     echo "✅ 备份已拷到 $dir/$name（$(du -h "$dir/$name" | cut -f1)）。要用它恢复，见 README“记录、恢复与风控”里的“每日备份”"
     ;;
-  restart|stop|start) remote "sudo systemctl $cmd ruletaker && sudo systemctl --no-pager --lines=5 status ruletaker || true" ;;
+  restart|stop|start)
+    [ "$cmd" = start ] || quiet_or_ask 2
+    if [ "$cmd" = restart ] && vm_has "grep -qs '^  restart)' /opt/ruletaker/deploy/gcp/vm-key.sh"; then
+      remote "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh restart"
+    else
+      remote "sudo systemctl $cmd ruletaker && sudo systemctl --no-pager --lines=5 status ruletaker || true"
+    fi
+    ;;
+  reboot)
+    # The whole machine: a kernel or a library an update has put in place is in use only after one. The service is stopped
+    # first, as on any stop (what rests on the book withdrawn), and comes up by itself with the machine.
+    quiet_or_ask 5
+    echo "重启虚拟机 $VM…"
+    remote "sudo systemctl stop ruletaker; sudo systemd-run --quiet --on-active=2 systemctl reboot"
+    sleep "${RT_REBOOT_WAIT:-25}"
+    wait_ssh "$VM" "$ZONE"
+    for _ in 1 2 3 4 5 6; do
+      if remote "systemctl is-active --quiet ruletaker" 2>/dev/null; then echo "✅ 机器已重启，服务已经重新运行（$(remote "uptime -p" 2>/dev/null | tr -d '\r' || true)）"; exit 0; fi
+      sleep 5
+    done
+    die "机器重启了，但服务没起来：bash deploy/gcp/rt.sh logs 看原因"
+    ;;
   ssh) ssh_to "$VM" "$ZONE" ;;
   probe)
     zone="${1:-}"
@@ -633,8 +807,13 @@ case "$cmd" in
     printf '%s\n' "$keys" | grep -qE '^(RULE_API_KEY|PREDICT_API_KEY)=.+' || die "${file:-虚拟机 $VM 的设置文件}里没有填 RULE_API_KEY / PREDICT_API_KEY"
     name="rt-probe-$(date +%s)"
     echo "在 $zone 临时创建 $name 量延迟（量完删除；只带 API Key 过去，不带私钥；量网络用不着编译，临时机器上用轻量的 Python 版）…"
-    create_vm "$name" "$zone" "${PROBE_MACHINE:-$MACHINE}" 10GB  # (the same kind of machine as the service's: like with like)
-    trap 'echo "删除临时虚拟机 $name…"; gcloud compute instances delete "$name" "${G[@]}" --zone "$zone" --quiet >/dev/null 2>&1 || true' EXIT
+    # The clean-up before the machine: whatever ends this command — an error on the way, Ctrl+C while it is being made — the
+    # machine goes, and one that does not is said, with the command for it. Should this shell itself be gone (Cloud Shell
+    # taken back), Google deletes the machine an hour after it started.
+    trap probe_gone EXIT
+    trap 'probe_gone; exit 130' INT TERM HUP   # (not the exit alone: one that comes as the EXIT trap begins would end it there)
+    # (the same kind of machine as the service's: like with like)
+    create_vm "$name" "$zone" "${PROBE_MACHINE:-$MACHINE}" 10GB "" --max-run-duration=1h --instance-termination-action=DELETE
     wait_ssh "$name" "$zone"
     upload_code "$name" "$zone"
     printf '%s\n' "$keys" | ssh_to "$name" "$zone" --command "umask 077; cat > /tmp/probe.env"

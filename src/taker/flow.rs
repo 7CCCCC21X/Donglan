@@ -214,11 +214,30 @@ impl Taker {
 
     /// How long until the taker needs speed, ms: 0 — it does now; None — not for any window it follows.
     pub fn busy_in(&self, now: i64) -> Option<i64> {
+        if self.fast && self.settings.mode != "off" {
+            return Some(0);
+        }
+        self.busy_at(now)
+    }
+
+    /// The first moment from ``now`` on — now itself, else a whole minute — with ``for_ms`` of quiet after it, by the windows
+    /// known now; None: none within a day.
+    pub fn quiet_from(&self, now: i64, for_ms: i64) -> Option<i64> {
+        let quiet = |left: Option<i64>| left.is_none_or(|left| left >= for_ms);
+        if quiet(self.busy_in(now)) {
+            return Some(now);
+        }
+        let next = (now / 60_000 + 1) * 60_000;
+        (0..1440).map(|k| next + k * 60_000).find(|at| quiet(self.busy_at(*at)))
+    }
+
+    /// busy_in() of a moment, by the per-second hours and the windows known now alone.
+    fn busy_at(&self, now: i64) -> Option<i64> {
         if self.settings.mode == "off" {
             return None;
         }
         let mut soonest = self.settings.fast_in(now);
-        if soonest == Some(0) || self.fast {
+        if soonest == Some(0) {
             return Some(0);
         }
         for w in self.track.values() {

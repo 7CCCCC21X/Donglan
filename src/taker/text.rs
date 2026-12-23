@@ -10,6 +10,8 @@ use crate::util::{DUST, bj, comma, g, median};
 /// The push when no market is watched: no connection then, by design (the stream connects for the markets of the windows
 /// followed) — said as such, never as a fault.
 pub const STREAM_IDLE: &str = "待命（现在没有要盯的市场，下一场的市场出来后自动连上）";
+/// The quiet an update wants ahead of it: its build and its tests on the machine, and the restart at their end (ms).
+pub const RESTART_QUIET_MS: i64 = 20 * 60_000;
 
 impl Taker {
     pub fn fast_line(&self, now: i64) -> String {
@@ -851,6 +853,10 @@ impl Taker {
                 json!({"slug": slug, "rule": b.rule, "start_ms": start, "market": b.market.as_ref().and_then(|m| m.get("id").cloned()), "word": b.word})
             }).collect::<Vec<_>>(),
             "error": self.error,
+            // (for the deployment's commands: whether a restart now would come in the way of a race, and when it would not)
+            "busy_in_s": self.busy_in(now).map(|ms| ms / 1000),
+            "quiet_at": self.quiet_from(now, RESTART_QUIET_MS).map(|at| bj(at, true)),
+            "next_buy": self.next_buy(now).map(|(at, name, _)| format!("{} {name}", bj(at, true))),
         })
     }
 }

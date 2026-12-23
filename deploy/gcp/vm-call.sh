@@ -11,10 +11,14 @@
 #   bash -s -- control trial [buy | last]    the small live trial (with "buy": its real purchase too; "last": the last one's
 #                                            result again) — waited for longer: it takes about half a minute
 #   bash -s -- probe-keys                    what a probe machine needs (the API key, the chain) — never the private key
+#   bash -s -- near                          whether a restart now would come in the way of a race: on the first line the seconds
+#                                            to the next time the service needs its speed (0: now), "none" with nothing ahead,
+#                                            "down" when it is not running; on the second, in words, what is ahead and from when
+#                                            there is quiet again
 #
 # Nothing here reads its own stdin (the script itself comes that way). For a test elsewhere: RT_ENV stands in for the VM's
 # settings file, RT_SSTORE for its encrypted secrets, RT_CREDS for systemd-creds, RT_RUN for the command line of the version in
-# use, RT_WAIT for the seconds a control call's answer is waited for.
+# use, RT_WAIT for the seconds a control call's answer is waited for, RT_TIME for the time (seconds since 1970).
 set -uo pipefail
 F="${RT_ENV:-/etc/ruletaker/ruletaker.env}"
 SSTORE="${RT_SSTORE:-/etc/credstore.encrypted/ruletaker_secrets}"
@@ -115,9 +119,47 @@ except Exception:
   fi
 }
 
+usual() {  # near()'s two lines by the usual busy hours alone (Beijing time), for a service that does not say: a version before
+  # these fields, or one that did not answer. The makers' evening moments, the break and the opens, New York's early morning.
+  local h m s now best="" words="" span from till wait
+  read -r h m s <<< "$(date -d "@${RT_TIME:-$(date +%s)}" '+%H %M %S' 2>/dev/null)"
+  now=$(( (10#$h * 60 + 10#$m) * 60 + 10#$s ))
+  for span in 00:40-02:05 05:40-07:20 12:50-13:20; do
+    from="${span%-*}"; till="${span#*-}"
+    from=$(( (10#${from%:*} * 60 + 10#${from#*:}) * 60 )); till=$(( (10#${till%:*} * 60 + 10#${till#*:}) * 60 ))
+    if [ "$now" -ge "$from" ] && [ "$now" -lt "$till" ]; then wait=0; else wait=$(( (from - now + 86400) % 86400 )); fi
+    if [ -z "$best" ] || [ "$wait" -lt "$best" ]; then best="$wait"; words="平时的抢单时段（北京时间）是 $span，过了 ${span#*-} 再做"; fi
+  done
+  printf '%s\n%s\n' "$best" "$words"
+}
+
+near() {
+  local left next quiet
+  call GET /status.json "" 5
+  if [ "$CODE" != 200 ]; then
+    # (no connection at all: not running, and a restart can only help; anything else — a key it does not take, no answer in
+    # time —: it runs, and does not say)
+    if [ "${CODE:-000}" = 000 ] && [ -z "$LATE" ]; then echo down; else usual; fi
+    return 0
+  fi
+  left="$(printf '%s' "$BODY" | tr -d '\n' | sed -nE 's/.*"busy_in_s": ?([0-9]+|null).*/\1/p')"
+  case "$left" in
+    '') usual ;;
+    null) echo none ;;
+    *)
+      next="$(printf '%s' "$BODY" | tr -d '\n' | sed -nE 's/.*"next_buy": ?"([^"]*)".*/\1/p')"
+      quiet="$(printf '%s' "$BODY" | tr -d '\n' | sed -nE 's/.*"quiet_at": ?"([^"]*)".*/\1/p')"
+      printf '%s\n%s\n' "$left" "${next:+下一次出手 $next；}${quiet:+从 $quiet 起有 20 分钟以上的空闲}"
+      ;;
+  esac
+}
+
 case "${1:-}" in
   port)
     echo "$port"
+    ;;
+  near)
+    TZ=CST-8 near   # (Beijing's time, whatever the machine's: without the time zones' files too)
     ;;
   probe-keys)
     for name in RULE_API_KEY PREDICT_API_KEY PREDICT_CHAIN_ID PREDICT_RATE_PER_MIN; do
@@ -176,7 +218,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "用法：bash vm-call.sh port | get PATH | post PATH | control check|test|trial [buy|last] | probe-keys"
+    echo "用法：bash vm-call.sh port | near | get PATH | post PATH | control check|test|trial [buy|last] | probe-keys"
     exit 2
     ;;
 esac

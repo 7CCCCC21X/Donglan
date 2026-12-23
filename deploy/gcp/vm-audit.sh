@@ -5,8 +5,8 @@
 # is printed.
 #
 # For a test elsewhere: RT_ENV (the settings file), RT_STORE (the key kept encrypted), RT_SSTORE (the secrets kept encrypted),
-# RT_CREDS (systemd-creds), RT_SEARCH (the folders searched) stand in for the VM's own, and RT_NO names tools to take as missing
-# (systemctl, journalctl, …).
+# RT_CREDS (systemd-creds), RT_SEARCH (the folders searched), RT_TMP (/tmp), RT_REBOOT_FILE (/run/reboot-required) stand in for the
+# VM's own, and RT_NO names tools to take as missing (systemctl, journalctl, …).
 set -uo pipefail
 F="${RT_ENV:-/etc/ruletaker/ruletaker.env}"
 STORE="${RT_STORE:-/etc/credstore.encrypted/predict_private_key}"
@@ -55,10 +55,12 @@ if [ -n "$dups" ]; then
 else
   ok "设置文件里没有重复写的名字"
 fi
-if [ -e /tmp/ruletaker.env ]; then
-  warn "/tmp/ruletaker.env 还在（上传后没收进 /etc）：sudo shred -u /tmp/ruletaker.env"
+# copies of it left behind: an upload cut short (the next update deletes it), an edit whose connection was cut
+left="$(find "${RT_TMP:-/tmp}" -maxdepth 1 -type f -name 'ruletaker.env*' 2>/dev/null; find "$dir" -maxdepth 1 -type f -name "$(basename "$F").*" 2>/dev/null)"
+if [ -n "$left" ]; then
+  warn "这些是改设置或上传设置中断时留下的副本，里面可能有打进去的 Key：$(printf '%s ' $left)——不用了就删掉：sudo shred -u 文件名"
 else
-  ok "/tmp 里没有残留的设置文件"
+  ok "没有残留的设置文件副本（上传、编辑中断时留下的）"
 fi
 
 # The key as a fixed-string pattern (its 64 hex digits, with or without 0x), in a file only root reads, gone on exit: every
@@ -201,6 +203,14 @@ if have sshd; then
 fi
 if have systemctl; then
   if systemctl is-enabled unattended-upgrades >/dev/null 2>&1; then ok "自动安装安全更新：开着"; else warn "自动安全更新没开"; fi
+fi
+# (installed is not in use yet: a new kernel, a new C library take a restart of the machine)
+reboot="${RT_REBOOT_FILE:-/run/reboot-required}"
+if [ -e "$reboot" ]; then
+  since="$(date -r "$reboot" '+%m-%d' 2>/dev/null)"
+  warn "有系统更新装好了，要重启机器才生效（${since:-?} 起；$(sort -u "$reboot.pkgs" 2>/dev/null | head -5 | paste -sd ' ' -)）：挑没有场次的时候运行 bash deploy/gcp/rt.sh reboot"
+else
+  ok "没有等着重启才生效的系统更新"
 fi
 # The machine's own hardening (vm-harden.sh, vm-firewall.sh): what is in force
 if [ -f "${RT_SYSCTL_CONF:-/etc/sysctl.d/90-ruletaker.conf}" ]; then

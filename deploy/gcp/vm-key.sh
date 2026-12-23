@@ -22,6 +22,9 @@
 #                             A name the service does not know is refused, and a value the bot or the page has saved another
 #                             one over is said not to be in force
 #   bash vm-key.sh up         whether the service just (re)started is really running: 0 it is, 1 it is not
+#   bash vm-key.sh restart    the service restarted, and whether it came up (rt.sh restart)
+#   bash vm-key.sh quiet      whether a restart now is out of a race's way: 0 it is; 1, and said, a race is on or a minute off
+#                             (RT_NOW=1: never asked)
 #   bash vm-key.sh rollback   the version before the last update put back (rt.sh rollback) — first proved to take today's
 #                             settings —, the service restarted on it; run again: the newer one back
 #   bash vm-key.sh run ARGS   the service's command line (plan, check, …) run the way the service runs: its user, its key
@@ -32,13 +35,15 @@
 #
 # Every change is proved before it is made: the encrypted key is opened by systemd the way the service's will be, and the
 # address it gives compared with the key's own; anything wrong leaves everything as it was. The key never touches the disk
-# in plain text, a command line or the screen; the settings file's old copy is overwritten when it is replaced.
+# in plain text, a command line or the screen; the settings file's old copy is overwritten when it is replaced. One change at a
+# time (LOCK): two windows changing a setting each wait for one another, and neither's change is lost.
 #
 # For a test elsewhere: RT_ENV (the settings file), RT_STORE (the encrypted key), RT_SSTORE (the encrypted secrets), RT_UNIT
 # (the service's unit file), RT_CREDS
 # (systemd-creds), RT_SYSTEMD_RUN (systemd-run), RT_SYSTEMCTL (systemctl), RT_RUN (the command line), RT_AS (how the
 # service's user runs a command: "sudo -u ruletaker"; "" runs it as is), RT_TPM=1 (a TPM to try), RT_WAIT (seconds a
-# restart is given), RT_BIN (the service's program), RT_CURL (curl) stand in for the VM's own.
+# restart is given), RT_BIN (the service's program), RT_CURL (curl), RT_LOCK (the lock's file), RT_LOCK_WAIT (the seconds
+# another change is waited for) stand in for the VM's own.
 set -uo pipefail
 umask 077
 F="${RT_ENV:-/etc/ruletaker/ruletaker.env}"
@@ -59,6 +64,9 @@ SYSTEMCTL="${RT_SYSTEMCTL:-systemctl}"
 WAIT="${RT_WAIT:-25}"
 BIN="${RT_BIN:-/opt/ruletaker/bin/ruletaker}"
 CURL="${RT_CURL:-curl}"
+LOCK="${RT_LOCK:-/run/ruletaker-settings.lock}"
+LOCK_WAIT="${RT_LOCK_WAIT:-60}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 read -r -a AS <<< "${RT_AS-sudo -u ruletaker}"
 if [ -n "${RT_RUN:-}" ]; then
   read -r -a RUN <<< "$RT_RUN"
@@ -74,6 +82,20 @@ BEFORE=""
 cd / || exit 1   # (the service's user runs commands from here: a folder it may not enter would stop Python)
 SCRATCH="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"   # (in memory where there is a /dev/shm: what goes here is the key's)
 trap 'find "$SCRATCH" -type f -exec shred -u {} + 2>/dev/null; rm -rf "$SCRATCH"' EXIT
+
+locked() {  # this change alone from here on: another window's waited for, and told when it takes too long
+  exec 9> "$LOCK" || { echo "❌ 建不了锁文件 $LOCK：什么都没改"; exit 1; }
+  if ! flock -w "$LOCK_WAIT" 9; then
+    echo "❌ 另一个窗口正在改设置（等了 $LOCK_WAIT 秒还没完）：什么都没改，过一会儿再运行一次"
+    exit 1
+  fi
+}
+
+unlocked() { exec 9>&-; }
+
+names_apart() {  # the names of the settings whose lines differ between two settings files (never a value)
+  diff "$1" "$2" 2>/dev/null | sed -nE 's/^[<>][[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=.*/\2/p' | sort -u | paste -sd ' ' -
+}
 
 setting() {  # setting NAME: its value as the service reads it ("" when not set) — the same reading as vm-call.sh's
   [ -r "$F" ] || return 0
@@ -466,6 +488,18 @@ restart() {
   fi
 }
 
+quiet_now() {  # a restart now would be in no race's way: 0; else 1, and said (vm-call.sh near: the running service's own word)
+  [ -z "${RT_NOW:-}" ] || return 0
+  local said left
+  said="$(bash "$HERE/vm-call.sh" near 2>/dev/null)"
+  left="${said%%$'\n'*}"
+  case "$left" in ''|*[!0-9]*) return 0 ;; esac   # (nothing ahead, or not running)
+  [ "$left" -lt 60 ] || return 0
+  echo "⏸ 现在到了抢单时段，这时重启可能错过一场"
+  [ "$said" = "$left" ] || echo "   ${said#*$'\n'}"
+  return 1
+}
+
 run_cli() {  # the command line, as the service runs it (its kept key and secrets, if there are any)
   local props=()
   mapfile -t props < <(kept_props)
@@ -496,7 +530,21 @@ case "${1:-}" in
   up)
     is_up
     ;;
+  quiet)
+    quiet_now
+    ;;
+  restart)
+    if restart; then
+      echo "现在运行的是：$("$BIN" --version 2>/dev/null || echo 版本不明)"
+    else
+      if [ -x "$BIN.prev" ] && ! cmp -s "$BIN.prev" "$BIN"; then
+        echo "   刚更新过的话，可以换回更新前的版本：bash deploy/gcp/rt.sh rollback"
+      fi
+      exit 1
+    fi
+    ;;
   rollback)
+    locked
     [ -x "$BIN.prev" ] || { echo "❌ 没有上一个版本可退（更新成功一次之后才有）：什么都没改"; exit 1; }
     if cmp -s "$BIN.prev" "$BIN"; then echo "❌ 上一个版本和现在的一样：什么都没改"; exit 1; fi
     now_run=("${RUN[@]}")
@@ -511,12 +559,14 @@ case "${1:-}" in
     restart || exit 1
     ;;
   move)
+    locked
     move
     key_ok=$?
     move_secrets || exit 1
     exit "$key_ok"
     ;;
   apply)
+    locked
     move || echo "   （设置照旧检查、照旧重启）"
     move_secrets || echo "   （设置照旧检查、照旧重启）"
     if run_cli plan --env "$F" > /dev/null; then
@@ -532,18 +582,39 @@ case "${1:-}" in
     # service's own start makes (plan, run the way the service runs); then the copy takes the file's place and is applied as
     # apply applies an edit (a key or a token pasted into it kept encrypted and taken out again), the service restarted. A
     # copy that does not pass is opened again, or given up — its bytes overwritten: a key may have been pasted into it. A copy
-    # saved and left behind (a connection cut) is opened again the next time, unless the file changed since (rt.sh set).
+    # saved and left behind (a connection cut) is opened again the next time, unless the file changed since (rt.sh set). The
+    # file changed elsewhere while the editor was open: never overwritten without a word.
     [ -f "$F" ] || { echo "❌ 没有设置文件 $F：什么都没改"; exit 1; }
+    locked
     work="$F.edit"
+    # (nano, its connection cut, keeps what was typed in a file of its own beside it: the copy left behind is that one)
+    for left in "$work.save" "$work".save.[0-9]*; do
+      [ -e "$left" ] || continue
+      if [ -s "$left" ] && [ "$left" -nt "$F" ] && [ "$left" -nt "$work" ]; then mv -f "$left" "$work"; else drop_copy "$left"; fi
+    done
     if [ -s "$work" ] && ! [ "$work" -ef "$F" ] && [ "$work" -nt "$F" ]; then
       echo "（打开上次改了还没生效的那份：它没通过检查，或者连接断了）"
     else
       if [ "$work" -ef "$F" ]; then rm -f "$work"; else drop_copy "$work"; fi
       cp -p "$F" "$work" || { rm -f "$work"; echo "❌ 设置文件没复制成：什么都没改"; exit 1; }
     fi
+    cp "$F" "$SCRATCH/base" || { echo "❌ 设置文件没读到：什么都没改"; exit 1; }
+    unlocked   # (never held while the editor is open: a window left standing would keep every other out)
     while :; do
       "${RT_EDITOR:-nano}" "$work" || true
-      if run_cli plan --env "$work" > /dev/null; then break; fi
+      if run_cli plan --env "$work" > /dev/null; then
+        locked
+        if cmp -s "$F" "$SCRATCH/base" || cmp -s "$F" "$work"; then break; fi
+        echo "!! 你改的这段时间里，设置文件在别处被改过（$(names_apart "$SCRATCH/base" "$F")），没有盖掉它。"
+        echo "   回车：打开现在的设置文件，把你的改动再改一遍（你改过：$(names_apart "$SCRATCH/base" "$work")）；输入 y 再回车：就用你这份，别处的改动作废"
+        answer=""
+        IFS= read -r answer || answer=q
+        if [ "$answer" = y ]; then break; fi
+        cp "$F" "$SCRATCH/base" && cp "$F" "$work" || { drop_copy "$work"; echo "❌ 设置文件没读到：什么都没改"; exit 1; }
+        unlocked
+        [ "$answer" != q ] || { drop_copy "$work"; echo "已放弃这次修改：设置文件和服务都没动"; exit 1; }
+        continue
+      fi
       echo "!! 设置有误（见上面）：正在用的设置和服务都没动。回车接着改；输入 q 再回车，放弃这次修改"
       answer=""
       IFS= read -r answer || answer=q
@@ -569,7 +640,11 @@ case "${1:-}" in
     move_secrets || echo "   （设置照旧检查、照旧重启）"
     if run_cli plan --env "$F" > /dev/null; then
       drop_copy "$F.prev" "$STORE.prev" "$SSTORE.prev"
-      restart && { echo "已保存，服务按新设置运行"; in_force || true; }
+      if quiet_now; then
+        restart && { echo "已保存，服务按新设置运行"; in_force || true; }
+      else
+        echo "已保存，但没有重启：服务还按原来的设置运行。过了这段运行 bash deploy/gcp/rt.sh restart 就生效"
+      fi
     else
       stores_back
       put_back
@@ -584,6 +659,7 @@ case "${1:-}" in
     case "$key" in 0x*) ;; *) key="0x$key" ;; esac
     [[ "$key" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "❌ 不是 64 位十六进制的私钥：什么都没改"; exit 1; }
     unit_ready || exit 1
+    locked
     echo "核对新私钥（它的签名地址，和它在链上是不是 PREDICT_ACCOUNT 的控制钥匙）…"
     if [ -s "$SSTORE" ]; then   # (BSC_RPC_URL may be kept encrypted: the check opens it the way the service would)
       out="$(printf '%s\n' "$key" | as_service_in "LoadCredentialEncrypted=$SNAME:$SSTORE" -- "${RUN[@]}" key --stdin --env "$F" 2>&1)"
@@ -624,6 +700,7 @@ case "${1:-}" in
     esac
     printf '%s' "$value" > "$SCRATCH/value"   # (read by awk from a root-only file in memory: never on a command line)
     value=""
+    locked
     if [[ "$name" =~ ^($SECRETS_RE)$ ]]; then
       # a secret: into the encrypted store (an empty value takes it out), its lines gone from the settings file
       secrets_unit_ready || exit 1
@@ -704,7 +781,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "用法：bash vm-key.sh move | apply | set（私钥从标准输入）| put 设置名（值从标准输入）| run 参数… | up | rollback | status"
+    echo "用法：bash vm-key.sh move | apply | edit | set（私钥从标准输入）| put 设置名（值从标准输入）| run 参数… | up | restart | quiet | rollback | status"
     exit 2
     ;;
 esac

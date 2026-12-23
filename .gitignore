@@ -1,8 +1,12 @@
 __pycache__/
 *.py[cod]
+# 设置文件（里面有 Key、私钥）：不管叫什么、编辑器留下的哪种副本（.save、.swp、~），都不进仓库；只有例子可以
 .env
 .env.*
-ruletaker.env
+*.env
+*.env.*
+*.env~
+*.env.swp
 !ruletaker.env.example
 data/
 *.sqlite3

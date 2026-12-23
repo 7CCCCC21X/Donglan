@@ -1,7 +1,7 @@
 //! What the service says of itself and what it will not do: markets on Predict's other protocol, wins nobody claimed, CME's
 //! holidays and the notifications changed while it runs, a settings file that cannot be read, the status's first lines.
 use super::*;
-use crate::util::{DAY_MS, Date};
+use crate::util::{DAY_MS, Date, bj};
 
 const NIGHT: [(&str, &str); 2] = [("RULE_LEAD_MINUTES", "300"), ("RULE_GOLD_LIVE_JUDGE", "premium")];
 
@@ -418,6 +418,57 @@ fn what_is_bought_next_is_each_rule_s_own_moment() {
         oil.push(("RULE_OIL_SHUT_FROM_S", "300"));
         assert_eq!(next(6 * hour, &oil).await, Some((start() - 300_000, "原油休市 4 档", start())));
         assert_eq!(next(6 * hour, &only("RULE_GOLD_SHUT_CENTS", "0")).await, None);
+    });
+}
+
+/// For the deployment's commands (rt.sh, vm-setup.sh): how long until a restart would come in the way, and when it would not.
+#[test]
+fn a_restart_is_told_how_long_it_is_quiet_and_from_when() {
+    run(async {
+        let minute = 60_000;
+        // (the break's four windows alone: their makers at 01:00, 01:15, 01:30, 01:45 — busy from 00:59 to 02:00 —, their
+        // starts from 06:00 on, looked at from 05:45)
+        let pairs = [
+            ("RULE_GOLD_SHUT_CENTS", "55"),
+            ("RULE_GOLD_OPEN_CENTS", "0"),
+            ("RULE_GOLD_0500_CENTS", "0"),
+            ("RULE_GOLD_0515_CENTS", "0"),
+            ("RULE_OIL_SHUT_CENTS", "0"),
+            ("RULE_OIL_OPEN_CENTS", "0"),
+            ("RULE_OIL_0045_CENTS", "0"),
+            ("RULE_GOLD_HEDGE_CENTS", "0"),
+            ("RULE_LEAD_MINUTES", "300"),
+            ("RULE_FAST_HOURS", "off"),
+        ];
+        let at = |ahead: i64| start() - 300 * minute - ahead * minute;
+        let r = rig(at(60), &pairs);
+        turn(&r).await;
+        let told = |now: i64| {
+            r.clock.set(now);
+            let t = r.me.borrow();
+            let s = t.summary();
+            (t.busy_in(now).map(|ms| ms / 1000), s["busy_in_s"].clone(), s["quiet_at"].clone(), t.quiet_from(now, taker::text::RESTART_QUIET_MS))
+        };
+        // an hour before: quiet now, 59 minutes of it
+        assert_eq!(told(at(60)), (Some(3540), json!(3540), json!(bj(at(60), true)), Some(at(60))));
+        assert_eq!(told(at(21)).3, Some(at(21)), "20 minutes to the warm-up: enough");
+        // a quarter of an hour before: not enough for an update; from 02:00 on
+        let after = start() - 240 * minute;
+        assert_eq!(told(at(15)), (Some(840), json!(840), json!(bj(after, true)), Some(after)));
+        assert_eq!(told(at(1)).0, Some(0));
+        // in the middle of it, and between two of the makers' moments: still from 02:00 on
+        assert_eq!(told(at(-20) + 7_000), (Some(0), json!(0), json!(bj(after, true)), Some(after)));
+        assert_eq!(told(after).3, Some(after));
+        // the next: the first window's start (looked at from 15 minutes before)
+        assert_eq!(told(after).0, Some(3 * 3600 + 45 * 60));
+        assert_eq!(r.me.borrow().summary()["next_buy"], json!(null), "every makers' moment is behind");
+        r.clock.set(at(60));
+        assert_eq!(r.me.borrow().summary()["next_buy"], format!("{} 黄金休市 4 档", bj(at(0), true)));
+        // looked at each second now, whatever the hours say; switched off: nothing in the way
+        r.me.borrow_mut().fast = true;
+        assert_eq!(told(at(60)).1, json!(0));
+        r.me.borrow_mut().settings.mode = "off".into();
+        assert_eq!((told(at(-20)).1, told(at(-20)).3), (json!(null), Some(at(-20))));
     });
 }
 
