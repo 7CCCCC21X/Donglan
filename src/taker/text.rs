@@ -428,6 +428,9 @@ impl Taker {
         } else {
             "推送、行情、时钟都正常".to_string()
         };
+        if crate::util::replaced(&self.exe) {
+            health += "｜新版本已装好、还没换上（现在是旧版本在跑）：空闲时运行 bash deploy/gcp/rt.sh restart";
+        }
         if !self.error.is_empty() {
             let at = self.errors.back().map(|(at, _)| format!("（{}）", bj(*at, true))).unwrap_or_default();
             health += &format!("｜最近问题{at}：{}", self.error);

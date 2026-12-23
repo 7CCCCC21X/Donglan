@@ -422,6 +422,12 @@ pub fn version() -> String {
     }
 }
 
+/// Whether the program a process was started from has been replaced on the disk since: ``exe`` is its link in /proc. An update
+/// that ends in a race leaves the new version there for the next restart (deploy/gcp/vm-setup.sh).
+pub fn replaced(exe: &std::path::Path) -> bool {
+    std::fs::read_link(exe).is_ok_and(|to| to.to_string_lossy().ends_with(" (deleted)"))
+}
+
 /// An error's text for logs and messages: tokens and URLs taken out (a URL may carry a key), cut to 280 characters.
 pub fn clean_error(text: impl fmt::Display) -> String {
     let text = text.to_string();

@@ -246,7 +246,9 @@ upload_code() {
   (cd "$ROOT" && tar czf - --exclude=__pycache__ --exclude=venv --exclude=target \
       Cargo.toml Cargo.lock rustfmt.toml ruletaker.env.example src web tests deploy/gcp python/ruletaker python/tests python/requirements.txt python/requirements.lock) \
     | ssh_to "$name" "$zone" --command "if ! sudo flock -n /run/ruletaker-setup.lock true; then \
-          echo '!! 上一次更新还在虚拟机上跑（断线后它会自己做完）：过几分钟再运行一次' >&2; exit 9; fi; \
+          echo '!! 上一次更新还在虚拟机上跑（断线后它会自己做完）：过几分钟再运行一次' >&2; \
+          at=\"\$(sudo tail -n 1 /var/log/ruletaker-setup.log 2>/dev/null)\"; \
+          [ -z \"\$at\" ] || echo \"   它做到这里：\$at\" >&2; exit 9; fi; \
         sudo mkdir -p /opt/ruletaker && sudo rm -rf /opt/ruletaker/src /opt/ruletaker/web /opt/ruletaker/tests \
         /opt/ruletaker/deploy /opt/ruletaker/python/ruletaker /opt/ruletaker/python/tests \
         && sudo tar xzf - --no-same-owner -C /opt/ruletaker \
@@ -293,7 +295,12 @@ upload_env() {
 }
 
 setup() {
-  remote "sudo ${RT_IMPL:+RT_IMPL=$RT_IMPL }${RT_NOW:+RT_NOW=1 }${ENV_THERE:+RT_ENV_NEW=$ENV_THERE }bash /opt/ruletaker/deploy/gcp/vm-setup.sh"
+  local code=0
+  remote "sudo ${RT_IMPL:+RT_IMPL=$RT_IMPL }${RT_NOW:+RT_NOW=1 }${ENV_THERE:+RT_ENV_NEW=$ENV_THERE }bash /opt/ruletaker/deploy/gcp/vm-setup.sh" || code=$?
+  if [ "$code" = 255 ]; then   # (ssh's own word: the connection failed, not what ran there)
+    echo "!! 和虚拟机的连接断了。更新已经在那边跑起来的话会自己做完（10 分钟左右），不用守着：过一会儿运行 bash deploy/gcp/rt.sh status 看第一行的版本；还是旧版本就再运行一次刚才的命令" >&2
+  fi
+  [ "$code" = 0 ] || exit "$code"
   echo "网页控制台：bash deploy/gcp/rt.sh console（等它显示 ✅ 再点网页预览）｜手机上随时用：Telegram 发 /menu"
 }
 
@@ -319,6 +326,20 @@ remind_env() {  # the settings file left in this shell holds the private key or 
 vm_call() {  # vm_call WORDS...: deploy/gcp/vm-call.sh run on the VM as root (the service's own pages, at 127.0.0.1). The words
   # are fixed ones of this script (a mode is checked against off|paper|on first) and quoted again for the remote shell.
   ssh_to "$VM" "$ZONE" --command "sudo bash -s -- $(printf '%q ' "$@")" < "$ROOT/deploy/gcp/vm-call.sh"
+}
+
+came_up() {  # after a start of the machine itself: whether the service came up with it — its page answers, not only its process there —,
+  # said, with its version; one that an update had left waiting and does not come up makes way for the one before (vm-key.sh booted)
+  if vm_has "grep -qs '^  booted)' /opt/ruletaker/deploy/gcp/vm-key.sh"; then
+    remote "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh booted"
+    return
+  fi
+  for _ in 1 2 3 4 5 6; do   # (a VM from before)
+    if remote "systemctl is-active --quiet ruletaker" 2>/dev/null; then echo "✅ 服务已经重新运行"; return 0; fi
+    sleep 5
+  done
+  echo "❌ 机器起来了，但服务没起来：bash deploy/gcp/rt.sh logs 看原因"
+  return 1
 }
 
 quiet_or_ask() {  # quiet_or_ask MINUTES: what follows restarts the service within MINUTES from now: said, and asked, when a
@@ -456,8 +477,10 @@ case "$cmd" in
     fi
     gcloud compute instances start "$VM" "${G[@]}" "${Z[@]}"   # (started again whatever happened above)
     wait_ssh "$VM" "$ZONE"
-    remote "sudo systemctl is-active --quiet ruletaker && echo '✅ 服务已经重新运行' || echo '⚠️ 服务没起来：bash deploy/gcp/rt.sh logs 看原因'"
+    up=0
+    came_up || up=$?
     if [ "$changed" = 1 ]; then echo "✅ 服务账号已去掉：进了这台机器也拿不到操作项目的令牌"; else die "服务账号没去掉（上面有 gcloud 的报错），机器已重新启动"; fi
+    exit "$up"
     ;;
   unlock)
     # the machine's own firewall first, through the tunnel: it lets in nothing but the tunnel's SSH — the project's deny rule
@@ -769,25 +792,39 @@ case "$cmd" in
     ;;
   restart|stop|start)
     [ "$cmd" = start ] || quiet_or_ask 2
-    if [ "$cmd" = restart ] && vm_has "grep -qs '^  restart)' /opt/ruletaker/deploy/gcp/vm-key.sh"; then
-      remote "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh restart"
+    if [ "$cmd" != stop ] && vm_has "grep -qs '^  $cmd)' /opt/ruletaker/deploy/gcp/vm-key.sh"; then
+      remote "sudo bash /opt/ruletaker/deploy/gcp/vm-key.sh $cmd"
     else
       remote "sudo systemctl $cmd ruletaker && sudo systemctl --no-pager --lines=5 status ruletaker || true"
     fi
     ;;
   reboot)
     # The whole machine: a kernel or a library an update has put in place is in use only after one. The service is stopped
-    # first, as on any stop (what rests on the book withdrawn), and comes up by itself with the machine.
+    # first, as on any stop (what rests on the book withdrawn), and comes up by itself with the machine. No reboot to be had:
+    # the service started again. Each start of the machine has an id of its own: another one, and it really did restart.
     quiet_or_ask 5
-    echo "重启虚拟机 $VM…"
-    remote "sudo systemctl stop ruletaker; sudo systemd-run --quiet --on-active=2 systemctl reboot"
-    sleep "${RT_REBOOT_WAIT:-25}"
-    wait_ssh "$VM" "$ZONE"
-    for _ in 1 2 3 4 5 6; do
-      if remote "systemctl is-active --quiet ruletaker" 2>/dev/null; then echo "✅ 机器已重启，服务已经重新运行（$(remote "uptime -p" 2>/dev/null | tr -d '\r' || true)）"; exit 0; fi
+    boot_id() { remote "cat /proc/sys/kernel/random/boot_id" | tr -dc '0-9a-f-' || true; }
+    before="$(boot_id)"
+    [ -n "$before" ] || die "连不上虚拟机 $VM（原因见上面），什么都没动"
+    echo "重启虚拟机 $VM…（服务先撤掉挂着的单再停；一般 1 分钟左右）"
+    code=0
+    remote "sudo systemctl stop ruletaker; sudo systemd-run --quiet --on-active=2 systemctl reboot || { sudo systemctl start ruletaker; exit 1; }" || code=$?
+    # (255: the connection cut on the way — what came of it is found out below)
+    case "$code" in 0|255) ;; *) die "机器没有重启（原因见上面），服务已让它接着运行。看一眼：bash deploy/gcp/rt.sh status" ;; esac
+    after=""
+    sleep "${RT_REBOOT_WAIT:-20}"
+    for _ in $(seq 30); do
+      after="$(boot_id 2>/dev/null)"
+      if [ -n "$after" ] && [ "$after" != "$before" ]; then break; fi
       sleep 5
     done
-    die "机器重启了，但服务没起来：bash deploy/gcp/rt.sh logs 看原因"
+    if [ -z "$after" ]; then die "机器还没起来（等了几分钟）：到 Google Cloud 控制台看这台虚拟机，或过一会儿运行 bash deploy/gcp/rt.sh status"; fi
+    if [ "$after" = "$before" ]; then
+      remote "sudo systemctl start ruletaker" || true
+      die "机器没有重启（还是原来那次开机），服务已让它接着运行。看一眼：bash deploy/gcp/rt.sh status"
+    fi
+    echo "✅ 机器已重启"
+    came_up || exit 1
     ;;
   ssh) ssh_to "$VM" "$ZONE" ;;
   probe)

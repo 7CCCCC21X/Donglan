@@ -367,6 +367,18 @@ fn the_status_begins_with_whether_it_buys_the_day_s_money_and_what_is_wrong() {
         assert_eq!(said[1], "今天：已结算 −$100.00，花了 $50.00，没结算的 $50.00｜停机线 −$400.00，没结算的全算亏还差 $250.00");
         assert_eq!(said[2], "✅ 登录、推送、行情、余额、时钟都正常｜最近问题（11-19 00:50）：读盘口失败");
         assert_eq!(said.iter().filter(|l| l.contains("读盘口失败")).count(), 1);
+        // an update that ended in a race: the new program is in place, this process still the old one
+        let dir = std::env::temp_dir().join(format!("rt-exe-{}-{}", std::process::id(), crate::util::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("exe");
+        for (to, waits) in [("/opt/ruletaker/bin/ruletaker", false), ("/opt/ruletaker/bin/ruletaker (deleted)", true)] {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            r.me.borrow_mut().exe = link.clone();
+            assert_eq!(lines(&r)[2].contains("新版本已装好、还没换上"), waits, "{to}: {}", lines(&r)[2]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!lines(&r)[2].contains("还没换上"));
         // the pushes gone, then the sign-in: what stops every order comes first, and is said once
         r.me.borrow_mut().by_market.insert(MID.into(), slug_of(start()));
         r.stream.fake_alive.set(Some(false));

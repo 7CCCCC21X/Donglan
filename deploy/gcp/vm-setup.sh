@@ -13,6 +13,7 @@
 #   RT_ENV_NEW=/tmp/ruletaker.env.N: the settings file this run's rt.sh has just uploaded. Any other of that name was left by a
 #     run cut short: deleted, never put in place.
 #   RT_NOW=1: restarted whatever race is on (rt.sh has asked).
+#   RT_SETUP_LOG: the file all it says goes to as well (the run before's kept beside it, .1).
 #
 # Both keep their records in the same SQLite file (/var/lib/ruletaker/ruletaker.sqlite3) in the same format: switching between
 # them keeps every record, the saved settings and the pause.
@@ -24,8 +25,18 @@ cd "$APP"
 
 # One run at a time (rt.sh looks at the same lock before it replaces the sources): an earlier one, its connection cut, may
 # still be working to its end here.
+LOG="${RT_SETUP_LOG:-/var/log/ruletaker-setup.log}"
 exec 8> "${RT_SETUP_LOCK:-/run/ruletaker-setup.lock}"
-flock -n 8 || { echo "!! 上一次更新还在这台机器上跑（断线后它会自己做完）：过几分钟再运行一次" >&2; exit 1; }
+if ! flock -n 8; then
+  echo "!! 上一次更新还在这台机器上跑（断线后它会自己做完）：过几分钟再运行一次" >&2
+  if [ -s "$LOG" ]; then echo "   它做到这里：$(tail -n 1 "$LOG")" >&2; fi
+  exit 1
+fi
+# All it says through a tee that outlives the connection (-p: it goes on when what it writes to is gone) and keeps it in a file:
+# written straight to a connection that was cut, the next line would end this script half way. (Without the lock: a connection
+# that hangs would have it held by the tee.)
+(umask 077; if [ -e "$LOG" ]; then mv -f "$LOG" "$LOG.1"; fi; : > "$LOG")
+exec > >(exec tee -p -a "$LOG" 8>&-) 2>&1
 
 if ! id ruletaker >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/ruletaker --shell /usr/sbin/nologin ruletaker
@@ -166,9 +177,14 @@ if [ "$IMPL" = "rust" ]; then
     fi
   fi
   put_env
-  # (the one replaced kept beside it: put back below should the new one not start, or by rt.sh rollback)
+  # (the one replaced kept beside it: put back by itself should the new one not start — below, or at whatever restart comes first
+  # when this ends in a race —, or by rt.sh rollback. One that never got to start itself is not known to: the one before it stays
+  # the way back. The new one named, by its hash, until it has been seen running: vm-key.sh untried)
   if [ -x "$APP/bin/ruletaker" ] && ! cmp -s "$APP/bin/ruletaker" "$APP/bin/ruletaker.new"; then
-    cp -p "$APP/bin/ruletaker" "$APP/bin/ruletaker.keep" && mv -f "$APP/bin/ruletaker.keep" "$APP/bin/ruletaker.prev"
+    if [ "$(sha256sum < "$APP/bin/ruletaker")" != "$(cat "$APP/bin/ruletaker.untried" 2>/dev/null)" ]; then
+      cp -p "$APP/bin/ruletaker" "$APP/bin/ruletaker.keep" && mv -f "$APP/bin/ruletaker.keep" "$APP/bin/ruletaker.prev"
+    fi
+    sha256sum < "$APP/bin/ruletaker.new" > "$APP/bin/ruletaker.untried"
   fi
   mv -f "$APP/bin/ruletaker.new" "$APP/bin/ruletaker"
   rm -f /etc/systemd/system/ruletaker.service.d/python.conf
@@ -197,10 +213,8 @@ bash "$APP/deploy/gcp/vm-harden.sh" || echo "（加固没做完，服务照常�
 
 # The unit first (it opens a key kept encrypted), then the key out of the settings file into encrypted keeping — proved to
 # open before anything is changed; anything wrong leaves it where it was — then the settings checked the way the service
-# will read them (its user, its key), and only then the restart. The unit's sandbox tried in full each time: a relaxing
-# drop-in left by an earlier run (ruletaker-relaxed.conf, below) taken out first.
+# will read them (its user, its key), and only then the restart.
 install -m 644 "$APP/deploy/gcp/ruletaker.service" /etc/systemd/system/ruletaker.service
-rm -f /etc/systemd/system/ruletaker.service.d/relaxed.conf
 systemctl daemon-reload
 systemctl enable ruletaker >/dev/null 2>&1
 bash "$APP/deploy/gcp/vm-key.sh" move || echo "（没收走的照旧在设置文件里，服务照常运行；原因见上面）"
@@ -208,64 +222,30 @@ bash "$APP/deploy/gcp/vm-key.sh" status
 echo "== 设置自检 =="
 bash "$APP/deploy/gcp/vm-key.sh" run plan --env "$F"   # (a setting that does not parse stops here)
 # A race on by now (the build and its tests take minutes): not restarted in it. All is in place and has been checked — the next
-# restart, whatever brings it, starts the new version.
+# restart, whatever brings it, starts the new version (watched as below when it is one of vm-key.sh's: rt.sh restart, start, set,
+# edit, key, reboot).
 if ! bash "$APP/deploy/gcp/vm-key.sh" quiet; then
-  echo "== 新版本已装好、测试和设置都通过了，但还没有重启：原来的版本继续运行。过了这段运行 bash deploy/gcp/rt.sh restart 就换上 =="
+  echo "== 新版本已装好、测试和设置都通过了，但还没有重启：原来的版本继续运行。过了这段运行 bash deploy/gcp/rt.sh restart 就换上（起不来会自动换回原来的） =="
   exit 0
 fi
-systemctl restart ruletaker
-up=""
-if bash "$APP/deploy/gcp/vm-key.sh" up; then
-  up=1
-else
-  # Not started. Under the unit's sandbox, a line an older kernel or systemd refuses fails the start before the program runs,
-  # with one of systemd's own exit codes (200 to 242), and a system call it filters kills the program with SIGSYS (31): those
-  # lines undone by a drop-in, the rest as it is, the service started again — and that undone too when it still does not
-  # start (it was not the sandbox). Any other end (the program's own: its settings passed plan above) has nothing to do with
-  # the sandbox: it stays whole. Said, with the log, for the next version to fix.
-  how="$(systemctl show -p ExecMainCode --value ruletaker 2>/dev/null || true)"   # (1: it exited; 2, 3: a signal ended it)
-  code="$(systemctl show -p ExecMainStatus --value ruletaker 2>/dev/null || true)"
-  journalctl -u ruletaker -n 12 --no-pager 2>/dev/null | tail -12 || true
-  sandbox=""
-  if [[ "$code" =~ ^[0-9]+$ ]]; then
-    if [ "$how" = 1 ] && [ "$code" -ge 200 ] && [ "$code" -le 242 ]; then sandbox="systemd 退出码 $code"; fi
-    if { [ "$how" = 2 ] || [ "$how" = 3 ]; } && [ "$code" = 31 ]; then sandbox="被沙箱拦下的系统调用结束（SIGSYS）"; fi
-  fi
-  if [ -n "$sandbox" ]; then
-    echo "!! 服务在新的沙箱设置下没起来（$sandbox）：退回不加那几项限制再启动（其余加固和加密保存照旧）。把上面几行日志发给开发者"
-    install -d -m 755 /etc/systemd/system/ruletaker.service.d
-    install -m 644 "$APP/deploy/gcp/ruletaker-relaxed.conf" /etc/systemd/system/ruletaker.service.d/relaxed.conf
-    systemctl daemon-reload
-    systemctl restart ruletaker
-    if bash "$APP/deploy/gcp/vm-key.sh" up; then
-      up=1
-    else
-      rm -f /etc/systemd/system/ruletaker.service.d/relaxed.conf
-      systemctl daemon-reload
-      echo "!! 不加那几项限制也没起来：不是沙箱的问题，沙箱照旧。原因看日志：bash deploy/gcp/rt.sh logs"
-    fi
-  else
-    ended="退出码 ${code:-不明}"
-    if [ "$how" = 2 ] || [ "$how" = 3 ]; then ended="被信号 $code 结束"; fi
-    echo "!! 服务没起来（$ended，不是沙箱设置的问题，沙箱照旧）：原因看上面的日志，或 bash deploy/gcp/rt.sh logs"
-  fi
-fi
-BACK=""
-if [ -z "$up" ] && [ "$IMPL" = rust ] && [ -x "$APP/bin/ruletaker.prev" ] && ! cmp -s "$APP/bin/ruletaker.prev" "$APP/bin/ruletaker"; then
-  # The new version does not come up on this machine: the one before it put back at once, rather than no service at all.
-  echo "!! 新版本起不来：换回更新前的版本…"
-  if bash "$APP/deploy/gcp/vm-key.sh" rollback; then
-    up=1
-    BACK=1
-  fi
-fi
+# Started, and seen to answer: the unit's sandbox relaxed should it be what stands in the way, the version before put back should
+# the new one not come up at all (vm-key.sh first_start).
+how=0
+bash "$APP/deploy/gcp/vm-key.sh" first || how=$?
 systemctl --no-pager --lines=15 status ruletaker || true
-if [ -z "$up" ]; then
-  echo "❌ 服务没有在运行：看日志 bash deploy/gcp/rt.sh logs" >&2
-  exit 1
-fi
-if [ -n "$BACK" ]; then
-  echo "⚠️ 更新没成功：现在运行的是更新前的版本（原因见上面的日志，发给开发者）" >&2
-  exit 1
-fi
+case "$how" in
+  0) ;;
+  2)
+    echo "⚠️ 更新没成功：现在运行的是更新前的版本（原因见上面的日志，发给开发者）" >&2
+    exit 1
+    ;;
+  *)
+    if systemctl is-active --quiet ruletaker; then
+      echo "!! 新版本已装好，但没有重启（原因见上面）：原来的版本继续运行。过一会儿运行 bash deploy/gcp/rt.sh restart 换上" >&2
+    else
+      echo "❌ 服务没有在运行：看日志 bash deploy/gcp/rt.sh logs" >&2
+    fi
+    exit 1
+    ;;
+esac
 echo "== 现在运行的是：$([ "$IMPL" = rust ] && echo "Rust 版（$APP/bin/ruletaker，$("$APP/bin/ruletaker" --version 2>/dev/null || true)）" || echo "Python 版（$APP/python）") =="

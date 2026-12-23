@@ -504,6 +504,8 @@ pub struct Taker {
     pub wakeup: Rc<Event>,
     pub reads: u64,
     pub region: String,
+    /// This process's own program, as /proc names it (util::replaced; a test has a link of its own)
+    pub exe: std::path::PathBuf,
     pub recs: records::Records,
     /// The real orders (record id, hash) with a fill whose price is still to be read from Predict's match events, or still
     /// to be told (orders::executions).
@@ -775,6 +777,7 @@ impl Taker {
             wakeup: Rc::new(Event::new()),
             reads: 0,
             region,
+            exe: "/proc/self/exe".into(),
             recs: records::Records::new(recs),
             pricing: Default::default(),
             exec_batch: crate::predict::MATCH_HASHES,

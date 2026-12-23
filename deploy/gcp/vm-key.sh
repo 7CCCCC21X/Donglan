@@ -21,8 +21,11 @@
 #                             secret (SECRETS) goes to the encrypted store, never into the file; an empty one is taken out.
 #                             A name the service does not know is refused, and a value the bot or the page has saved another
 #                             one over is said not to be in force
-#   bash vm-key.sh up         whether the service just (re)started is really running: 0 it is, 1 it is not
-#   bash vm-key.sh restart    the service restarted, and whether it came up (rt.sh restart)
+#   bash vm-key.sh restart    the service restarted, and whether it came up (rt.sh restart); start: left alone when it runs
+#                             already. A version an update left in place without starting it is watched as "first" does
+#   bash vm-key.sh first      (vm-setup.sh) what an update has put in place started for the first time: 0, it runs; it does not
+#                             come up: the version before put back — 2, that one runs again; 3, none does; 1, nothing was done
+#   bash vm-key.sh booted     (rt.sh reboot) the machine has started again: whether the service came up with it
 #   bash vm-key.sh quiet      whether a restart now is out of a race's way: 0 it is; 1, and said, a race is on or a minute off
 #                             (RT_NOW=1: never asked)
 #   bash vm-key.sh rollback   the version before the last update put back (rt.sh rollback) — first proved to take today's
@@ -42,8 +45,8 @@
 # (the service's unit file), RT_CREDS
 # (systemd-creds), RT_SYSTEMD_RUN (systemd-run), RT_SYSTEMCTL (systemctl), RT_RUN (the command line), RT_AS (how the
 # service's user runs a command: "sudo -u ruletaker"; "" runs it as is), RT_TPM=1 (a TPM to try), RT_WAIT (seconds a
-# restart is given), RT_BIN (the service's program), RT_CURL (curl), RT_LOCK (the lock's file), RT_LOCK_WAIT (the seconds
-# another change is waited for) stand in for the VM's own.
+# restart is given), RT_BOOT_WAIT (the seconds the machine's own start of it is given), RT_BIN (the service's program), RT_CURL
+# (curl), RT_LOCK (the lock's file), RT_LOCK_WAIT (the seconds another change is waited for) stand in for the VM's own.
 set -uo pipefail
 umask 077
 F="${RT_ENV:-/etc/ruletaker/ruletaker.env}"
@@ -67,10 +70,11 @@ CURL="${RT_CURL:-curl}"
 LOCK="${RT_LOCK:-/run/ruletaker-settings.lock}"
 LOCK_WAIT="${RT_LOCK_WAIT:-60}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IMPL="$(cat /opt/ruletaker/IMPL 2>/dev/null || echo rust)"
 read -r -a AS <<< "${RT_AS-sudo -u ruletaker}"
 if [ -n "${RT_RUN:-}" ]; then
   read -r -a RUN <<< "$RT_RUN"
-elif [ "$(cat /opt/ruletaker/IMPL 2>/dev/null || echo rust)" = python ]; then
+elif [ "$IMPL" = python ]; then
   RUN=(env PYTHONPATH=/opt/ruletaker/python /opt/ruletaker/python/venv/bin/python -m ruletaker)
 else
   RUN=(/opt/ruletaker/bin/ruletaker)
@@ -478,14 +482,100 @@ is_up() {  # the service just (re)started is really running: its page answers �
   "$SYSTEMCTL" is-active --quiet ruletaker
 }
 
-restart() {
-  "$SYSTEMCTL" restart ruletaker
-  if is_up; then
+untried() {  # the program in place came with an update and has not been seen running since: vm-setup.sh names it in this file, by
+  # its hash (so a rollback, which has the two change places, needs no word of its own)
+  [ -s "$BIN.untried" ] && [ "$(sha256sum < "$BIN" 2>/dev/null)" = "$(cat "$BIN.untried")" ]
+}
+
+start_whole() {  # the service (re)started under the unit's sandbox whole: a relaxing drop-in (ruletaker-relaxed.conf) left by an
+  # earlier run taken out only now, not when an update ends in a race and starts nothing. A line of the sandbox an older kernel or
+  # systemd refuses fails the start before the program runs, with one of systemd's own exit codes (200 to 242), and a system call
+  # it filters kills the program with SIGSYS (31): those lines undone by the drop-in, the rest as it is, and once more — undone
+  # too when that does not help (it was not the sandbox). Any other end is the program's own: the sandbox stays whole. Said, with
+  # the log, for the next version to fix.
+  local how code sandbox="" ended drop="$UNIT.d/relaxed.conf"
+  if [ -e "$drop" ]; then rm -f "$drop"; "$SYSTEMCTL" daemon-reload; fi
+  if "$SYSTEMCTL" restart ruletaker && is_up; then return 0; fi
+  how="$("$SYSTEMCTL" show -p ExecMainCode --value ruletaker 2>/dev/null)"   # (1: it exited; 2, 3: a signal ended it)
+  code="$("$SYSTEMCTL" show -p ExecMainStatus --value ruletaker 2>/dev/null)"
+  journalctl -u ruletaker -n 12 --no-pager 2>/dev/null | tail -12
+  if [[ "$code" =~ ^[0-9]+$ ]]; then
+    if [ "$how" = 1 ] && [ "$code" -ge 200 ] && [ "$code" -le 242 ]; then sandbox="systemd 退出码 $code"; fi
+    if { [ "$how" = 2 ] || [ "$how" = 3 ]; } && [ "$code" = 31 ]; then sandbox="被沙箱拦下的系统调用结束（SIGSYS）"; fi
+  fi
+  if [ -n "$sandbox" ]; then
+    echo "!! 服务在新的沙箱设置下没起来（$sandbox）：退回不加那几项限制再启动（其余加固和加密保存照旧）。把上面几行日志发给开发者"
+    install -d -m 755 "$UNIT.d" && install -m 644 "$HERE/ruletaker-relaxed.conf" "$drop"
+    "$SYSTEMCTL" daemon-reload
+    if "$SYSTEMCTL" restart ruletaker && is_up; then return 0; fi
+    rm -f "$drop"
+    "$SYSTEMCTL" daemon-reload
+    echo "!! 不加那几项限制也没起来：不是沙箱的问题，沙箱照旧"
+  else
+    ended="退出码 ${code:-不明}"
+    if [ "$how" = 2 ] || [ "$how" = 3 ]; then ended="被信号 $code 结束"; fi
+    echo "!! 服务没起来（$ended，不是沙箱设置的问题，沙箱照旧）：原因看上面的日志，或 bash deploy/gcp/rt.sh logs"
+  fi
+  return 1
+}
+
+swap_versions() {  # the version before the last update and the one in place change places: the former first proved to take today's
+  # settings
+  local now=("${RUN[@]}")
+  RUN=("$BIN.prev")
+  if ! run_cli plan --env "$F" > /dev/null; then
+    RUN=("${now[@]}")
+    echo "!! 上一个版本不认现在的设置（原因见上面）：没有换"
+    return 1
+  fi
+  RUN=("${now[@]}")
+  cp -p "$BIN" "$BIN.swap" && mv -f "$BIN.prev" "$BIN" && mv -f "$BIN.swap" "$BIN.prev" || { echo "❌ 程序文件没换成"; return 1; }
+}
+
+first_start() {  # what an update has put in place, started for the first time — by the update itself, or by whatever restarts the
+  # service first after one that ended in a race. It does not come up: the version before put back at once, rather than no
+  # service at all. 0, 2, 3: as "first" above
+  if start_whole; then
+    rm -f "$BIN.untried"
+    echo "✅ 服务已重启"
+    return 0
+  fi
+  if [ "$IMPL" != python ] && [ -x "$BIN.prev" ] && ! cmp -s "$BIN.prev" "$BIN"; then
+    # (the Python version has none kept)
+    echo "!! 新版本起不来：换回更新前的版本…"
+    if swap_versions && start_whole; then
+      echo "⚠️ 已换回更新前的版本（$("$BIN" --version 2>/dev/null || echo 版本不明)），它正在运行。新版本为什么起不来：把上面的日志发给开发者"
+      return 2
+    fi
+  fi
+  echo "❌ 服务没有在运行：sudo journalctl -u ruletaker -n 50 看原因（bash deploy/gcp/rt.sh logs）"
+  return 3
+}
+
+restart() {  # 0: it runs; else not, and said — 1, or what first_start says of a version never started before
+  if untried; then
+    echo "（更新装好的新版本还没启动过，现在换上；起不来会自动换回原来的）"
+    first_start
+    return
+  fi
+  if "$SYSTEMCTL" restart ruletaker && is_up; then
     echo "✅ 服务已重启"
   else
     echo "❌ 服务没起来：sudo journalctl -u ruletaker -n 50 看原因（bash deploy/gcp/rt.sh logs）"
     return 1
   fi
+}
+
+bring_up() {  # the service (re)started by hand: the version it runs then, or the way back
+  local how=0
+  locked
+  restart || how=$?
+  if [ "$how" = 0 ]; then
+    echo "现在运行的是：$("$BIN" --version 2>/dev/null || echo 版本不明)"
+  elif [ "$how" = 1 ] && [ -x "$BIN.prev" ] && ! cmp -s "$BIN.prev" "$BIN"; then
+    echo "   刚更新过的话，可以换回更新前的版本：bash deploy/gcp/rt.sh rollback"
+  fi
+  return "$how"
 }
 
 quiet_now() {  # a restart now would be in no race's way: 0; else 1, and said (vm-call.sh near: the running service's own word)
@@ -527,19 +617,39 @@ in_force() {  # in_force [NAME]: what of the settings file is not what the servi
 }
 
 case "${1:-}" in
-  up)
-    is_up
-    ;;
   quiet)
     quiet_now
     ;;
   restart)
-    if restart; then
-      echo "现在运行的是：$("$BIN" --version 2>/dev/null || echo 版本不明)"
+    bring_up
+    ;;
+  start)
+    if "$SYSTEMCTL" is-active --quiet ruletaker; then
+      echo "服务本来就在运行（没有重启它）"
     else
-      if [ -x "$BIN.prev" ] && ! cmp -s "$BIN.prev" "$BIN"; then
-        echo "   刚更新过的话，可以换回更新前的版本：bash deploy/gcp/rt.sh rollback"
-      fi
+      bring_up
+    fi
+    ;;
+  first)
+    locked
+    first_start
+    ;;
+  booted)
+    # The machine has started again, and the service by itself with it — once the network is there: waited for, then asked. (A
+    # version an update had left in place has had its first start by now.)
+    locked
+    left="${RT_BOOT_WAIT:-60}"
+    until "$SYSTEMCTL" is-active --quiet ruletaker || [ "$left" -le 0 ]; do
+      left=$((left - 1))
+      sleep 1
+    done
+    if is_up; then
+      ! untried || rm -f "$BIN.untried"
+      echo "✅ 服务已经重新运行（$("$BIN" --version 2>/dev/null || echo 版本不明)）"
+    elif untried; then
+      restart
+    else
+      echo "❌ 机器起来了，但服务没起来：bash deploy/gcp/rt.sh logs 看原因"
       exit 1
     fi
     ;;
@@ -547,16 +657,15 @@ case "${1:-}" in
     locked
     [ -x "$BIN.prev" ] || { echo "❌ 没有上一个版本可退（更新成功一次之后才有）：什么都没改"; exit 1; }
     if cmp -s "$BIN.prev" "$BIN"; then echo "❌ 上一个版本和现在的一样：什么都没改"; exit 1; fi
-    now_run=("${RUN[@]}")
-    RUN=("$BIN.prev")
-    if ! run_cli plan --env "$F" > /dev/null; then
-      echo "!! 上一个版本不认现在的设置（原因见上面）：什么都没改，服务照旧运行"
+    swap_versions || { echo "   服务没有动，照旧运行"; exit 1; }
+    echo "已换回上一个版本（$("$BIN" --version 2>/dev/null || echo 版本不明)）；再运行一次 rollback 换回来"
+    if untried; then
+      restart
+    elif start_whole; then
+      echo "✅ 服务已重启"
+    else
       exit 1
     fi
-    RUN=("${now_run[@]}")
-    cp -p "$BIN" "$BIN.swap" && mv -f "$BIN.prev" "$BIN" && mv -f "$BIN.swap" "$BIN.prev" || { echo "❌ 程序文件没换成"; exit 1; }
-    echo "已换回上一个版本（$("$BIN" --version 2>/dev/null || echo 版本不明)）；再运行一次 rollback 换回来"
-    restart || exit 1
     ;;
   move)
     locked
@@ -603,16 +712,21 @@ case "${1:-}" in
     while :; do
       "${RT_EDITOR:-nano}" "$work" || true
       if run_cli plan --env "$work" > /dev/null; then
-        locked
-        if cmp -s "$F" "$SCRATCH/base" || cmp -s "$F" "$work"; then break; fi
-        echo "!! 你改的这段时间里，设置文件在别处被改过（$(names_apart "$SCRATCH/base" "$F")），没有盖掉它。"
-        echo "   回车：打开现在的设置文件，把你的改动再改一遍（你改过：$(names_apart "$SCRATCH/base" "$work")）；输入 y 再回车：就用你这份，别处的改动作废"
-        answer=""
-        IFS= read -r answer || answer=q
-        if [ "$answer" = y ]; then break; fi
-        cp "$F" "$SCRATCH/base" && cp "$F" "$work" || { drop_copy "$work"; echo "❌ 设置文件没读到：什么都没改"; exit 1; }
-        unlocked
+        while :; do
+          locked
+          # (as it was when the editor opened; the very same; or as the operator was told, and said y to)
+          if cmp -s "$F" "$SCRATCH/base" || cmp -s "$F" "$work" || cmp -s "$F" "$SCRATCH/told"; then break 2; fi
+          cp "$F" "$SCRATCH/told" || { drop_copy "$work"; echo "❌ 设置文件没读到：什么都没改"; exit 1; }
+          unlocked   # (nor while a question waits for its answer: the file is looked at again after it)
+          echo "!! 你改的这段时间里，设置文件在别处被改过（$(names_apart "$SCRATCH/base" "$SCRATCH/told")），没有盖掉它。"
+          echo "   回车：打开现在的设置文件，把你的改动再改一遍（你改过：$(names_apart "$SCRATCH/base" "$work")）；输入 y 再回车：就用你这份，别处的改动作废"
+          answer=""
+          IFS= read -r answer || answer=q
+          [ "$answer" = y ] || break
+        done
         [ "$answer" != q ] || { drop_copy "$work"; echo "已放弃这次修改：设置文件和服务都没动"; exit 1; }
+        rm -f "$SCRATCH/told"
+        cp "$F" "$SCRATCH/base" && cp "$SCRATCH/base" "$work" || { drop_copy "$work"; echo "❌ 设置文件没读到：什么都没改"; exit 1; }
         continue
       fi
       echo "!! 设置有误（见上面）：正在用的设置和服务都没动。回车接着改；输入 q 再回车，放弃这次修改"
@@ -781,7 +895,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "用法：bash vm-key.sh move | apply | edit | set（私钥从标准输入）| put 设置名（值从标准输入）| run 参数… | up | restart | quiet | rollback | status"
+    echo "用法：bash vm-key.sh move | apply | edit | set（私钥从标准输入）| put 设置名（值从标准输入）| run 参数… | restart | start | first | booted | quiet | rollback | status"
     exit 2
     ;;
 esac

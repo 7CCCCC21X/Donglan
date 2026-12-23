@@ -7,7 +7,9 @@ stub sleep 'exec /usr/bin/sleep 0.01'
 stub shred 'exec rm -f "${@: -1}"'
 stub curl 'echo "curl $*" >> "'"$T"'/log"; cat "'"$T"'/checks.json" 2>/dev/null'
 stub systemctl 'echo "systemctl $*" >> "'"$T"'/log"'
-stub systemd-run 'echo "systemd-run $*" >> "'"$T"'/log"'
+# (the machine starting again: another id; or it does not)
+stub systemd-run 'echo "systemd-run $*" >> "'"$T"'/log"; [ ! -e "'"$T"'/reboot_refused" ] || exit 1; [ -e "'"$T"'/reboot_lost" ] || echo b2 > "'"$T"'/boot_id"'
+echo a1 > "$T/boot_id"
 # shellcheck disable=SC2016
 stub gcloud 'T="'"$T"'"; echo "gcloud $*" >> "$T/gcloud"
 case "$*" in
@@ -27,6 +29,7 @@ esac
 while [ $# -gt 0 ]; do [ "$1" = --command ] && { cmd="$2"; break; }; shift; done
 [ -n "${cmd:-}" ] || exit 0
 case "$cmd" in
+  "cat /proc/sys/kernel/random/boot_id") [ ! -e "$T/out_of_reach" ] || exit 255; cat "$T/boot_id"; exit ;;
   *"bash -s -- near"*) cat > /dev/null; echo asked >> "$T/log"; cat "$T/near"; exit 0 ;;
   *"bash -s"*) cat > /dev/null; exit 0 ;;
 esac
@@ -35,8 +38,9 @@ cmd="${cmd//\/tmp\/ruletaker.env/$T/up/ruletaker.env}"; cmd="${cmd//\/run\/rulet
 # (run here: a question of vm_has, a settings file or the code brought, the VM own scripts, systemctl. All else — the probe
 # machine, its packages, its measurement — is only written down)
 case "$cmd" in
+  "sudo bash $T/vm/vm-setup.sh"|"sudo "*=*" bash $T/vm/vm-setup.sh") bash -c "$cmd"; code=$?; [ ! -e "$T/cut" ] || exit 255; exit "$code" ;;
   "if grep -qs "*|"if grep -q "*|"if test -f "*|"umask 077; cat > $T/up/"*|*"tar xzf - "*|"sudo bash $T/vm/"*|"sudo "*=*" bash $T/vm/"*) exec bash -c "$cmd" ;;
-  "if sudo grep -q "*|*"systemctl "*) exec bash -c "$cmd" ;;
+  "if sudo grep -q "*|*"systemctl "*) bash -c "$cmd"; code=$?; [ ! -e "$T/cut" ] || exit 255; exit "$code" ;;
   *) echo "not run: $cmd" >> "$T/log"; cat > /dev/null ;;
 esac'
 # the VM's own scripts: what they were called with (apart from the ones an upload brings, in $T/opt)
@@ -45,7 +49,7 @@ vm_scripts() {  # vm_scripts [old]: from this version, or from one before the ne
     "" "$T" "$T" "$T" > "$T/vm/vm-setup.sh"
   [ -z "${1:-}" ] || printf '#!/bin/bash\necho setup >> %s/log\nfor f in %s/up/*; do echo "up $(basename "$f")" >> %s/log; done\n' "$T" "$T" "$T" > "$T/vm/vm-setup.sh"
   { printf '#!/bin/bash\n# ruletaker_secrets\necho "key $* now=${RT_NOW:-}" >> %s/log\n[ "$1" != put ] || { echo "value $(cat)" >> %s/log; [ ! -e %s/put_fails ]; exit; }\nexit 0\n  put)\n  edit)\n  rollback)\n' "$T" "$T" "$T"
-    [ -n "${1:-}" ] || printf '  restart)\n'; } > "$T/vm/vm-key.sh"
+    [ -n "${1:-}" ] || printf '  restart)\n  start)\n  booted)\n'; } > "$T/vm/vm-key.sh"
 }
 export PATH="$T/bin:$PATH" HOME="$T/home"
 near() { printf '%s\n' "$@" > "$T/near"; }
@@ -76,7 +80,7 @@ for command in "set RULE_GOLD_SHARES 5" rollback restart stop edit reboot "env $
   run rt $command
   check "in a race: $command asks first" '[ $code = 1 ] && [[ "$out" == *"现在是抢单时段"* && "$out" == *"什么都没动"* ]] && [ "$(grep -vcE "^asked$" "$T/log")" = 0 ]'
 done
-run rt start; check "... start does not" '[ $code = 0 ] && did "systemctl start ruletaker"'
+run rt start; check "... start does not" '[ $code = 0 ] && did "^key start" && ! did asked'
 run rt pause; check "... nor does what restarts nothing" '[ $code = 0 ] && ! did asked'
 near 170; run rt set RULE_GOLD_SHARES 5; check "a restart alone: 3 minutes" '[ $code = 1 ]'
 near 180; run rt set RULE_GOLD_SHARES 5; check "... are enough" '[ $code = 0 ] && did "key put RULE_GOLD_SHARES" && did "value 5"'
@@ -132,9 +136,26 @@ check "... refused there: said here by the exit, and the history all the same" '
 
 # -- restarts --
 run rt restart; check "restart: by the VM's own command" '[ $code = 0 ] && did "^key restart"'
-vm_scripts old; run rt restart; check "... or systemd's, on a VM from before" '[ $code = 0 ] && did "systemctl restart ruletaker"'
-vm_scripts; run rt reboot
-check "reboot: the service stopped first, then the machine; back up" '[ $code = 0 ] && [ "$(grep -nE "systemctl (stop ruletaker|reboot)" "$T/log" | head -2 | cut -d: -f1 | paste -sd, -)" = 2,3 ] && [[ "$out" == *"服务已经重新运行"* ]]'
+vm_scripts old; for word in restart start; do run rt $word; check "... or systemd's, on a VM from before ($word)" '[ $code = 0 ] && did "systemctl $word ruletaker"'; done
+stopped_first() { [ "$(grep -oE "systemctl (stop ruletaker|reboot|start ruletaker)" "$T/log" | paste -sd, -)" = "systemctl stop ruletaker,systemctl reboot${1:-}" ]; }
+run rt reboot
+check "reboot: of a VM from before" '[ $code = 0 ] && stopped_first && did "systemctl is-active" && [[ "$out" == *"机器已重启"*"服务已经重新运行"* ]]'
+vm_scripts; echo a1 > "$T/boot_id"; run rt reboot
+check "reboot: the service stopped first, then the machine; back up by the VM's own word" '[ $code = 0 ] && stopped_first && did "^key booted" && ! did "is-active" && [[ "$out" == *"机器已重启"* ]]'
+echo a1 > "$T/boot_id"; touch "$T/reboot_refused"; run rt reboot; rm "$T/reboot_refused"
+check "reboot: refused: the service started again, and said" '[ $code = 1 ] && stopped_first ",systemctl start ruletaker" && ! did "^key booted" && [[ "$out" == *"机器没有重启"* && "$out" != *"机器已重启"* ]]'
+touch "$T/reboot_lost"; run rt reboot; rm "$T/reboot_lost"
+check "reboot: never happens: the service started again, and said" '[ $code = 1 ] && stopped_first ",systemctl start ruletaker" && ! did "^key booted" && [[ "$out" == *"还是原来那次开机"* && "$out" != *"机器已重启"* ]]'
+touch "$T/cut"; run rt reboot; rm "$T/cut"
+check "reboot: the connection cut on the way: found out all the same" '[ $code = 0 ] && did "^key booted" && [[ "$out" == *"机器已重启"* ]]'
+touch "$T/out_of_reach"; run rt reboot; rm "$T/out_of_reach"
+check "reboot: out of reach: nothing touched" '[ $code = 1 ] && ! did systemctl && [[ "$out" == *"什么都没动"* ]]'
+
+# -- the connection cut during an update --
+touch "$T/cut"; run rt update; rm "$T/cut"
+check "update: the connection cut: it goes on there, said" '[ $code = 255 ] && did "^setup" && [[ "$out" == *"会自己做完"*"rt.sh status"* && "$out" != *"网页控制台"* ]]'
+printf '#!/bin/bash\nexit 3\n' > "$T/vm/vm-setup.sh"; run rt update; vm_scripts
+check "... any other end there is this command's" '[ $code = 3 ] && [[ "$out" != *"会自己做完"* ]]'
 
 # -- the audit: is the door really shut --
 net=https://www.googleapis.com/compute/v1/projects/p/global/networks

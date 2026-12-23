@@ -22,12 +22,19 @@ stub install 'a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2 ;; *) a+=
 stub systemd-run 'while [ $# -gt 0 ]; do case "$1" in -p) shift 2 ;; -*) shift ;; *) break ;; esac; done; STATE_DB="'"$T"'/var/s.sqlite3" exec "$@"'
 # (files of another user's in the build's folders, while $T/foreign is there)
 stub find 'case "$*" in *"! -user"*) [ ! -e "'"$T"'/foreign" ] || echo x ;; *) exec /usr/bin/find "$@" ;; esac'
-# the service comes up when the program in place says so
+# the service comes up when the program in place says so — and, with $T/strict, only without the sandbox's added lines (one of
+# them this systemd does not take: its own exit code)
+relaxed="$T/systemd/ruletaker.service.d/relaxed.conf"
 stub systemctl 'echo "$*" >> "'"$T"'/log"
 case "$1" in
-  restart) if grep -q "# starts" "'"$T"'/app/bin/ruletaker"; then echo active > "'"$T"'/state"; touch "'"$T"'/healthy"; else echo failed > "'"$T"'/state"; rm -f "'"$T"'/healthy"; fi ;;
+  restart)
+    if [ -e "'"$T"'/strict" ] && [ ! -e "'"$relaxed"'" ]; then code=218
+    elif grep -q "# starts" "'"$T"'/app/bin/ruletaker"; then code=0
+    else code=2; fi
+    echo "$code" > "'"$T"'/code"
+    if [ "$code" = 0 ]; then echo active > "'"$T"'/state"; touch "'"$T"'/healthy"; else echo failed > "'"$T"'/state"; rm -f "'"$T"'/healthy"; fi ;;
   is-active) [ "$(cat "'"$T"'/state" 2>/dev/null)" = active ] ;;
-  show) case "$*" in *ExecMainCode*) echo 1 ;; *) echo 2 ;; esac ;;
+  show) case "$*" in *ExecMainCode*) echo 1 ;; *) cat "'"$T"'/code" ;; esac ;;
 esac'
 # cargo: "build" puts the program made ready in place, "test" passes (or fails what $T/failing names, alone too while $T/again)
 cat > "$T/cargo-1.85" <<X
@@ -47,8 +54,9 @@ program() { printf '#!/bin/bash\n# %s\n# %s\n%s\nexec %s "$@"\n' "$1" "$2" "${3:
 F="$T/etc/ruletaker/ruletaker.env"
 good='RULE_TAKER=paper\nPREDICT_API_KEY=k\nRULE_GOLD_SHARES=%s\n'
 echo "0d5848e98" > "$T/app/BUILD"
-export RT_SETUP_LOCK="$T/setup.lock" RT_LOCK="$T/settings.lock" RT_WAIT=1 RT_TPM=""
+export RT_SETUP_LOCK="$T/setup.lock" RT_LOCK="$T/settings.lock" RT_WAIT=1 RT_TPM="" RT_SETUP_LOG="$T/setup.out"
 setup() { : > "$T/log"; PATH="$T/bin:$PATH" bash "$T/app/deploy/gcp/vm-setup.sh"; }
+later() { : > "$T/log"; PATH="$T/bin:$PATH" bash "$T/app/deploy/gcp/vm-key.sh" "$@"; }   # (rt.sh restart and the like, afterwards)
 in_place() { sed -n 2p "$T/app/bin/ruletaker" 2>/dev/null; }
 kept() { sed -n 2p "$T/app/bin/ruletaker.prev" 2>/dev/null; }
 restarted() { grep -q '^restart' "$T/log"; }
@@ -73,7 +81,12 @@ check "refuses the settings" '[ $code = 1 ] && [ "$(in_place)" = "# v2" ] && [ "
 program v4 dies > "$T/next"; run setup
 check "does not come up" '[ $code = 1 ] && [ "$(in_place)" = "# v2" ] && [ "$(kept)" = "# v4" ] && [ "$(cat "$T/state")" = active ] && [[ "$out" == *"更新没成功"* ]]'
 program v5 starts > "$T/next"; run setup
-check "a good one after it" '[ $code = 0 ] && [ "$(in_place)" = "# v5" ] && [ "$(kept)" = "# v2" ]'
+check "a good one after it" '[ $code = 0 ] && [ "$(in_place)" = "# v5" ] && [ "$(kept)" = "# v2" ] && [ ! -e "$T/app/bin/ruletaker.untried" ]'
+# the sandbox itself in the way: without its added lines, and whole again at the next update
+touch "$T/strict"; run setup
+check "a sandbox this systemd refuses: relaxed, and up" '[ $code = 0 ] && [ -e "$relaxed" ] && [ "$(cat "$T/state")" = active ] && [[ "$out" == *"systemd 退出码 218"*"服务已重启"* ]]'
+run setup; check "... tried whole again each time" '[ $code = 0 ] && [ -e "$relaxed" ] && [ "$(grep -c "^restart" "$T/log")" = 2 ]'
+rm "$T/strict"; run setup; check "... and whole once it is taken" '[ $code = 0 ] && [ ! -e "$relaxed" ] && [ "$(grep -c "^restart" "$T/log")" = 1 ]'
 # tests that fail: once, and not alone; alone too
 touch "$T/failing"; program v6 starts > "$T/next"; run setup
 check "a test that fails once, and alone does not" '[ $code = 0 ] && [ "$(in_place)" = "# v6" ] && [[ "$out" == *"a::slow 单独重跑：通过"* ]]'
@@ -100,9 +113,23 @@ check "just uploaded by an older rt.sh: taken" '[ $code = 0 ] && grep -qx RULE_G
 page '{"busy_in_s":0,"next_buy":null,"quiet_at":"12-24 02:00"}'; program v9 starts > "$T/next"; run setup
 check "a race on by the end of the build: in place, not restarted" '[ $code = 0 ] && [ "$(in_place)" = "# v9" ] && [ "$(kept)" = "# v8" ] && ! restarted && [[ "$out" == *"还没有重启"* && "$out" == *"rt.sh restart"* ]]'
 export RT_NOW=1; run setup; unset RT_NOW
-check "... unless told to" '[ $code = 0 ] && restarted'
+check "... unless told to" '[ $code = 0 ] && restarted && [ ! -e "$T/app/bin/ruletaker.untried" ]'
+# left in place, and started later: watched then — and what the service runs relaxed with stays until then (a crash in between)
+mkdir -p "$(dirname "$relaxed")"; touch "$relaxed" "$T/strict"; program v10 dies > "$T/next"; run setup
+check "a race again, a version that will not come up" '[ $code = 0 ] && [ "$(in_place)" = "# v10" ] && [ "$(kept)" = "# v9" ] && [ -e "$relaxed" ] && ! restarted'
+program v11 dies > "$T/next"; run setup
+check "... and one more on top: the way back stays the last one that ran" '[ $code = 0 ] && [ "$(in_place)" = "# v11" ] && [ "$(kept)" = "# v9" ] && ! restarted'
+run later restart
+check "... started afterwards: the one that ran before back, the sandbox relaxed as it needs" '[ $code = 2 ] && [ "$(in_place)" = "# v9" ] && [ "$(kept)" = "# v11" ] && [ "$(cat "$T/state")" = active ] && [ -e "$relaxed" ] && [[ "$out" == *"已换回更新前的版本"* ]]'
+rm "$T/strict"; program v12 starts > "$T/next"; run setup; run later restart
+check "... or up, in the whole sandbox" '[ $code = 0 ] && [ "$(in_place)" = "# v12" ] && [ "$(kept)" = "# v9" ] && [ ! -e "$relaxed" ] && [ ! -e "$T/app/bin/ruletaker.untried" ]'
 page '{"busy_in_s":null}'
-( flock 8; sleep 2 ) 8> "$RT_SETUP_LOCK" & sleep 0.3; program v10 starts > "$T/next"; run setup
-check "another update still at work: told, nothing done" '[ $code = 1 ] && [[ "$out" == *"上一次更新还在"* ]] && [ "$(in_place)" = "# v9" ] && ! restarted && ! grep -q build= "$T/log"'
+( flock 8; sleep 2 ) 8> "$RT_SETUP_LOCK" & sleep 0.3; program v13 starts > "$T/next"; echo "== 离线测试 ==" > "$RT_SETUP_LOG"; run setup
+check "another update still at work: told, nothing done" '[ $code = 1 ] && [[ "$out" == *"上一次更新还在"*"它做到这里：== 离线测试 =="* ]] && [ "$(in_place)" = "# v12" ] && ! restarted && ! grep -q build= "$T/log" && [ "$(cat "$RT_SETUP_LOG")" = "== 离线测试 ==" ]'
 wait
+
+# -- the connection cut half way: done to its end all the same, and all it said kept --
+setup 2>&1 | head -n 1 > "$T/heard"; code="${PIPESTATUS[0]}"; out="$(cat "$RT_SETUP_LOG")"
+check "the connection cut: done to its end" '[ $code = 0 ] && [ "$(wc -l < "$T/heard")" = 1 ] && [ "$(in_place)" = "# v13" ] && restarted && [ "$(cat "$T/state")" = active ] && [[ "$out" == *"离线测试"*"现在运行的是"* ]]'
+check "... what it said, and the run before it, for root alone" '[ "$(stat -c %a "$RT_SETUP_LOG")" = 600 ] && [ -s "$RT_SETUP_LOG.1" ]'
 finish

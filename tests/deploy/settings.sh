@@ -1,5 +1,6 @@
 #!/bin/bash
-# vm-key.sh put / edit / apply / up / restart / quiet / rollback against stand-ins for systemd, curl and the service's program
+# vm-key.sh put / edit / apply / restart / start / booted / quiet / rollback against stand-ins for systemd, curl and the
+# service's program
 . "$(dirname "$0")/lib.sh"
 stub_curl
 mkdir -p "$T/store" "$T/db"
@@ -10,7 +11,7 @@ STATE_DB="$STATE_DB_T" exec "$@"'
 # shellcheck disable=SC2016
 stub systemctl 'echo "$*" >> "$T_LOG"
 case "$1" in
-  restart) echo active > "$T_STATE"; [ ! -f "$T_FAILS" ] || cp "$T_FAILS" "$T_STATE" ;;
+  restart) echo active > "$T_STATE"; [ ! -f "$T_FAILS" ] || cp "$T_FAILS" "$T_STATE"; ! grep -qs "^# dies" "$RT_BIN" || echo failed > "$T_STATE" ;;
   is-active) [ "$(cat "$T_STATE")" = active ] ;;
 esac'
 export STATE_DB_T="$T/db/s.sqlite3" T_LOG="$T/log" T_STATE="$T/state" T_FAILS="$T/fails"
@@ -86,6 +87,16 @@ check "edit: ... or one's own copy on purpose" '[ $code = 0 ] && [ "$(cat "$T/op
 other="${other/78/79}"
 editor '[ $n != 1 ] || '"$other"'; sed -i s/^RULE_GOLD_SHARES=.*/RULE_GOLD_SHARES=44/ "$1"'; run edit 'q\n'
 check "edit: ... or given up" '[ $code = 1 ] && grep -qx RULE_GOLD_SHARES=43 "$F" && grep -qx RULE_OIL_SHARES=79 "$F" && [ ! -e "$F.edit" ]'
+# the question holds no lock: a change in another window goes through while it waits, and is told of in its turn
+other="${other/79/80}"
+editor '[ $n != 1 ] || '"$other"'; sed -i s/^RULE_GOLD_SHARES=.*/RULE_GOLD_SHARES=44/ "$1"'
+answers() {
+  for _ in $(seq 100); do ! grep -q "在别处被改过" "$T/edit.out" || break; sleep 0.05; done
+  put RULE_PRESEND_SHARES 61 > "$T/late" 2>&1
+  printf 'y\ny\n'
+}
+: > "$T/edit.out"; export RT_LOCK_WAIT=1; answers | key edit > "$T/edit.out" 2>&1; code=$?; unset RT_LOCK_WAIT; out="$(cat "$T/late" "$T/edit.out")"
+check "edit: ... another window's change goes through while it is asked, and is told of" '[ $code = 0 ] && grep -q "已写进设置文件" "$T/late" && [ "$(grep -c "在别处被改过" "$T/edit.out")" = 2 ] && grep -q "在别处被改过（RULE_OIL_SHARES RULE_PRESEND_SHARES）" "$T/edit.out" && grep -qx RULE_GOLD_SHARES=44 "$F" && grep -qx RULE_OIL_SHARES=79 "$F" && ! grep -qx RULE_PRESEND_SHARES=61 "$F"'
 # the connection cut in the editor: nano keeps what was typed in NAME.save — opened again the next time; an old one is not
 sed 's/^RULE_GOLD_SHARES=.*/RULE_GOLD_SHARES=45/' "$F" > "$F.edit.save"; touch -d '+2 seconds' "$F.edit.save"
 editor ':'; run edit
@@ -106,12 +117,20 @@ page '{"busy_in_s":60}'; run key quiet; check "quiet: further off" '[ $code = 0 
 page ''; run key quiet; check "quiet: not running" '[ $code = 0 ]'
 page '{"busy_in_s":null}'
 
-# -- up, restart --
-run key up; check "up: answers" '[ $code = 0 ]'
-rm "$T/healthy"; s=$SECONDS; run key up; took=$((SECONDS - s)); check "up: silent but active, after RT_WAIT" '[ $code = 0 ] && [ $took -ge 1 ]'
-echo activating > "$T/state"; run key up; check "up: not active" '[ $code = 1 ]'
-touch "$T/healthy"; echo active > "$T/state"
+# -- after a restart of the machine --
 printf '#!/bin/bash\n# new\nexec %s "$@"\n' "$PROGRAM" > "$T/ruletaker"; chmod +x "$T/ruletaker"
+export RT_BOOT_WAIT=5
+: > "$T/log"; run key booted; check "booted: answers" '[ $code = 0 ] && [[ "$out" == *"服务已经重新运行（"*"3."* ]] && ! restarted'
+rm "$T/healthy"; s=$SECONDS; run key booted; took=$((SECONDS - s)); check "booted: silent but active, after RT_WAIT" '[ $code = 0 ] && [ $took -ge 1 ]'
+touch "$T/healthy"; echo activating > "$T/state"; (sleep 1; echo active > "$T/state") & run key booted; wait $!
+check "booted: the network not there yet: waited for" '[ $code = 0 ]'
+echo activating > "$T/state"; export RT_BOOT_WAIT=1; run key booted; unset RT_BOOT_WAIT
+check "booted: does not come up" '[ $code = 1 ] && [[ "$out" == *"服务没起来"* ]] && ! restarted'
+echo active > "$T/state"
+
+# -- restart, start --
+: > "$T/log"; run key start; check "start: running already: left alone" '[ $code = 0 ] && [[ "$out" == *"本来就在运行"* ]] && ! restarted'
+echo inactive > "$T/state"; run key start; check "start" '[ $code = 0 ] && restarted && [[ "$out" == *"现在运行的是："*"3."* ]]'
 : > "$T/log"; run key restart
 check "restart" '[ $code = 0 ] && restarted && [[ "$out" == *"服务已重启"* && "$out" == *"现在运行的是："*"3."* ]]'
 echo failed > "$T/fails"; run key restart
@@ -119,6 +138,25 @@ check "restart: does not come up" '[ $code = 1 ] && [[ "$out" == *"服务没起�
 printf '#!/bin/bash\n# old\nexec %s "$@"\n' "$PROGRAM" > "$T/ruletaker.prev"; chmod +x "$T/ruletaker.prev"; run key restart
 check "restart: ... and there is a version to go back to" '[ $code = 1 ] && [[ "$out" == *"rt.sh rollback"* ]]'
 rm "$T/fails" "$T/ruletaker.prev"
+
+# -- a version an update has put in place and not started --
+version() { printf '#!/bin/bash\n# %s\nexec %s "$@"\n' "$2" "$PROGRAM" > "$T/$1"; chmod +x "$T/$1"; }
+waiting() { version ruletaker.prev old; version ruletaker "$1"; sha256sum < "$T/ruletaker" > "$T/ruletaker.untried"; : > "$T/log"; }
+waiting new; run key restart
+check "restart: a new version for the first time" '[ $code = 0 ] && grep -q "# new" "$T/ruletaker" && [ ! -e "$T/ruletaker.untried" ] && [[ "$out" == *"还没启动过"* && "$out" == *"服务已重启"* ]]'
+waiting dies; run key restart
+check "... does not come up: the one before back by itself" '[ $code = 2 ] && grep -q "# old" "$T/ruletaker" && grep -q "# dies" "$T/ruletaker.prev" && [ "$(cat "$T/state")" = active ] && [[ "$out" == *"已换回更新前的版本"* && "$out" != *rollback* ]]'
+: > "$T/log"; run key restart
+check "... and that one is none to be watched" '[ $code = 0 ] && [[ "$out" != *"还没启动过"* ]] && [ "$(grep -c ^restart "$T/log")" = 1 ]'
+waiting dies; run put RULE_GOLD_SHARES 51
+check "... started by a setting changed: the same" '[ $code = 1 ] && grep -q "# old" "$T/ruletaker" && grep -qx RULE_GOLD_SHARES=51 "$F" && [ "$(cat "$T/state")" = active ]'
+waiting dies; echo activating > "$T/state"; export RT_BOOT_WAIT=0; run key booted
+check "... by the machine: the same" '[ $code = 2 ] && grep -q "# old" "$T/ruletaker" && [ "$(cat "$T/state")" = active ]'
+waiting new; echo active > "$T/state"; run key booted; unset RT_BOOT_WAIT
+check "... by the machine, and up" '[ $code = 0 ] && [ ! -e "$T/ruletaker.untried" ] && ! restarted'
+waiting dies; version ruletaker.prev dies2; run key restart
+check "... neither comes up: said" '[ $code = 3 ] && [[ "$out" == *"服务没有在运行"* ]]'
+echo active > "$T/state"; rm -f "$T"/ruletaker.prev "$T"/ruletaker.untried; version ruletaker new
 
 # -- the version before --
 run key rollback; check "rollback: none kept" '[ $code = 1 ] && [[ "$out" == *"没有上一个版本"* ]]'
