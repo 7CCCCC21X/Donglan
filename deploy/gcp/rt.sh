@@ -149,8 +149,9 @@ upload_code() {
   local name="$1" zone="$2"
   echo "上传代码…"
   # The sources only (the Rust version and the Python one beside it); the build and its cache stay on the VM (target/, .cargo/).
+  # (the settings' example too: the tests there read it — it holds no value of anyone's)
   (cd "$ROOT" && tar czf - --exclude=__pycache__ --exclude=venv --exclude=target \
-      Cargo.toml Cargo.lock rustfmt.toml src web tests deploy/gcp python/ruletaker python/tests python/requirements.txt python/requirements.lock) \
+      Cargo.toml Cargo.lock rustfmt.toml ruletaker.env.example src web tests deploy/gcp python/ruletaker python/tests python/requirements.txt python/requirements.lock) \
     | ssh_to "$name" "$zone" --command "sudo mkdir -p /opt/ruletaker && sudo rm -rf /opt/ruletaker/src /opt/ruletaker/web /opt/ruletaker/tests \
         /opt/ruletaker/deploy /opt/ruletaker/python/ruletaker /opt/ruletaker/python/tests && sudo tar xzf - -C /opt/ruletaker \
         && echo '$(build_id)' | sudo tee /opt/ruletaker/BUILD >/dev/null"

@@ -4,7 +4,7 @@ FROM rust:1.85-slim-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock rustfmt.toml ./
+COPY Cargo.toml Cargo.lock rustfmt.toml ruletaker.env.example ./
 COPY src ./src
 COPY web ./web
 COPY tests ./tests
