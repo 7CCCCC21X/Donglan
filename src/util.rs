@@ -178,6 +178,11 @@ pub fn day_of(ms: i64) -> String {
     wall(ms, BEIJING_MS).0.to_string()
 }
 
+/// The instants of a Beijing date as day_of() writes it: from its first ms to the next day's first; nothing for no date.
+pub fn day_span(day: &str) -> std::ops::Range<i64> {
+    Date::parse(day).map(|d| d.0 * DAY_MS - BEIJING_MS).map_or(0..0, |from| from..from + DAY_MS)
+}
+
 // --- logging ------------------------------------------------------------------------------------------------------------
 static LEVEL: AtomicU8 = AtomicU8::new(2); // 1 debug, 2 info, 3 warning, 4 error
 
@@ -230,6 +235,9 @@ pub enum Kind {
     Rejected,
     /// A local gate refused the request before its bytes were dispatched: nothing went out.
     NotSent,
+    /// No connection to send it over, or one that broke before the whole of it was written: nothing was taken — the network
+    /// may be back in a moment.
+    NoConnection,
 }
 
 /// A request that failed: the HTTP status in its text, the server's own retry-after when it gave one, and the name the
@@ -251,6 +259,13 @@ impl RemoteError {
     }
     pub fn not_sent(msg: impl Into<String>) -> RemoteError {
         RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::NotSent, code: String::new() }
+    }
+    pub fn no_connection(msg: impl Into<String>) -> RemoteError {
+        RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::NoConnection, code: String::new() }
+    }
+    /// Surely not taken by the other side: it never left, or never whole.
+    pub fn unsent(&self) -> bool {
+        matches!(self.kind, Kind::NotSent | Kind::NoConnection)
     }
     pub fn rejected(msg: impl Into<String>) -> RemoteError {
         RemoteError { msg: msg.into(), retry_after: 0, kind: Kind::Rejected, code: String::new() }

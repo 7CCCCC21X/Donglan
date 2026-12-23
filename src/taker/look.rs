@@ -2,7 +2,7 @@
 //! status, the take; the order signed (beforehand when it can be), recorded, journalled and sent.
 use super::*;
 use crate::predict::{MarketInfo, Outcome, book_up_first, outcome_for_side, parse_market, says_duplicate};
-use crate::rules::{Level, claims, dec_f64, f64_dec, filled, held, offered, open_orders, spent_on, walk, without, word_of};
+use crate::rules::{Level, claims, dec_f64, f64_dec, filled, held, offered, open_orders, walk, without, word_of};
 use crate::sync::{spawn, start_now};
 use crate::util::{Kind, Res, comma, g, round_to};
 use crate::wallet::{Amounts, MAX_SALT, Order, build_order, exchange_key, limit_amounts, order_body, to_wei};
@@ -486,6 +486,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                     b.offer_orderable = orderable(&levels, limit);
                     if b.offer_orderable && t.in_presend(&b, now) {
                         b.presend_over = true;
+                        t.mark_presend_over(slug);
                     }
                     if Taker::note_offers(&mut b, &levels, &best, now) {
                         watch_due.set(true);
@@ -750,6 +751,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             // (an offer at the rule's price worth an order shows in the pre-send window: the window's own order takes it from here
             // — presend.rs; a crumb under Predict's least order is no offer here: none of ours takes it)
             b.presend_over = true;
+            t.mark_presend_over(slug);
         }
         let best: Vec<Level> = offered(&bids, &asks, side, Decimal::new(99, 2)).into_iter().take(1).collect();
         if !course && !rule.follow && !rule.stock() && Taker::note_offers(&mut b, &levels, &best, now) {
@@ -858,7 +860,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
         }
         if t.settings.max_day_usd != 0.0 {
-            let left = t.settings.max_day_usd - spent_on(t.recent_refs(), &day_of(now), t.mode_of(rule));
+            let left = t.settings.max_day_usd - t.spent_today(now, t.mode_of(rule));
             take = take.min(f64_dec(left.max(0.0)) / limit);
             if left < 1.0 {
                 b.word = format!(
@@ -1112,7 +1114,7 @@ pub enum Placed {
 }
 
 pub fn sent_or_not(error: &crate::util::RemoteError) -> Placed {
-    if error.kind == Kind::NotSent {
+    if error.unsent() {
         return Placed::NotSent;
     }
     let text = clean(error);
@@ -1213,9 +1215,11 @@ pub async fn send_order(
         let now = t.now();
         let halted = t.halted();
         t.decided.remove(&hash);
+        let mut named = String::new();
         let Some(o) = t.order_mut(&key, &hash) else { return };
         match result {
             Ok(created) => {
+                named = created.hash.clone();
                 o.insert("id".into(), json!(created.order_id));
                 o.insert("state".into(), json!("open"));
                 o.insert("next_ms".into(), json!(now + FILL_READ_MS));
@@ -1229,9 +1233,12 @@ pub async fn send_order(
                     o.insert("wrote_wall".into(), json!(created.wrote_wall));
                 }
             }
-            Err(error) if error.kind == Kind::NotSent => {
+            Err(error) if error.unsent() => {
                 o.insert("state".into(), json!("not_sent"));
                 o.insert("error".into(), json!(clean(&error)));
+                if error.kind == Kind::NoConnection {
+                    o.insert("no_connection".into(), json!(true));
+                }
                 o.shift_remove("sent_wall");
             }
             Err(error) => {
@@ -1263,6 +1270,7 @@ pub async fn send_order(
         let state = o.state().to_string();
         let out = (state == "open" && o.t("id") && halted, state);
         t.record_order(&key, &hash, "answer");
+        t.check_hash(&hash, &named);
         out
     };
     if withdraw {
@@ -1297,7 +1305,7 @@ pub async fn send_order(
         let mut b = w.borrow_mut();
         let held_back = state_now == "not_sent" && RECHECKED.iter().any(|p| order.s("error").starts_with(p));
         b.held_back = if held_back { b.held_back + 1 } else { 0 };
-        if state_now == "not_sent" && order.s("error").starts_with(crate::http::NOT_CONNECTED) {
+        if state_now == "not_sent" && order.t("no_connection") {
             b.look_ms = t.now() + CONNECT_RETRY_MS; // (the network: tried again in a moment, never hammered)
         } else if !held_back || b.held_back >= HELD_BACK_MAX {
             b.held_back = 0;

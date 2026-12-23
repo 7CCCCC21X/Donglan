@@ -730,7 +730,10 @@ impl PredictApi {
                 if *self.jwt.borrow() == used {
                     self.jwt.borrow_mut().clear(); // only the token that was refused is dropped
                 }
-                self.ensure_auth().await?;
+                // (no new one to be had: the request stands refused with the 401 it got — an order: nothing was placed)
+                if let Err(e) = self.ensure_auth().await {
+                    return Err(RemoteError { msg: format!("{}（重新登录没成：{}）", error.msg, clean_error(&e)), ..error });
+                }
                 self.call_traced(method, path, payload, timeout, priority, gate, trace).await
             }
             other => other,
@@ -860,6 +863,10 @@ impl PredictApi {
     }
 
     async fn create(&self, body: Rc<Vec<u8>>, gate: Option<Gate>, presend: bool) -> Res<Created> {
+        // (no sign-in to be had: the order never left)
+        if let Err(e) = self.ensure_auth().await {
+            return Err(RemoteError::not_sent(format!("登录 Predict 没成（{}），请求没有发出", clean_error(&e))));
+        }
         let trace = Rc::new(crate::http::Trace::default());
         trace.presend.set(presend);
         let answer = self.authed_traced("POST", "/orders", Some(body), ORDER_TIMEOUT, true, gate, Some(trace.clone())).await?;

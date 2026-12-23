@@ -314,9 +314,6 @@ pub fn http() -> Rc<Http> {
     HTTP.with(Rc::clone)
 }
 
-/// How a request that never got a connection is told: nothing of it went out (an order may be sent again).
-pub const NOT_CONNECTED: &str = "连接没建立";
-
 fn net_error(error: &io::Error) -> RemoteError {
     let kind = match error.kind() {
         io::ErrorKind::TimedOut => "TimeoutError",
@@ -715,7 +712,7 @@ impl Http {
                         let conn = self.open(&url, timeout_d).await.map_err(|e| {
                             let error = net_error(&e);
                             if payload.is_some() {
-                                RemoteError::not_sent(format!("{NOT_CONNECTED}（{}），请求没有发出", error.msg))
+                                RemoteError::no_connection(format!("连接没建立（{}），请求没有发出", error.msg))
                             } else {
                                 error
                             }
@@ -753,7 +750,13 @@ impl Http {
                         waited = true;
                         continue;
                     }
-                    return Err(net_error(&e));
+                    // (a new one: not once more here — a POST is told as not sent, for the same reason)
+                    let error = net_error(&e);
+                    return Err(if payload.is_some() {
+                        RemoteError::no_connection(format!("连接断了（{}），请求没有整个发出", error.msg))
+                    } else {
+                        error
+                    });
                 }
                 match tokio::time::timeout(timeout_d, read_head(&mut conn)).await {
                     Ok(Ok(head)) => break (conn, head),
@@ -1264,7 +1267,7 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
             let base = format!("http://127.0.0.1:{port}");
             h.request_json(&format!("{base}/json"), None, 5.0, &[]).await.unwrap();
             let e = h.request(&format!("{base}/echo"), Some(b"1"), 5.0, &[]).await.unwrap_err();
-            assert!(e.kind != crate::util::Kind::NotSent, "{e:?}"); // (it may exist: looked for, not taken as never sent)
+            assert!(!e.unsent(), "{e:?}"); // (it may exist: looked for, not taken as never sent)
             assert_eq!(log.borrow().iter().filter(|l| l.ends_with("POST /echo")).count(), 1, "{:?}", log.borrow());
             assert_eq!(h.stats.borrow().retried, 0);
             h.request_json(&format!("{base}/json"), None, 5.0, &[]).await.unwrap();
@@ -1327,10 +1330,35 @@ kH4quf9Jdu9x9uX2RLFwvDZb+aYhwhTYdaU3pUXXQzcms0rqJfVKpo5S\
             let h = Http::new();
             let url = format!("http://127.0.0.1:{port}/orders");
             let e = h.request(&url, Some(b"{}"), 2.0, &[]).await.unwrap_err();
-            assert_eq!(e.kind, crate::util::Kind::NotSent, "{}", e.msg);
-            assert!(e.msg.starts_with(NOT_CONNECTED), "{}", e.msg);
+            assert_eq!(e.kind, crate::util::Kind::NoConnection, "{}", e.msg);
+            assert!(e.unsent() && e.msg.starts_with("连接没建立（"), "{}", e.msg);
             let e = h.request(&url, None, 2.0, &[]).await.unwrap_err(); // a read: as before
             assert_eq!(e.kind, crate::util::Kind::Remote, "{}", e.msg);
+        });
+    }
+
+    #[test]
+    fn a_post_not_written_whole_on_a_new_connection_is_not_sent() {
+        run(async {
+            // a server that takes the connection and reads nothing: the kernel's buffers fill long before the body is in
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let holding = tokio::task::spawn_local(async move {
+                let mut kept = vec![];
+                while let Ok((stream, _)) = listener.accept().await {
+                    kept.push(stream);
+                }
+            });
+            let h = Http::new();
+            let url = format!("http://127.0.0.1:{port}/orders");
+            let body = vec![b'x'; 32 << 20];
+            let e = h.request(&url, Some(&body), 0.3, &[]).await.unwrap_err();
+            assert_eq!(e.kind, crate::util::Kind::NoConnection, "{}", e.msg);
+            assert!(e.unsent() && e.msg.starts_with("连接断了（") && e.msg.ends_with("请求没有整个发出"), "{}", e.msg);
+            // written whole and not answered: it may exist
+            let e = h.request(&url, Some(b"{}"), 0.3, &[]).await.unwrap_err();
+            assert_eq!((e.kind, e.unsent()), (crate::util::Kind::Remote, false), "{}", e.msg);
+            holding.abort();
         });
     }
 

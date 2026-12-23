@@ -691,7 +691,7 @@ impl Taker {
             }
         }
         if self.settings.max_day_usd != 0.0 && limit > Decimal::ZERO {
-            let left = self.settings.max_day_usd - crate::rules::spent_on(self.recent_refs(), &day_of(now), &self.settings.mode);
+            let left = self.settings.max_day_usd - self.spent_today(now, &self.settings.mode);
             take = take.min(crate::rules::f64_dec(left.max(0.0)) / limit);
         }
         if let (Some(left), true) = (self.risk_left(None), limit > Decimal::ZERO) {
@@ -766,6 +766,8 @@ impl Taker {
                 continue;
             }
             let w = self.new_win(key, start);
+            // (its pre-sending over before a restart, or before a setting took it off: over still)
+            w.borrow_mut().presend_over = self.record(&slug, Some("on")).is_some_and(|r| r.t("presend_over"));
             let kept = self.record(&slug, None).and_then(|r| r.obj("seen")).cloned();
             if let Some(kept) = kept.filter(|k| k.t("open")) {
                 let mut seen = crate::rules::watch_default();
@@ -778,8 +780,6 @@ impl Taker {
             }
             self.track.insert(slug, w);
         }
-        let recs = &self.recs;
-        self.recent_keys.retain(|k| recs.get(k).map(|r| r.i("start_ms")).unwrap_or(0) >= now - RECENT_MS);
         let old: Vec<String> = self
             .recs
             .iter()
@@ -985,6 +985,7 @@ pub async fn run(me: Me) {
         turn(&me).await;
         super::watch::mind(&me, &mut side);
         super::watch::back_up(&me);
+        super::journal::empty_journal(&me);
         rest(&me).await;
     }
     me.borrow_mut().running = false;
@@ -1330,6 +1331,7 @@ pub async fn turn(me: &Me) {
     super::orders::follow(me).await;
     super::orders::executions(me).await;
     super::orders::settle(me).await;
+    super::journal::check_let_go(me);
     tidy(me);
 }
 

@@ -48,6 +48,9 @@ impl Taker {
         if self.settings.mode == "off" {
             return out;
         }
+        if real && self.journal.synced.failed.load(std::sync::atomic::Ordering::SeqCst) {
+            out.push(("订单日志", "订单日志落不到磁盘上（磁盘满了或坏了？）：照常下单，但这时机器断电会找不回刚发出的单".into()));
+        }
         if real && self.wallet.is_some() && !self.ready() {
             out.push(("登录和账户", format!("登录或账户核对没过（{}），真实单一张都不下", self.not_ready_why())));
         }
@@ -79,8 +82,10 @@ impl Taker {
             out.push(("链上余额", format!("链上余额读不到（{}），{old}", self.balance_error)));
         }
         let lost: Vec<&Obj> = self
-            .recent_refs()
+            .recs
+            .open()
             .into_iter()
+            .map(|(_, r)| r)
             .filter(|r| r.sv("mode") == "on" && rec_orders(r).any(|o| !o.t("paper") && o.state() == "unknown"))
             .collect();
         if let Some(first) = lost.first() {

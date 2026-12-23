@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 mod confirm;
+mod ledger;
 
 pub const KEY: &str = "0x4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c";
 pub const TOKEN_UP: &str = "1111111111111111111111";
@@ -73,6 +74,8 @@ pub struct FakePredict {
     pub book_ms: Cell<i64>,
     /// Predict this slow (s) to answer a market's details (its matching status)
     pub market_delay: Cell<f64>,
+    /// … and to answer the requests whose path begins so
+    pub slow: RefCell<Vec<(&'static str, f64)>>,
     /// connections asked to be kept ready (PredictApi::prewarm)
     pub prewarms: Cell<usize>,
     /// GET /orders/{hash}, one answer each in turn: "" as it stands, "empty" a 200 with no order in it, "timeout" lost, "hang"
@@ -559,10 +562,9 @@ impl Transport for FakePredict {
                 let raw = req.payload.as_deref().map(Vec::as_slice).unwrap_or(b"{}");
                 if raw != br#"{"data":{}}"# {
                     if self.refuse_connect.get() {
-                        return Err(RemoteError::not_sent(format!(
-                            "{}（网络错误 (ConnectionRefusedError: Connection refused)），请求没有发出",
-                            crate::http::NOT_CONNECTED
-                        )));
+                        return Err(RemoteError::no_connection(
+                            "连接没建立（网络错误 (ConnectionRefusedError: Connection refused)），请求没有发出",
+                        ));
                     }
                     if self.connect_delay.get() > 0.0 {
                         crate::sync::sleep(self.connect_delay.get()).await;
@@ -598,6 +600,10 @@ impl Transport for FakePredict {
             }
             if method == "GET" && path.starts_with("/markets/") && !path.ends_with("/orderbook") && self.market_delay.get() > 0.0 {
                 crate::sync::sleep(self.market_delay.get()).await; // (answered as it stands once the wait is over)
+            }
+            let slow = self.slow.borrow().iter().find(|(part, _)| path.starts_with(part)).map(|(_, s)| *s);
+            if let Some(seconds) = slow {
+                crate::sync::sleep(seconds).await;
             }
             let hung = method == "GET"
                 && path.starts_with("/orders/0x")
@@ -2982,7 +2988,7 @@ fn with_no_journal_an_order_waits_for_its_own_record() {
         assert!(r.me.borrow().store.flush(10.0));
         {
             let mut t = r.me.borrow_mut();
-            t.journal = None;
+            t.journal.file = None;
             t.flush_wait_s = 0.3;
         }
         let lock = rusqlite::Connection::open(&path).unwrap();
@@ -3050,7 +3056,7 @@ fn a_row_the_store_cannot_read_pauses_the_start_and_is_kept_aside() {
 fn a_journal_that_cannot_be_read_is_kept_and_pauses_the_start() {
     run(async {
         let (dir, path) = store_at("journal-unread");
-        let journal = format!("{path}{}", taker::JOURNAL_SUFFIX);
+        let journal = format!("{path}{}", taker::journal::JOURNAL_SUFFIX);
         std::fs::create_dir_all(&journal).unwrap(); // (a read of it fails — and not for want of it)
         let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[]);
         let paused = r.me.borrow().paused.clone();
@@ -3512,7 +3518,7 @@ fn an_order_that_got_no_connection_holds_nothing_and_is_tried_again_soon() {
         r.sends().await;
         let o = r.order(0);
         assert_eq!(o.state(), "not_sent", "{}", o.s("error"));
-        assert!(o.s("error").starts_with(crate::http::NOT_CONNECTED));
+        assert!(o.s("error").starts_with("连接没建立"));
         {
             let t = r.me.borrow();
             assert_eq!(held(t.record(&slug_of(start()), Some("on")).unwrap()), 0.0); // the window's shares all still free
@@ -4693,12 +4699,12 @@ fn the_journal_is_made_durable_behind_the_order() {
         let (_dir, path) = store_at("journal-sync");
         let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[]);
         r.found().await;
-        let before = r.me.borrow().journal_syncs.load(std::sync::atomic::Ordering::SeqCst);
+        let before = r.me.borrow().journal.synced.done.load(std::sync::atomic::Ordering::SeqCst);
         r.push(MID, book(&[("0.55", "100")], &[]));
         r.sends().await;
         let mut synced = false;
         for _ in 0..200 {
-            if r.me.borrow().journal_syncs.load(std::sync::atomic::Ordering::SeqCst) > before {
+            if r.me.borrow().journal.synced.done.load(std::sync::atomic::Ordering::SeqCst) > before {
                 synced = true;
                 break;
             }
@@ -6479,7 +6485,7 @@ fn a_restart_takes_off_a_let_go_pre_sent_order_its_record_still_holds() {
         }
         {
             use std::io::Write;
-            let mut journal = std::fs::OpenOptions::new().append(true).open(format!("{path}{}", taker::JOURNAL_SUFFIX)).unwrap();
+            let mut journal = std::fs::OpenOptions::new().append(true).open(format!("{path}{}", taker::journal::JOURNAL_SUFFIX)).unwrap();
             for hash in [&second, &third] {
                 writeln!(journal, "{}", json!({"key": key, "gone": hash})).unwrap();
             }
@@ -6512,7 +6518,7 @@ fn a_pre_sent_order_on_its_way_counts_against_the_balance() {
         {
             let t = r.me.borrow();
             assert_eq!(t.record(&slug_of(start()), Some("on")).map(|rec| crate::rules::orders(rec).count()), Some(1));
-            assert!(t.recent_keys.contains(&crate::rules::rid(&slug_of(start()), "on")), "among the recent records at once");
+            assert_eq!(t.recent_refs().len(), 1, "among the recent records at once");
             let spent = before - t.usd(None).unwrap();
             assert!((spent - 5.8).abs() < 1e-9, "its 10 shares at 58¢ held from the balance while it is on its way: {spent}");
         }
@@ -7762,7 +7768,7 @@ fn a_fill_is_booked_and_told_at_the_price_it_was_executed_at() {
             let t = r.me.borrow();
             assert!((t.usd(None).unwrap() - (1000.0 - 16.5)).abs() < 1e-9, "{:?}", t.usd(None));
             let spent = crate::rules::spent_on(t.recs.values(), &day_of(t.now()), "on");
-            assert!((spent - 16.5).abs() < 1e-9 && (crate::rules::open_cost(&t.recs) - 16.5).abs() < 1e-9, "{spent}");
+            assert!((spent - 16.5).abs() < 1e-9 && (crate::rules::open_cost(t.recs.values()) - 16.5).abs() < 1e-9, "{spent}");
         }
         // settled on Predict's result: the shares kept (the fee as Predict took it) less what they cost
         r.api.markets.borrow_mut().get_mut(MID).unwrap()["outcomes"][0]["status"] = json!("WON");
@@ -10021,8 +10027,7 @@ fn bench_the_last_check() {
                     }
                     let rec = crate::obj! {"slug" => slug.clone(), "mode" => "on", "rule" => "gold_shut", "start_ms" => start_ms,
                     "end_ms" => start_ms + 900_000, "orders" => json!(orders)};
-                    t.recs.insert(slug.clone(), rec);
-                    t.recent_keys.insert(slug);
+                    t.recs.insert(slug, rec);
                 }
             }
             let t = r.me.borrow();
@@ -10287,7 +10292,7 @@ fn bench_the_console_s_state() {
         eprintln!("  of it speed_stats: {:.0} µs", began.elapsed().as_secs_f64() / n as f64 * 1e6);
         let began = std::time::Instant::now();
         for _ in 0..n {
-            std::hint::black_box(crate::rules::open_cost(&t.recs));
+            std::hint::black_box(crate::rules::open_cost(t.recs.open().into_iter().map(|(_, r)| r)));
         }
         eprintln!("  of it open_cost: {:.0} µs", began.elapsed().as_secs_f64() / n as f64 * 1e6);
     });
@@ -10891,7 +10896,7 @@ fn a_rule_whose_last_ten_windows_won_less_than_their_price_needs_is_alarmed_once
     let mut t = r.me.borrow_mut();
     let now = t.now();
     let put = |t: &mut taker::Taker, wins: usize| {
-        t.recs.clear();
+        t.recs = Default::default();
         for i in 0..10 {
             let at = now - (i as i64 + 1) * crate::util::DAY_MS;
             let key = format!("xau-updown-15m-{}", at / 1000);
@@ -12537,7 +12542,6 @@ fn each_failure_is_seen_for_what_it_is() {
         {
             let mut t = r.me.borrow_mut();
             t.recs.insert(slug.clone(), rec.as_object().unwrap().clone());
-            t.recent_keys.insert(slug.clone());
         }
         let said = r.me.borrow().troubles_now(r.clock.get());
         assert_eq!(said, vec![("查不到结果的单", "有 1 场的单一直查不到下成没有（黄金 06:00），占着份数和额度".to_string())]);

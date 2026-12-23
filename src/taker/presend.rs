@@ -23,7 +23,7 @@ use super::*;
 use crate::predict::{outcome_for_side, parse_market, wei_units};
 use crate::rules::{dec_f64, f64_dec, held};
 use crate::sync::start_now;
-use crate::util::{DUST, Kind, g};
+use crate::util::{DUST, g};
 use crate::wallet::{MAX_SALT, build_order, limit_amounts, market_body, to_wei};
 use sha2::{Digest, Sha256};
 
@@ -263,10 +263,26 @@ impl Taker {
             }
             first
         };
+        if self.mark_presend_over(slug) {
+            self.save_key(&rid(slug, "on"));
+        }
         if first && !why.is_empty() {
             let name = self.recs.get(&rid(slug, "on")).map(|r| r.s("name")).filter(|n| !n.is_empty()).unwrap_or(slug.to_string());
             self.note(&format!("{name} {why}：这一场不再预发"));
         }
+    }
+
+    /// Window ``slug``'s pre-sending is over: on its record too (when it has one), for a window made anew — after a restart, a
+    /// rule switched off and on. True when it was not there yet.
+    pub fn mark_presend_over(&mut self, slug: &str) -> bool {
+        let key = rid(slug, "on");
+        if self.recs.get(&key).is_none_or(|rec| rec.t("presend_over")) {
+            return false;
+        }
+        if let Some(rec) = self.recs.get_mut(&key) {
+            rec.insert("presend_over".into(), json!(true));
+        }
+        true
     }
 
     /// A pre-sent order's fate as the wallet's events told it, for its window's recording (the order still on its record):
@@ -284,19 +300,20 @@ impl Taker {
     }
 
     /// A pre-sent order that bought nothing, out of its record (counted there: ``presend_gone``) and out of the journal's
-    /// recovery (a line saying so): nothing of it is held, owed or looked for again.
+    /// recovery (a line saying so): nothing of it is held, owed or read again — but, once it can no longer trade, looked for in
+    /// the match events (journal::check_let_go), unless Predict never took it.
     pub fn drop_presend(&mut self, key: &str, hash: &str) {
         self.presend_live.remove(hash);
         let Some(rec) = self.recs.get_mut(key) else { return };
         let Some(Value::Array(list)) = rec.get_mut("orders") else { return };
-        let before = list.len();
-        list.retain(|o| o.get("hash").and_then(Value::as_str) != Some(hash));
-        if list.len() == before {
-            return;
-        }
+        let Some(at) = list.iter().position(|o| o.sv("hash") == hash) else { return };
+        let Value::Object(order) = list.remove(at) else { return };
         let gone = rec.i("presend_gone") + 1;
         rec.insert("presend_gone".into(), json!(gone));
         let slug = rec.s("slug");
+        if !never_placed(order.state()) {
+            self.let_go.insert(hash.to_string(), super::journal::LetGo::new(key, order));
+        }
         self.journal_gone(key, hash);
         self.save_key(key);
         // shares come free: the window looked at at once when the offer at its price is still in its last sight — look()
@@ -345,11 +362,17 @@ impl Taker {
     /// "matched" (the shares Predict plans to fill), "gone" (not taken: why) —, for the replay to say how long each took.
     pub fn presend_fate(&mut self, data: &Value, arrived: i64, now: i64) {
         let hash = data.s("orderHash").to_lowercase();
-        let Some(key) = self.presend_live.get(&hash).cloned() else { return };
+        let planned =
+            if data.sv("type") == "orderMarketMatchPlan" { wei_units(data.get("plannedFill")).unwrap_or(0.0) } else { 0.0 };
+        let Some(key) = self.presend_live.get(&hash).cloned() else {
+            if planned > DUST {
+                self.take_back(&hash, planned); // (one let go already, matched after all)
+            }
+            return;
+        };
         let slug = self.recs.get(&key).map(|r| r.s("slug")).unwrap_or_default();
         match data.sv("type") {
             "orderMarketMatchPlan" => {
-                let planned = wei_units(data.get("plannedFill")).unwrap_or(0.0);
                 if planned <= DUST {
                     return;
                 }
@@ -567,9 +590,6 @@ impl Taker {
         }
         rec.insert("presend_sent".into(), json!(n + 1));
         push_order(rec, o);
-        // (among the recent records at once — a window yet to start is recent —: the day's spend another window's pre-sent
-        // order is judged by in this same turn counts this one; the record is written once the turn's requests are out)
-        self.recent_keys.insert(key.clone());
         self.sending.insert(hash.clone(), slug.to_string()); // (on its way from here: follow() leaves it to send_presend())
         self.decided.insert(hash.clone(), self.settings.clone());
         self.presend_live.insert(hash.clone(), key.clone());
@@ -614,8 +634,7 @@ pub fn presend_tick(me: &Me) {
     for (key, hash, slug, body) in sends {
         let task = start_now(send_presend(me.clone(), slug, key.clone(), hash, body));
         let mut t = me.borrow_mut();
-        // (the record written behind once the request is out — its journal line went before it —, and among the recent ones
-        // from now: the balance and the day's spend count the order on its way, as place() has it)
+        // (the record written behind once the request is out: its journal line went before it)
         t.save_key(&key);
         if let Some(task) = task {
             t.sends.push(task);
@@ -656,8 +675,10 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
     t.decided.remove(&hash);
     let Some(o) = t.order_mut(&key, &hash) else { return }; // (its fate came before its answer: dropped already)
     o.insert("answered_wall".into(), json!(now_ms()));
+    let mut named = String::new();
     let gone = match result {
         Ok(created) => {
+            named = created.hash.clone();
             let next = if o.t("matched") { FILL_READ_MS } else { PRESEND_READ_MS };
             o.insert("id".into(), json!(created.order_id));
             o.insert("state".into(), json!("open"));
@@ -673,8 +694,7 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
         }
         Err(error) => {
             let text = clean(&error);
-            let placed = if error.kind == Kind::NotSent { Placed::NotSent } else { sent_or_not(&error) };
-            match placed {
+            match sent_or_not(&error) {
                 Placed::NotSent => {
                     o.insert("state".into(), json!("not_sent"));
                     o.insert("error".into(), json!(text));
@@ -701,6 +721,7 @@ pub async fn send_presend(me: Me, slug: String, key: String, hash: String, body:
         }
     };
     t.record_order(&key, &hash, "answer");
+    t.check_hash(&hash, &named);
     match gone {
         None => t.save_key(&key),
         Some(why) => {

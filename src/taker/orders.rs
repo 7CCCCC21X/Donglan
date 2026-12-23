@@ -36,8 +36,8 @@ pub async fn follow(me: &Me) {
         let t = me.borrow();
         let now = t.now();
         let mut out = vec![];
-        for (key, rec) in &t.recs {
-            if rec.s("mode") != "on" || !in_flight(rec) {
+        for (key, rec) in t.recs.open() {
+            if rec.sv("mode") != "on" {
                 continue;
             }
             for o in rec_orders(rec) {
@@ -106,7 +106,29 @@ async fn follow_one(mark: Following, key: String) {
             o.insert("next_ms".into(), json!(now + wait));
         }
     }
-    me.borrow_mut().save_key(&key);
+    let mut t = me.borrow_mut();
+    tell_over(&mut t, &key, hash);
+    t.save_key(&key);
+}
+
+/// More shares than this apart (an order's record and Predict's match events of it) are no rounding.
+const OVER_SHARES: f64 = 0.01;
+
+/// An order done with whose match events name more shares than Predict's record of it, read once more since (price_order): told
+/// — what the account holds may be more than what is booked.
+fn tell_over(t: &mut Taker, key: &str, hash: &str) {
+    let Some(o) = t.order_mut(key, hash).filter(|o| o.t("exec_over") && is_final(o.state())) else { return };
+    let (named, booked) = (o.f("exec_over"), o.f("filled"));
+    o.shift_remove("exec_over");
+    if named <= booked + OVER_SHARES {
+        return; // (its record had only lagged)
+    }
+    let name = t.recs.get(key).map(|r| if r.t("name") { r.s("name") } else { r.s("slug") }).unwrap_or_default();
+    t.alarm(&format!(
+        "⚠️ 规则吃单：{name} 有一张单，Predict 的成交记录写着 {} 份，订单上只有 {} 份：先按订单上的记，请到 Predict 网站核对这一场的持仓",
+        g(round_to(named, 4)),
+        g(round_to(booked, 4))
+    ));
 }
 
 pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::util::Res<()> {
@@ -454,8 +476,8 @@ async fn withdraw_resting(me: &Me, why: &str) -> String {
         let t = me.borrow();
         let now = t.now();
         let mut out = vec![];
-        for (key, rec) in &t.recs {
-            if rec.s("mode") != "on" {
+        for (key, rec) in t.recs.iter() {
+            if rec.sv("mode") != "on" {
                 continue;
             }
             for o in rec_orders(rec) {
@@ -693,6 +715,14 @@ pub fn price_order(t: &mut Taker, key: &str, hash: &str, read: &Res<Vec<Value>>,
             let exec = order_execution(rows, hash);
             o.shift_remove("exec_error");
             let stated = book_execution(o, &exec);
+            if stated && exec.shares > filled_now + OVER_SHARES {
+                // (its record lags the events: read once more — one done with, too)
+                o.insert("exec_over".into(), jf(exec.shares));
+                if is_final(o.state()) {
+                    o.insert("state".into(), json!("closing"));
+                    o.insert("next_ms".into(), json!(0));
+                }
+            }
             if !stated && !o.t("exec_error") {
                 let why = if exec.unread > 0 {
                     "Predict 的成交记录里有一笔读不懂"
@@ -886,7 +916,8 @@ pub async fn settle(me: &Me) {
         let t = me.borrow();
         let now = t.now();
         t.recs
-            .iter()
+            .open()
+            .into_iter()
             // (and a follow rule's window reviewed that bought nothing: which way it settled, for the review — no P&L)
             .filter(|(_, r)| r.none("pnl") && !in_flight(r) && (filled(r) > DUST || review_due(r)))
             .filter(|(_, r)| {

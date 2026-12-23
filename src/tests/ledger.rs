@@ -1,0 +1,518 @@
+//! The orders' records and what is counted by them: the journal (read back, looked over once more, emptied), an order surely not
+//! sent, fills Predict names late, the day's spending with the operator's own tests in it.
+use super::*;
+use crate::taker::journal;
+use crate::util::{DAY_MS, Kind};
+
+/// A rig on a store of its own at ``path``, pre-sending at ``after_ms`` past the soonest window's makers' moment, its wallet's
+/// events subscribed; ``pairs`` over that.
+async fn presend_at(path: &str, api: Rc<FakePredict>, after_ms: i64, pairs: &[(&str, &str)]) -> Rig {
+    let mut all = vec![("RULE_LEAD_MINUTES", "300")];
+    all.extend_from_slice(pairs);
+    let r = rig_with(moment() + after_ms, Store::open(path).unwrap(), api, &all);
+    r.found().await;
+    {
+        let t = r.me.borrow();
+        let w = t.track.get(&slug_of(start())).unwrap();
+        w.borrow_mut().open_ms = t.now();
+    }
+    presend_quiet(with_feed(r)).await
+}
+
+fn gone_event(hash: &str) -> Value {
+    json!({"type": "orderNotAccepted", "orderHash": hash, "reason": "noMarketMatch"})
+}
+
+/// The let-go check's read, answered.
+async fn let_go_checked(r: &Rig) {
+    journal::check_let_go(&r.me);
+    let task = r.me.borrow_mut().checking_let_go.take();
+    if let Some(task) = task {
+        task.await.unwrap();
+    }
+}
+
+/// The journal's emptying, done (when one was begun).
+async fn journal_emptied(r: &Rig) {
+    journal::empty_journal(&r.me);
+    for _ in 0..200 {
+        crate::sync::sleep(0.005).await;
+    }
+}
+
+fn hashes_of(r: &Rig) -> Vec<String> {
+    let t = r.me.borrow();
+    t.record(&slug_of(start()), Some("on")).map(|rec| crate::rules::orders(rec).map(|o| o.s("hash")).collect()).unwrap_or_default()
+}
+
+// -- the journal --
+
+#[test]
+fn a_journal_with_lines_that_do_not_read_is_kept_aside_and_told() {
+    run(async {
+        let (dir, path) = store_at("journal-torn");
+        let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[]);
+        let (fake, tg) = notices(&r);
+        let file = r.me.borrow().journal_path();
+        let key = crate::rules::rid(&slug_of(start()), "on");
+        let good = format!("0x{}", "ab".repeat(32));
+        let line = json!({"key": key, "rec": {"slug": slug_of(start()), "mode": "on", "rule": "gold_shut", "start_ms": start()},
+                          "order": {"hash": good, "shares": 10.0, "limit": 0.55, "state": "placing", "at": start() - 7_200_000}});
+        // a whole line, one of garbage, and one cut short in the middle (the power gone)
+        let text = format!("{line}\nnot json at all\n{}", &line.to_string()[..60]);
+        std::fs::write(&file, &text).unwrap();
+        assert_eq!(r.me.borrow_mut().recover(), None); // (as at a start)
+        // the whole line's order is looked for; the file as it was is beside it, the journal itself begun anew
+        assert_eq!(hashes_of(&r), vec![good]);
+        assert_eq!(r.order(0).state(), "unknown");
+        let beside: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path().to_string_lossy().to_string())
+            .filter(|p| p.contains(".rule-orders.bad-"))
+            .collect();
+        assert_eq!(beside.len(), 1, "{beside:?}");
+        assert_eq!(std::fs::read_to_string(&beside[0]).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        // told, the torn last line as such
+        let said = told(&fake, &tg, "订单日志").await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("3 行里有 2 行读不出来（最后一行没写完，多半是断电）") && said[0].contains(&beside[0]), "{}", said[0]);
+        // (one whose lines all read: nothing said)
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        assert_eq!(r.me.borrow_mut().recover(), None);
+        assert_eq!(told(&fake, &tg, "订单日志").await.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn a_pre_sent_order_let_go_is_looked_for_once_more_and_booked_when_it_bought_after_all() {
+    run(async {
+        let (dir, path) = store_at("let-go");
+        let r = presend_at(&path, FakePredict::new(), 2_000, &[]).await;
+        let (fake, tg) = notices(&r);
+        presend_turn(&r).await;
+        r.advance(50);
+        presend_turn(&r).await;
+        let (first, second) = (r.order(0).s("hash"), r.order(1).s("hash"));
+        let shares = r.order(0).f("shares");
+        for hash in [&first, &second] {
+            r.me.borrow_mut().presend_event(&gone_event(hash), 0);
+        }
+        assert!(hashes_of(&r).is_empty());
+        assert_eq!(rec_i(&r, "presend_gone"), 2);
+        // … not looked for while they could still trade
+        let expiry = r.me.borrow().let_go.values().next().unwrap().order.i("expires") * 1000;
+        r.clock.set(expiry + journal::LET_GO_AFTER_MS - 1);
+        let_go_checked(&r).await;
+        assert_eq!((match_reads(&r), r.me.borrow().let_go.len()), (0, 2));
+        // then both in one read: the second has a match of its own — it bought after all
+        r.advance(1);
+        *r.api.match_rows.borrow_mut() = Some(vec![match_event(&second, (shares * 1e18) as u128, 55 * WEI / 100, 200)]);
+        let_go_checked(&r).await;
+        assert_eq!((match_reads(&r), r.me.borrow().let_go.len()), (1, 0));
+        assert_eq!((hashes_of(&r), rec_i(&r, "presend_gone")), (vec![second.clone()], 1));
+        let o = r.order(0);
+        assert_eq!((o.state(), o.t("presend"), held(r.me.borrow().record(&slug_of(start()), Some("on")).unwrap())), ("unknown", true, shares));
+        let said = told(&fake, &tg, "先说没碰到卖单，后来又有它的成交").await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        // read by its hash: its fills booked, as any order's
+        {
+            let mut orders = r.api.orders.borrow_mut();
+            let row = orders.get_mut(&second).unwrap();
+            row.insert("status".into(), json!("FILLED"));
+            row.insert("amountFilled".into(), json!(row.s("amount")));
+        }
+        orders::follow(&r.me).await;
+        assert_eq!((r.order(0).state(), r.order(0).f("filled")), ("final", shares));
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn a_let_go_order_s_match_told_late_takes_it_back_at_once() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        let (hash, shares) = (r.order(0).s("hash"), r.order(0).f("shares"));
+        let matched = json!({"type": "orderMarketMatchPlan", "orderHash": hash, "plannedFill": ((shares * 1e18) as u128).to_string()});
+        r.me.borrow_mut().presend_event(&gone_event(&hash), 0);
+        assert!(hashes_of(&r).is_empty());
+        r.me.borrow_mut().presend_event(&matched, 0);
+        assert_eq!((hashes_of(&r), r.me.borrow().let_go.len()), (vec![hash.clone()], 0));
+        assert_eq!(r.order(0).state(), "unknown");
+        // (a match of nothing, or of an order never this taker's: nothing taken back)
+        r.me.borrow_mut().presend_event(&json!({"type": "orderMarketMatchPlan", "orderHash": "0xother", "plannedFill": "5"}), 0);
+        assert_eq!(hashes_of(&r), vec![hash]);
+        // one Predict never took (refused, not sent) is nothing to look for
+        let r = presend_rig(2_000, &[]).await;
+        *r.api.create_error.borrow_mut() = Some(RemoteError::new("HTTP 400: order is invalid"));
+        presend_turn(&r).await;
+        assert_eq!((r.created().len(), hashes_of(&r).len(), r.me.borrow().let_go.len()), (1, 0, 0));
+    });
+}
+
+#[test]
+fn the_let_go_check_waits_out_a_failed_read_and_gives_up_after_a_day() {
+    run(async {
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        r.me.borrow_mut().presend_event(&gone_event(&hash), 0);
+        let due = r.me.borrow().let_go.values().next().unwrap().due_ms;
+        r.clock.set(due);
+        r.api.match_mode.set("error");
+        let_go_checked(&r).await;
+        assert_eq!((match_reads(&r), r.me.borrow().let_go.len()), (1, 1));
+        // again LET_GO_RETRY_MS on, not before
+        r.advance(journal::LET_GO_RETRY_MS - 1);
+        let_go_checked(&r).await;
+        assert_eq!(match_reads(&r), 1);
+        r.advance(1);
+        let_go_checked(&r).await;
+        assert_eq!((match_reads(&r), r.me.borrow().let_go.len()), (2, 1));
+        // a day of failed reads: given up, and said
+        r.clock.set(due + journal::LET_GO_GIVE_UP_MS);
+        let_go_checked(&r).await;
+        assert!(r.me.borrow().let_go.is_empty());
+        let noted = r.me.borrow().error.clone();
+        assert!(noted.starts_with("1 张没碰到卖单的预发单，一天里一直没能"), "{noted}");
+    });
+}
+
+#[test]
+fn a_restart_still_looks_for_the_let_go_orders_and_keeps_the_journal_until_then() {
+    run(async {
+        let (dir, path) = store_at("let-go-restart");
+        let api = FakePredict::new();
+        let r = presend_at(&path, api.clone(), 2_000, &[]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        r.me.borrow_mut().presend_event(&gone_event(&hash), 0);
+        let file = r.me.borrow().journal_path();
+        assert!(r.me.borrow().store.flush(10.0));
+        drop(r);
+        let lines = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        let again = rig_with(moment() + 60_000, Store::open(&path).unwrap(), api, &[("RULE_LEAD_MINUTES", "300")]);
+        assert_eq!(again.me.borrow().let_go.keys().cloned().collect::<Vec<_>>(), vec![hash.clone()]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), lines); // (a second restart finds it too)
+        // looked for: nothing of it — and the journal, quiet for ten minutes, emptied
+        let due = again.me.borrow().let_go[&hash].due_ms;
+        again.clock.set(due.max(again.clock.get()));
+        journal_emptied(&again).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), lines, "emptied with an order still to be looked for");
+        let_go_checked(&again).await;
+        assert!(again.me.borrow().let_go.is_empty() && hashes_of(&again).is_empty());
+        journal_emptied(&again).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn the_journal_is_emptied_only_when_nothing_in_it_is_wanted() {
+    run(async {
+        let (dir, path) = store_at("journal-empty");
+        let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), FakePredict::new(), &[]);
+        r.found().await;
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        let file = r.me.borrow().journal_path();
+        let size = || std::fs::metadata(&file).unwrap().len();
+        let full = size();
+        assert!(full > 0 && r.me.borrow().journal.lines == 1);
+        // ten minutes after its last line, not before
+        r.advance(journal::JOURNAL_QUIET_MS - 1);
+        journal_emptied(&r).await;
+        assert_eq!(size(), full);
+        r.advance(1);
+        // a database that takes no write: the journal may be all there is of the order
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        r.me.borrow_mut().store.put("note:x", &json!(1));
+        journal::empty_journal(&r.me);
+        crate::sync::sleep(0.2).await;
+        assert_eq!(size(), full, "emptied before the store had everything");
+        // (a line written while it waits for the store: left as it is)
+        let (key, order) = (crate::rules::rid(&slug_of(start()), "on"), r.order(0));
+        assert!(r.me.borrow_mut().journal_write(&key, &order));
+        drop(lock);
+        crate::sync::sleep(1.0).await;
+        assert_eq!((size() > full, r.me.borrow().journal.lines), (true, 2));
+        r.advance(journal::JOURNAL_QUIET_MS);
+        journal_emptied(&r).await;
+        assert_eq!((size(), r.me.borrow().journal.lines), (0, 0));
+        // and it goes on as before: the next line is its first
+        assert!(r.me.borrow_mut().journal_write(&key, &order));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn a_journal_the_disk_does_not_take_is_told() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        let said = |r: &Rig| r.me.borrow().troubles_now(r.clock.get()).iter().any(|(what, _)| *what == "订单日志");
+        assert!(!said(&r));
+        r.me.borrow().journal.synced.failed.store(true, std::sync::atomic::Ordering::SeqCst); // (its thread's word)
+        assert!(said(&r));
+        r.me.borrow_mut().settings.mode = "paper".into(); // (no real order: nothing to find again)
+        assert!(!said(&r));
+    });
+}
+
+// -- an order surely not sent --
+
+#[test]
+fn an_order_with_no_sign_in_to_be_had_never_left() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        let api = r.me.borrow().api.clone();
+        api.jwt.borrow_mut().clear();
+        *r.api.auth_error.borrow_mut() = Some("HTTP 503: auth unavailable".into());
+        let e = api.create_order(Rc::new(b"{\"data\":{\"order\":{}}}".to_vec()), None).await.err().unwrap();
+        assert_eq!(e.kind, Kind::NotSent, "{e:?}");
+        assert!(e.msg.starts_with("登录 Predict 没成（") && e.msg.ends_with("请求没有发出"), "{}", e.msg);
+        assert!(matches!(look::sent_or_not(&e), look::Placed::NotSent) && r.created().is_empty());
+        // a token Predict refuses, and no new one to be had: the order was refused, not lost
+        *r.api.auth_error.borrow_mut() = None;
+        api.ensure_auth().await.unwrap();
+        *r.api.create_error.borrow_mut() = Some(RemoteError::new("HTTP 401: token expired"));
+        *r.api.auth_error.borrow_mut() = Some("HTTP 503: auth unavailable".into());
+        let e = api.create_order(Rc::new(b"{\"data\":{\"order\":{}}}".to_vec()), None).await.err().unwrap();
+        assert_eq!(e.status(), 401, "{e:?}");
+        assert!(e.msg.contains("（重新登录没成：HTTP 503"), "{}", e.msg);
+        assert!(matches!(look::sent_or_not(&e), look::Placed::Refused));
+    });
+}
+
+// -- the pre-sending over stays over --
+
+#[test]
+fn a_window_whose_pre_sending_is_over_stays_so_when_it_is_made_anew() {
+    run(async {
+        let (dir, path) = store_at("presend-over");
+        let api = FakePredict::new();
+        let r = presend_at(&path, api.clone(), 2_000, &[]).await;
+        presend_turn(&r).await;
+        let hash = r.order(0).s("hash");
+        r.me.borrow_mut().presend_event(&gone_event(&hash), 0);
+        assert_eq!(r.created().len(), 1);
+        // an offer worth an order shows — ten shares of the window's fifty —: its own orders take it from here
+        r.push(MID, book(&[("0.55", "10")], &[]));
+        r.sends().await;
+        let over = |r: &Rig| r.me.borrow().track.get(&slug_of(start())).unwrap().borrow().presend_over;
+        assert!(over(&r));
+        let sent = r.created().len();
+        // the window made anew (its rule off and on again)
+        {
+            let mut t = r.me.borrow_mut();
+            t.track.clear();
+            let now = t.now();
+            t.plan(now);
+        }
+        assert!(over(&r), "pre-sending again after the offer showed");
+        assert!(r.me.borrow().store.flush(10.0));
+        drop(r);
+        // … and after a restart
+        let again = presend_at(&path, api, 2_500, &[]).await;
+        assert!(over(&again));
+        presend_turn(&again).await;
+        assert_eq!(again.created().len(), sent);
+        // a window that has not seen one: pre-sent for
+        let r = presend_rig(2_000, &[]).await;
+        presend_turn(&r).await;
+        r.me.borrow_mut().track.clear();
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+        }
+        assert!(!over(&r));
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+// -- fills Predict names late --
+
+#[test]
+fn an_order_done_with_is_read_once_more_when_its_match_events_name_more() {
+    run(async {
+        // done with at 30 of its 50 shares — a stale record: Predict's match events name 45
+        let done = |r: &Rig| {
+            let key = crate::rules::rid(&slug_of(start()), "on");
+            let hash = r.order(0).s("hash");
+            let mut t = r.me.borrow_mut();
+            let o = t.order_mut(&key, &hash).unwrap();
+            o.insert("state".into(), json!("final"));
+            o.insert("left_ms".into(), json!(1));
+            hash
+        };
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.exec_price.set(55 * WEI / 100);
+        let hash = done(&r);
+        *r.api.match_rows.borrow_mut() = Some(vec![match_event(&hash, 45 * WEI, 55 * WEI / 100, 200)]);
+        r.api.orders.borrow_mut().get_mut(&hash).unwrap().insert("amountFilled".into(), json!((45 * WEI).to_string()));
+        orders::executions(&r.me).await;
+        assert_eq!((r.order(0).state(), r.order(0).f("filled")), ("closing", 30.0));
+        orders::follow(&r.me).await; // its record has caught up: the rest taken, nothing amiss
+        assert_eq!((r.order(0).state(), r.order(0).f("filled"), r.order(0).t("exec_over")), ("final", 45.0, false));
+        orders::executions(&r.me).await;
+        assert_eq!((r.order(0).f("filled"), r.order(0).is_true("avg_stated")), (45.0, true));
+        assert!(told(&fake, &tg, "先按订单上的记").await.is_empty());
+        // … and when its record never comes to it: booked as the record has it, told once
+        let (r, fake, tg) = filled_rig(30.0, &[]).await;
+        r.api.exec_price.set(55 * WEI / 100);
+        let hash = done(&r);
+        *r.api.match_rows.borrow_mut() = Some(vec![match_event(&hash, 45 * WEI, 55 * WEI / 100, 200)]);
+        orders::executions(&r.me).await;
+        orders::follow(&r.me).await;
+        let o = r.order(0);
+        assert_eq!((o.state(), o.f("filled"), o.t("exec_over")), ("final", 30.0, false));
+        let fee = 30.0 * 0.02 * 0.45 / 0.55; // (of the shares booked, not of all the events name)
+        assert!((o.f("fee") - fee).abs() < 1e-9 && o.f("avg") == 0.55, "{o:?}");
+        for _ in 0..3 {
+            r.advance(60_000);
+            orders::executions(&r.me).await;
+            orders::follow(&r.me).await;
+        }
+        let said = told(&fake, &tg, "先按订单上的记").await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("成交记录写着 45 份，订单上只有 30 份"), "{}", said[0]);
+    });
+}
+
+// -- the day's spending --
+
+#[test]
+fn the_operator_s_own_tests_count_in_the_day_s_spending() {
+    run(async {
+        let (dir, path) = store_at("tests-spent");
+        let api = FakePredict::new();
+        let r = rig_with(start() - 3_600_000, Store::open(&path).unwrap(), api.clone(), &[("RULE_MAX_DAY_USD", "30")]);
+        r.found().await;
+        r.api.books.borrow_mut().insert(MID.into(), json!({"bids": [["0.40", "10"]], "asks": [["0.60", "10"]]}));
+        r.api.fill_on_create.set(50.0); // (the test's 50 shares at 2¢ bought as it lands)
+        let text = control::order_test(&r.me).await;
+        assert!(text.contains("成交"), "{text}");
+        let spent = |r: &Rig| r.me.borrow().spent_today(r.clock.get(), "on");
+        assert!((spent(&r) - 1.0).abs() < 1e-9, "{}", spent(&r));
+        assert_eq!(r.me.borrow().spent_today(r.clock.get(), "paper"), 0.0); // (real money: not the paper records')
+        assert_eq!(r.me.borrow().spent_today(r.clock.get() + DAY_MS, "on"), 0.0);
+        // a trial's: the purchase at what it was executed at, a cent order that matched at its cent, one with no match read at
+        // its cap
+        let now = r.clock.get();
+        let trial = json!({"at": now, "steps": [
+            {"kind": "one", "orders": [{"filled": 100.0}]},
+            {"kind": "burst", "orders": [{"filled": 0.0}, {"filled": 0.0}]},
+            {"kind": "buy", "cap": 52, "orders": [{"filled": 1.93}], "exec": {"shares": 1.93, "value": 0.965, "fee_usdt": 0.0}},
+        ]});
+        r.me.borrow_mut().keep_test("trial:1", trial.as_object().unwrap());
+        assert!((spent(&r) - 2.965).abs() < 1e-9, "{}", spent(&r));
+        let unread = json!({"kind": "buy", "cap": 52, "orders": [{"filled": 2.0}], "exec": null});
+        assert!((control::test_spent("trial:2", &json!({"at": now, "steps": [unread]})) - 1.04).abs() < 1e-9);
+        // the rule's order has what is left of the $30: $27.035 at 58¢ → 46 shares
+        r.api.fill_on_create.set(0.0);
+        let sent = r.created().len();
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        assert_eq!((r.created().len(), r.taker_amount(sent)), (sent + 1, 46 * WEI), "{}", r.word());
+        // and a test that would pass the cap is not made
+        let text = control::order_test(&r.me).await;
+        assert!(text.contains("❌ 挂单测试没做：今天已花 $29.64") && text.contains("每天上限 $30"), "{text}");
+        assert_eq!(r.created().len(), sent + 1);
+        // counted after a restart too
+        assert!(r.me.borrow().store.flush(10.0));
+        drop(r);
+        let again = rig_with(now, Store::open(&path).unwrap(), api, &[]);
+        assert!((again.me.borrow().tests.values().map(|(_, usd)| usd).sum::<f64>() - 2.965).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+// -- whose order it is --
+
+#[test]
+fn a_hash_predict_names_otherwise_is_told_once() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        let (fake, tg) = notices(&r);
+        let ours = format!("0x{}", "ab".repeat(32));
+        let check = |theirs: &str| r.me.borrow_mut().check_hash(&ours, theirs);
+        check(""); // (an answer that names none)
+        check(&ours.to_uppercase().replace("0X", "0x"));
+        assert!(told(&fake, &tg, "哈希").await.is_empty());
+        check("0xother");
+        check("0xother");
+        let said = told(&fake, &tg, "哈希").await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("请先 /pause"), "{}", said[0]);
+    });
+}
+
+#[test]
+fn the_self_check_says_which_open_orders_are_not_this_taker_s() {
+    run(async {
+        let r = rig(start() - 3_600_000, &[]);
+        r.found().await;
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("✅ 挂单：Predict 上这个账户现在没有挂单"), "{text}");
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("✅ 挂单：Predict 上这个账户有 1 张，都在这边的记录里"), "{text}");
+        let other = json!({"id": "id77", "status": "OPEN", "amount": "1", "amountFilled": "0", "order": {"hash": "0xsomeoneelse"}});
+        r.api.orders.borrow_mut().insert("0xsomeoneelse".into(), other.as_object().cloned().unwrap());
+        let text = control::self_check(&r.me).await;
+        assert!(text.contains("⚠️ 挂单：Predict 上这个账户有 2 张，其中 1 张不在这边的记录里"), "{text}");
+        assert!(text.contains("结论：✅ 可以真实吃单"), "{text}"); // (said, never a reason not to trade)
+        r.api.fail.borrow_mut().insert("list");
+        assert!(control::self_check(&r.me).await.contains("⚠️ 挂单：没读到（HTTP 503"));
+    });
+}
+
+// -- a window replaced on an order's way --
+
+#[test]
+fn an_order_for_a_window_replaced_meanwhile_is_not_sent() {
+    run(async {
+        for replaced in [true, false] {
+            let r = rig(start() - 3_600_000, &[]);
+            r.found().await;
+            r.me.borrow().api.jwt.borrow_mut().clear();
+            r.api.slow.borrow_mut().push(("/auth", 0.05)); // (a sign-in to wait for, on the order's way)
+            r.push(MID, book(&[("0.55", "100")], &[]));
+            assert!(r.created().is_empty(), "the look waits for its sign-in");
+            if replaced {
+                // followed afresh meanwhile (its rule off and on again): the old window's look sends nothing
+                let mut t = r.me.borrow_mut();
+                t.track.clear();
+                let now = t.now();
+                t.plan(now);
+            }
+            crate::sync::sleep(0.3).await;
+            r.sends().await;
+            assert_eq!(r.created().len(), if replaced { 0 } else { 1 }, "replaced: {replaced}, {}", r.word());
+        }
+        // … and a market found for a window followed no more is nobody's
+        let r = rig(start() - 3_600_000, &[]);
+        r.api.list(MID, &slug_of(start()), "OPEN");
+        r.api.slow.borrow_mut().push(("/categories", 0.05));
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+            t.planned_ms = now;
+        }
+        let old = r.me.borrow().track.get(&slug_of(start())).unwrap().clone();
+        let (me, w) = (r.me.clone(), old.clone());
+        let looking = tokio::task::spawn_local(async move { look::look(&me, &slug_of(start()), &w).await });
+        crate::sync::sleep(0.01).await;
+        r.me.borrow_mut().track.clear();
+        looking.await.unwrap().unwrap();
+        assert!(old.borrow().market.is_none() && r.me.borrow().by_market.is_empty());
+    });
+}

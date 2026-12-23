@@ -16,9 +16,11 @@
 //! State lives in ``Taker`` behind a RefCell (``Me``); the async steps borrow it only between their waits, never across one.
 pub mod control;
 pub mod flow;
+pub mod journal;
 pub mod look;
 pub mod orders;
 pub mod presend;
+pub mod records;
 pub mod stock;
 pub mod text;
 pub mod trial;
@@ -189,7 +191,6 @@ pub struct PremiumView {
 pub const SWEEP_SHARES: i64 = 20;
 pub const SWEEP_PART: i64 = 4;
 pub const MAX_OPEN_ORDERS: usize = 3;
-pub const JOURNAL_SUFFIX: &str = ".rule-orders";
 pub const LAG_EVERY_S: f64 = 0.1;
 pub const SPRINT_MS: i64 = 15 * 60_000;
 pub const HOT_BEFORE_MS: i64 = 10_000;
@@ -258,25 +259,6 @@ pub const BALANCE_RETRY_MS: i64 = 15_000;
 pub const BALANCE_RETRY_MAX_MS: i64 = 60_000;
 pub const BALANCE_LAG_MS: i64 = 10_000;
 pub const RECENT_MS: i64 = 2 * DAY_MS;
-/// A thread making the journal's lines durable when asked (lines written meanwhile covered by the one sync); it ends with the
-/// taker (its sender dropped).
-fn journal_syncer(
-    file: std::fs::File,
-    done: std::sync::Arc<std::sync::atomic::AtomicU64>,
-) -> Option<std::sync::mpsc::Sender<()>> {
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    std::thread::Builder::new()
-        .name("rt-journal-sync".into())
-        .spawn(move || {
-            while rx.recv().is_ok() {
-                while rx.try_recv().is_ok() {}
-                let _ = file.sync_data();
-                done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        })
-        .ok()?;
-    Some(tx)
-}
 
 /// The CME holiday calendar's last days, told in /check, the status and once a day.
 pub const CALENDAR_WARN_DAYS: i64 = 30;
@@ -492,19 +474,21 @@ pub struct Taker {
     pub signed: Signed,
     pub presigned: u64,
     pub presign_hits: u64,
-    pub journal: Option<std::fs::File>,
-    pub journal_cut: bool,
-    /// the journal's lines made durable behind the request (fdatasync on a thread of its own: never in the order's path), and
-    /// how many times that has been done
-    pub journal_sync: Option<std::sync::mpsc::Sender<()>>,
-    pub journal_syncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub journal: journal::Journal,
+    /// the pre-sent orders let go, by their hash, until they were looked for once more in the match events (journal.rs)
+    pub let_go: IndexMap<String, journal::LetGo>,
+    pub checking_let_go: Option<JoinHandle<()>>,
+    /// the operator's own tests of the last days (/test, /trial): when, and what each spent
+    pub tests: HashMap<String, (i64, f64)>,
+    /// Predict named an order by another hash than ours: told once
+    pub hash_told: bool,
     pub errors: VecDeque<(i64, String)>,
     pub error: String,
     pub stop: Rc<Event>,
     pub wakeup: Rc<Event>,
     pub reads: u64,
     pub region: String,
-    pub recs: Recs,
+    pub recs: records::Records,
     /// The real orders (record id, hash) with a fill whose price is still to be read from Predict's match events, or still
     /// to be told (orders::executions).
     pub pricing: std::collections::BTreeSet<(String, String)>,
@@ -512,7 +496,6 @@ pub struct Taker {
     pub exec_batch: usize,
     /// The fills told at one price and booked at another since: gathered for one line.
     pub repriced: Repriced,
-    pub recent_keys: HashSet<String>,
     pub pnl_epoch: u64,
     pub pnl_held: RefCell<Option<((String, u64, usize), f64)>>,
     /// The rule each window key is (rules::rule_for_key), kept: a key's rule never changes
@@ -760,21 +743,21 @@ impl Taker {
             signed: IndexMap::new(),
             presigned: 0,
             presign_hits: 0,
-            journal: None,
-            journal_cut: false,
-            journal_sync: None,
-            journal_syncs: Default::default(),
+            journal: Default::default(),
+            let_go: IndexMap::new(),
+            checking_let_go: None,
+            tests: HashMap::new(),
+            hash_told: false,
             errors: VecDeque::new(),
             error: String::new(),
             stop: Rc::new(Event::new()),
             wakeup: Rc::new(Event::new()),
             reads: 0,
             region,
-            recs,
+            recs: records::Records::new(recs),
             pricing: Default::default(),
             exec_batch: crate::predict::MATCH_HASHES,
             repriced: Repriced::default(),
-            recent_keys: HashSet::new(),
             pnl_epoch: 0,
             pnl_held: RefCell::new(None),
             key_rules: RefCell::new(HashMap::new()),
@@ -820,6 +803,11 @@ impl Taker {
             t.store.put("control:paused", &paused);
             t.alarm(&format!("⛔ 规则吃单启动时已暂停：{}", t.paused));
         }
+        let tests: Vec<(String, Value)> =
+            ["test:", "trial:"].iter().flat_map(|p| t.store.items(p)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (key, found) in tests {
+            t.count_test(&key, &found);
+        }
         // the fills whose price is not Predict's own yet — those of a version that booked them at the order's limit among them
         t.pricing = t
             .recs
@@ -831,8 +819,6 @@ impl Taker {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let now = t.now();
-        t.recent_keys = t.recs.iter().filter(|(_, r)| r.i("start_ms") >= now - RECENT_MS).map(|(k, _)| k.clone()).collect();
         Ok(t)
     }
 
@@ -937,9 +923,6 @@ impl Taker {
     /// A record (by its id) written to the store as it now stands.
     pub fn save_key(&mut self, key: &str) {
         let Some(rec) = self.recs.get(key) else { return };
-        if rec.i("start_ms") >= self.now() - RECENT_MS {
-            self.recent_keys.insert(key.to_string());
-        }
         let stored = format!("{PREFIX}{key}");
         self.store.put_record(&stored, rec);
     }
@@ -951,9 +934,48 @@ impl Taker {
         key
     }
 
-    /// The records of the last two days' windows (every order placed today or yesterday is on one of them).
+    /// The records with orders of the last two days' windows (every order placed today or yesterday is on one of them).
     pub fn recent_refs(&self) -> Vec<&Obj> {
-        self.recent_keys.iter().filter_map(|k| self.recs.get(k)).collect()
+        self.recs.placed(self.now() - RECENT_MS)
+    }
+
+    /// What the orders placed today (Beijing) cost, those of ``mode``: the rules' own — and with the real ones, the operator's
+    /// tests that bought (RULE_MAX_DAY_USD).
+    pub fn spent_today(&self, now: i64, mode: &str) -> f64 {
+        let today = day_of(now);
+        let day = crate::util::day_span(&today);
+        let tests: f64 = self.tests.values().filter(|(at, _)| mode == "on" && day.contains(at)).map(|(_, usd)| usd).sum();
+        crate::rules::spent_on(self.recent_refs(), &today, mode) + tests
+    }
+
+    /// One of the operator's tests (its record's key) counted in the day's spending; one more than two days old is not.
+    pub fn count_test(&mut self, key: &str, found: &Value) {
+        let recent = self.now() - RECENT_MS;
+        self.tests.retain(|_, (at, _)| *at >= recent);
+        if found.i("at") >= recent {
+            self.tests.insert(key.to_string(), (found.i("at"), control::test_spent(key, found)));
+        }
+    }
+
+    /// One of the operator's tests' records written, and counted.
+    pub fn keep_test(&mut self, key: &str, found: &Obj) {
+        let found = Value::Object(found.clone());
+        self.count_test(key, &found);
+        self.store.put(key, &found);
+    }
+
+    /// Predict's own hash of an order just taken, beside ours: were they not the same, no order could be found by its hash —
+    /// told, once a run.
+    pub fn check_hash(&mut self, ours: &str, theirs: &str) {
+        if theirs.is_empty() || theirs.trim().eq_ignore_ascii_case(ours) || std::mem::replace(&mut self.hash_told, true) {
+            return;
+        }
+        let short = |h: &str| h.chars().take(12).collect::<String>();
+        self.alarm(&format!(
+            "🚨 规则吃单：Predict 给这张单的哈希（{}…）和这边算的（{}…）不一样：按哈希核对会找不到单，成交可能漏记。请先 /pause，再到 Predict 网站核对持仓",
+            short(theirs.trim()),
+            short(ours)
+        ));
     }
 
     /// The real records' P&L settled today (Beijing): summed again after a settlement, a new record, a new day.
@@ -1021,8 +1043,8 @@ impl Taker {
         let usdt = self.usdt?;
         let since = self.balance_asked_ms - BALANCE_LAG_MS;
         let mut spent = 0.0;
-        for rec in self.recent_refs() {
-            if rec.sv("mode") != "on" || rec.i("start_ms") < since - DAY_MS {
+        for rec in self.recs.placed(since - DAY_MS) {
+            if rec.sv("mode") != "on" {
                 continue;
             }
             for o in rec_orders(rec) {
@@ -1238,11 +1260,12 @@ impl Taker {
         }
     }
 
-    /// The real windows' money still at stake (not settled): their fills at cost, their orders not final at their limit
-    /// (``excluding`` an order's hash — the one being judged — and orders over that bought nothing). Lost whole at worst.
+    /// The real windows' money still at stake (not settled, however long that takes): their fills at cost, their orders not
+    /// final at their limit (``excluding`` an order's hash — the one being judged — and orders over that bought nothing). Lost
+    /// whole at worst.
     pub fn open_risk(&self, excluding: Option<&str>) -> f64 {
         let mut total = 0.0;
-        for rec in self.recent_refs() {
+        for (_, rec) in self.recs.open() {
             if rec.sv("mode") != "on" || !rec.none("pnl") {
                 continue;
             }
@@ -1350,7 +1373,7 @@ impl Taker {
         if !why.is_empty() || self.settings.max_day_usd == 0.0 {
             return why;
         }
-        let spent = crate::rules::spent_on(self.recent_refs(), &day_of(self.now()), &self.settings.mode);
+        let spent = self.spent_today(self.now(), &self.settings.mode);
         if spent + least > self.settings.max_day_usd + 0.005 {
             return format!(
                 "今天已花 ${}，每天上限 ${}（RULE_MAX_DAY_USD）剩下的不够一张最小的单（${}）：明天再买",
@@ -1442,7 +1465,7 @@ impl Taker {
         if self.settings.max_day_usd != 0.0 {
             // (the day's spend with this order in it: those decided beside it, in another window's look in the same instant,
             // never take it past RULE_MAX_DAY_USD)
-            let spent = crate::rules::spent_on(self.recent_refs(), &day_of(now), &self.settings.mode);
+            let spent = self.spent_today(now, &self.settings.mode);
             if spent > self.settings.max_day_usd + 0.005 {
                 return format!(
                     "算上这张单，今天要花 ${}，超过每天上限 ${}（RULE_MAX_DAY_USD）：这张不发了",
@@ -1485,169 +1508,6 @@ impl Taker {
             mode_name(&self.settings.mode),
             if why.is_empty() { String::new() } else { format!("（现在不下单：{why}）") }
         )
-    }
-
-    // -- the journal --
-    pub fn journal_path(&self) -> String {
-        if self.store.path.is_empty() || self.store.path == ":memory:" {
-            String::new()
-        } else {
-            format!("{}{JOURNAL_SUFFIX}", self.store.path)
-        }
-    }
-
-    /// A real order's record in a line of the journal file, before its request leaves: what a restart needs to look for it by
-    /// its hash should the process end before the store has it. False without such a file (the caller flushes the store).
-    pub fn journal_write(&mut self, key: &str, order: &Obj) -> bool {
-        use std::io::Write;
-        let Some(file) = self.journal.as_mut() else { return false };
-        let Some(rec) = self.recs.get(key) else { return false };
-        let head: Obj = rec.iter().filter(|(k, _)| *k != "orders").map(|(k, v)| (k.clone(), v.clone())).collect();
-        let mut line = if self.journal_cut { b"\n".to_vec() } else { vec![] };
-        line.extend(serde_json::to_vec(&json!({"key": key, "rec": head, "order": order})).unwrap_or_default());
-        line.push(b'\n');
-        match file.write(&line) {
-            Err(e) => {
-                let text = format!("订单日志写入失败（{}），改为等数据库写完再发单", e.kind());
-                self.note(&text);
-                false
-            }
-            Ok(wrote) if wrote != line.len() => {
-                self.journal_cut = true;
-                if let Some(f) = self.journal.as_mut() {
-                    if let Ok(1) = f.write(b"\n") {
-                        self.journal_cut = false;
-                    }
-                }
-                let text = format!("订单日志只写进 {wrote}/{} 字节（磁盘满了？），改为等数据库写完再发单", line.len());
-                self.note(&text);
-                false
-            }
-            Ok(_) => {
-                self.journal_cut = false;
-                if let Some(sync) = &self.journal_sync {
-                    let _ = sync.send(()); // (on the disk itself a moment after the request leaves, a power cut or not)
-                }
-                true
-            }
-        }
-    }
-
-    /// A line of the journal saying one of its orders is done with for good (a pre-sent one that bought nothing): a restart
-    /// does not look for it. (Lost — the disk refused it: looked for once more after a restart, and dropped again.)
-    pub fn journal_gone(&mut self, key: &str, hash: &str) {
-        use std::io::Write;
-        let Some(file) = self.journal.as_mut() else { return };
-        let mut line = if self.journal_cut { b"\n".to_vec() } else { vec![] };
-        line.extend(serde_json::to_vec(&json!({"key": key, "gone": hash})).unwrap_or_default());
-        line.push(b'\n');
-        if let Ok(wrote) = file.write(&line) {
-            self.journal_cut = wrote != line.len(); // (a part of it: the next line begins on a line of its own)
-        }
-    }
-
-    /// At the start: the journal's orders the records do not hold onto their records as orders whose answer is unknown (looked
-    /// for by their hash, never sent again) — but those a later line says are done with (journal_gone), taken off the records
-    /// too should their record have been written before that; then, the store written, the journal begun anew. Some: the
-    /// journal could not be read (kept as it is, never emptied) — why.
-    pub fn recover(&mut self) -> Option<String> {
-        let path = self.journal_path();
-        if path.is_empty() {
-            return None;
-        }
-        let mut problem = None;
-        let text = match std::fs::read(&path) {
-            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                problem = Some(format!(
-                    "订单日志 {path} 读不出来（{}）：重启前发出、记录里还没有的单可能没找回，日志原样留着",
-                    e.kind()
-                ));
-                None
-            }
-        };
-        if let Some(text) = text {
-            let gone: HashSet<String> = text
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .filter_map(|entry| entry.get("gone").and_then(Value::as_str).map(str::to_lowercase))
-                .collect();
-            // a pre-sent order let go (it bought nothing) whose record was written with it and not again before the restart:
-            // taken off now, as it was then
-            let keys: Vec<String> = self.recs.keys().cloned().collect();
-            for key in keys {
-                let Some(rec) = self.recs.get_mut(&key) else { continue };
-                let Some(Value::Array(list)) = rec.get_mut("orders") else { continue };
-                let before = list.len();
-                let let_go = |o: &Obj| o.t("presend") && o.f("filled") <= 0.0 && gone.contains(&o.s("hash").to_lowercase());
-                list.retain(|o| !o.as_object().is_some_and(let_go));
-                let dropped = before - list.len();
-                if dropped > 0 {
-                    let count = rec.i("presend_gone") + dropped as i64;
-                    rec.insert("presend_gone".into(), json!(count));
-                    let rec = rec.clone();
-                    self.store.put(&format!("{PREFIX}{key}"), &Value::Object(rec));
-                }
-            }
-            for line in text.lines() {
-                let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
-                let key = entry.s("key");
-                let Some(order) = entry.get("order").and_then(Value::as_object).cloned() else { continue };
-                let kept = self.recs.get(&key).cloned();
-                let mut rec = kept.clone().unwrap_or_else(|| {
-                    let mut r = entry.get("rec").and_then(Value::as_object).cloned().unwrap_or_default();
-                    r.insert("orders".into(), json!([]));
-                    r
-                });
-                let old = kept.is_none() && rec.i("start_ms") < self.now() - KEEP_DAYS * DAY_MS;
-                let hash = order.s("hash");
-                if key.is_empty()
-                    || hash.is_empty()
-                    || !rec.t("slug")
-                    || rec_orders(&rec).any(|o| o.s("hash") == hash)
-                    || old
-                    || gone.contains(&hash.to_lowercase())
-                {
-                    continue;
-                }
-                let mut order = order;
-                order.insert("state".into(), json!("unknown"));
-                order.insert("error".into(), json!("重启前发出的单，记录里还没有：按哈希核对"));
-                order.insert("next_ms".into(), json!(0));
-                if let Some(Value::Array(list)) = rec.get_mut("orders") {
-                    list.push(Value::Object(order));
-                } else {
-                    rec.insert("orders".into(), json!([Value::Object(order)]));
-                }
-                self.store.put(&format!("{PREFIX}{key}"), &Value::Object(rec.clone()));
-                self.recs.insert(key, rec);
-                crate::warn!("规则吃单：订单日志里有一张记录里没有的单（{}），按哈希核对", &hash[..hash.len().min(12)]);
-            }
-        }
-        let written = self.store.flush(10.0);
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut options = std::fs::OpenOptions::new();
-        options.append(true).create(true).mode(0o600);
-        if written && problem.is_none() {
-            // (append and truncate cannot be asked together: the file is emptied first)
-            let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
-        }
-        match options.open(&path) {
-            Ok(f) => {
-                // the file and its folder's entry on the disk now (once, at the start), its lines after each order
-                let _ = f.sync_all();
-                if let Some(dir) = std::path::Path::new(&path).parent().filter(|d| !d.as_os_str().is_empty()) {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
-                }
-                self.journal_sync = f.try_clone().ok().and_then(|copy| journal_syncer(copy, self.journal_syncs.clone()));
-                self.journal = Some(f);
-            }
-            Err(e) => crate::warn!("规则吃单：订单日志打不开（{}），发单前改为等数据库写完", e.kind()),
-        }
-        problem
     }
 
     /// An order of a record (by its hash), to change.

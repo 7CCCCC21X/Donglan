@@ -4,12 +4,14 @@ use super::*;
 use crate::clock::day_spans_text;
 use crate::predict::Gate;
 use crate::predict::{order_fill, outcome_for_side, parse_market};
-use crate::rules::{RULES, live_rule, open_cost, spent_on};
+use crate::rules::{RULES, live_rule, open_cost};
 use crate::util::{Res, bj, comma, fmt_amount, g, median, round_to};
 use crate::wallet::{build_order, limit_amounts, order_body, to_wei};
 
 pub const TEST_MAX_PRICE: &str = "0.02";
 pub const TEST_USD: f64 = 1.0;
+/// The most one order of a test may cost (the trial's purchase).
+pub const TEST_MOST_USD: f64 = super::trial::TRIAL_BUY_USD;
 pub const TEST_SECONDS: i64 = 600;
 /// an order test whose answer was lost: looked for by its hash this many times, this far apart
 pub const TEST_LOOKUPS: usize = 4;
@@ -790,6 +792,22 @@ pub async fn self_check(me: &Me) -> String {
                         (Probe::Unclear, text) => r.warn(text),
                     },
                 }
+                // (what the account has on the book now, beside what is on the records: another program's, or one gone missing)
+                match api.orders_list("OPEN").await {
+                    Ok(rows) => {
+                        let (all, unknown) = (rows.len(), me.borrow().not_ours(&rows).len());
+                        if unknown > 0 {
+                            r.warn(format!(
+                                "挂单：Predict 上这个账户有 {all} 张，其中 {unknown} 张不在这边的记录里（网页上或别的程序下的？这边不会动它们，它们会占着余额）"
+                            ));
+                        } else if all > 0 {
+                            r.ok(format!("挂单：Predict 上这个账户有 {all} 张，都在这边的记录里"));
+                        } else {
+                            r.ok("挂单：Predict 上这个账户现在没有挂单");
+                        }
+                    }
+                    Err(e) => r.warn(format!("挂单：没读到（{}）", clean(&e))),
+                }
             }
         }
     }
@@ -1023,7 +1041,7 @@ pub async fn self_check(me: &Me) -> String {
         let last = copies.last().and_then(|p| p.file_stem()).map(|n| n.to_string_lossy().chars().rev().take(5).collect::<Vec<_>>());
         r.ok(format!(
             "记录：数据库正常{}{}",
-            if t.journal.is_some() {
+            if t.journal.file.is_some() {
                 "，订单日志已打开"
             } else {
                 "（订单日志没打开：发单前改为等数据库写完，慢一点）"
@@ -1443,7 +1461,7 @@ async fn run_order_test(me: &Me) -> String {
             "at" => now, "slug" => slug.clone(), "market_id" => info.market_id.clone(), "price" => jf(pf), "shares" => jf(shares),
             "hash" => hash.clone(), "steps" => json!(lines.clone()),
         };
-        me.borrow_mut().store.put(&test_key, &Value::Object(record.clone()));
+        me.borrow_mut().keep_test(&test_key, &record);
         let began = mono();
         // (judged again right before its bytes leave, as a rule order is: the switch, the pause, the stop)
         let gate: Gate = {
@@ -1461,7 +1479,7 @@ async fn run_order_test(me: &Me) -> String {
             Err(e) if super::look::sent_or_not(&e) != super::look::Placed::Maybe => {
                 lines.push(format!("1/4 下单失败（{:.0} ms）：{}", (mono() - began) * 1000.0, clean(&e)));
                 record.insert("steps".into(), json!(lines.clone()));
-                me.borrow_mut().store.put(&test_key, &Value::Object(record));
+                me.borrow_mut().keep_test(&test_key, &record);
                 lines.push(format!(
                     "结论：❌ 这张测试单没下成：看上面 Predict 的说法{}",
                     if e.status() == 403 { "（403 = 这个区域不能交易）" } else { "" }
@@ -1496,7 +1514,7 @@ async fn run_order_test(me: &Me) -> String {
                     ));
                     record.insert("steps".into(), json!(lines.clone()));
                     record.insert("unknown".into(), json!(true));
-                    me.borrow_mut().store.put(&test_key, &Value::Object(record));
+                    me.borrow_mut().keep_test(&test_key, &record);
                     return lines.join("\n");
                 }
                 lines.push(format!("1/4 按哈希找到了：订单 #{found}（Predict 收下了，只是应答没送到）"));
@@ -1616,11 +1634,27 @@ async fn run_order_test(me: &Me) -> String {
         record.insert("removed".into(), json!(removed));
         record.insert("filled".into(), jf(filled_seen));
         record.insert("final_read".into(), json!(final_read));
-        me.borrow_mut().store.put(&test_key, &Value::Object(record));
+        me.borrow_mut().keep_test(&test_key, &record);
         return lines.join("\n");
     }
     let shown: Vec<String> = tried.into_iter().take(6).collect();
     format!("❌ 没找到能做挂单测试的市场（需要撮合已开启、最低卖价高于 1¢）：\n{}", shown.join("\n"))
+}
+
+/// What one of the operator's tests spent, from its record (by its key): an order test's fills at its price, a trial's at what
+/// they were executed at — at the most its order allowed where that was not read.
+pub fn test_spent(key: &str, found: &Value) -> f64 {
+    if key.starts_with("test:") {
+        return found.f("filled") * found.f("price");
+    }
+    let step_spent = |step: &Value| {
+        if let Some(exec) = step.obj("exec").filter(|e| e.f("value") > 0.0) {
+            return exec.f("value") + exec.f("fee_usdt");
+        }
+        let shares: f64 = step.arr("orders").iter().map(|o| o.f("filled")).sum();
+        shares * if step.sv("kind") == "buy" { step.f("cap") / 100.0 } else { super::trial::TRIAL_CENT }
+    };
+    found.arr("steps").iter().map(step_spent).sum()
 }
 
 /// What a save of the control page's settings came to.
@@ -1749,6 +1783,17 @@ impl Taker {
         )
     }
 
+    /// Those of the account's open orders (Predict's rows) that no record of this taker has: another program's, or placed on the
+    /// site.
+    pub fn not_ours<'a>(&self, rows: &'a [Obj]) -> Vec<&'a Obj> {
+        let mut known: HashSet<String> =
+            self.recs.open().iter().flat_map(|(_, r)| crate::rules::orders(r)).map(|o| o.s("hash").to_lowercase()).collect();
+        known.extend(self.store.items("test:").map(|(_, t)| t.s("hash").to_lowercase()));
+        let steps = self.store.items("trial:").flat_map(|(_, t)| t.arr("steps").iter());
+        known.extend(steps.flat_map(|s| s.arr("orders").iter()).map(|o| o.s("hash").to_lowercase()));
+        rows.iter().filter(|row| !known.contains(&crate::predict::order_hash_of(&Value::Object((*row).clone())).to_lowercase())).collect()
+    }
+
     /// Why the operator's order test may not go out now ("" when it may): the deploy's hard switch, the pause, the stop.
     pub fn test_gate(&self) -> String {
         self.test_gate_for("挂单测试", "/test")
@@ -1772,6 +1817,15 @@ impl Taker {
         let loss = self.loss_stop_why();
         if !loss.is_empty() {
             return format!("{loss}——{name}也是真实的单，也不做");
+        }
+        // (nor does a test pass the day's cap)
+        let (cap, spent) = (self.settings.max_day_usd, self.spent_today(self.now(), "on"));
+        if cap > 0.0 && spent + TEST_MOST_USD > cap + 0.005 {
+            return format!(
+                "今天已花 ${}，再加{name}会超过每天上限 ${}（RULE_MAX_DAY_USD）",
+                comma(spent, 2),
+                g(cap)
+            );
         }
         String::new()
     }
@@ -1930,9 +1984,9 @@ impl Taker {
                 Value::Null
             },
             "lead_minutes": s.lead_minutes, "plan": self.first_plan(now),
-            "today": {"spent": jf(round_to(spent_on(self.recent_refs(), &day_of(now), &s.mode), 2)), "pnl": jf(round_to(self.today_pnl(), 4)),
+            "today": {"spent": jf(round_to(self.spent_today(now, &s.mode), 2)), "pnl": jf(round_to(self.today_pnl(), 4)),
                       "max_day_usd": jf(s.max_day_usd), "loss_cap": jf(self.loss_cap), "loss_floor": floor.map(jf),
-                      "open_cost": jf(round_to(open_cost(&self.recs), 2))},
+                      "open_cost": jf(round_to(open_cost(self.recs.open().into_iter().map(|(_, r)| r)), 2))},
             "rules": rules, "speed": self.speed_30d(now).map(Value::Object).unwrap_or(Value::Null),
             "net": {"region": self.region, "host": host, "edge": net.edge, "connect_ms": mid(&mut connect),
                     "read_ms": mid(&mut reads), "read_best_ms": read_best, "write_ms": mid(&mut writes), "write_best_ms": write_best},

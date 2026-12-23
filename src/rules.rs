@@ -9,7 +9,7 @@
 use crate::cards::{WindowCard, card};
 use crate::clock::{et_parts, market_shuts};
 use crate::config::RuleSettings;
-use crate::util::{DAY_MS, DUST, Obj, Py, bj, bj_clock, day_of, g, jf, jopt_f, jopt_i, median, round_to};
+use crate::util::{DAY_MS, DUST, Obj, Py, bj, bj_clock, g, jf, jopt_f, jopt_i, median, round_to};
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -843,18 +843,16 @@ pub fn claims(rec: &Obj) -> f64 {
 /// What the orders placed on a Beijing day cost in USDT, the mode's own records: the fills at their price, and the whole of an
 /// order whose word is not final at its limit (RULE_MAX_DAY_USD).
 pub fn spent_on<'a>(recs: impl IntoIterator<Item = &'a Obj>, day: &str, mode: &str) -> f64 {
+    let day = crate::util::day_span(day);
     let mut total = 0.0;
     for rec in recs {
         if rec.sv("mode") != mode {
             continue;
         }
         for o in orders(rec) {
-            // (an order over that bought nothing — most pre-sent ones — spent nothing: passed over before its day is worked out)
+            // (an order over that bought nothing — most pre-sent ones — spent nothing)
             let over = is_final(o.state());
-            if over && o.f("filled") <= 0.0 {
-                continue;
-            }
-            if day_of(o.i("at")) != day {
+            if (over && o.f("filled") <= 0.0) || !day.contains(&o.i("at")) {
                 continue;
             }
             if over {
@@ -873,9 +871,9 @@ pub fn day_pnl(recs: &Recs, day: &str) -> f64 {
 }
 
 /// The real records' money not yet settled: fills unsettled at their cost, orders not final at their limit.
-pub fn open_cost(recs: &Recs) -> f64 {
+pub fn open_cost<'a>(recs: impl IntoIterator<Item = &'a Obj>) -> f64 {
     let mut total = 0.0;
-    for rec in recs.values() {
+    for rec in recs {
         if rec.s("mode") != "on" || !rec.none("pnl") {
             continue;
         }

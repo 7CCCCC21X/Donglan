@@ -1223,7 +1223,7 @@ async fn run_trial(me: &Me, buy: bool) -> String {
         steps.push(Value::Object(step));
         // (what is found so far is on the disk before the next step: a stop in between loses none of it)
         found.insert("steps".into(), json!(steps));
-        me.borrow_mut().store.put(&key, &Value::Object(found.clone()));
+        me.borrow_mut().keep_test(&key, &found);
         if k + 1 == plan.len() {
             break; // (nothing is left to do: nothing to stop)
         }
@@ -1257,6 +1257,6 @@ async fn run_trial(me: &Me, buy: bool) -> String {
     found.insert("stopped".into(), json!(stopped));
     let lines = trial_report(&Value::Object(found.clone()));
     found.insert("lines".into(), json!(lines));
-    me.borrow_mut().store.put(&key, &Value::Object(found));
+    me.borrow_mut().keep_test(&key, &found);
     lines.join("\n")
 }

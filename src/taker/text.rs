@@ -3,7 +3,7 @@ use super::*;
 use crate::clock::day_spans_text;
 use crate::rules::{
     RACES_SHOWN, RULES, avg_price, cost, course_part, course_speed, course_stats, filled, lead_note, market_name, open_cost,
-    race_summary, race_text, races, spent_on, watch_stats,
+    race_summary, race_text, races, watch_stats,
 };
 use crate::util::{DUST, bj, comma, g, median};
 
@@ -305,7 +305,7 @@ impl Taker {
         };
         let bnb = self.bnb.map(|b| format!("｜BNB {:.4}", from_wei(b))).unwrap_or_default();
         let maker = &wallet.maker;
-        let open = open_cost(&self.recs);
+        let open = open_cost(self.recs.open().into_iter().map(|(_, r)| r));
         format!(
             "账户：{} {}…{}｜{bal}{bnb}｜{}{}{}",
             wallet.kind(),
@@ -367,7 +367,7 @@ impl Taker {
             head += &format!(
                 "｜每天最多花 ${}（今天已花 ${}）",
                 g(s.max_day_usd),
-                comma(spent_on(recs.values(), &today, &s.mode), 2)
+                comma(self.spent_today(now, &s.mode), 2)
             );
         }
         if let Some(floor) = self.loss_floor() {
@@ -748,7 +748,7 @@ impl Taker {
             "blocked": if self.settings.mode == "on" { self.least_block() } else { String::new() }, "ready": self.ready(),
             "region": self.region, "usdt": self.usd(None).map(jf), "stream_connected": self.stream.connected(), "fast": self.fast,
             // (the day's orders are among the recent records alone; the day's P&L as the loss stop holds it)
-            "records": self.recs.len(), "today_spent": jf(spent_on(self.recent_refs(), &day_of(now), &self.settings.mode)),
+            "records": self.recs.len(), "today_spent": jf(self.spent_today(now, &self.settings.mode)),
             "today_pnl": jf(self.today_pnl()),
             "speed_30d": self.speed_30d(now).map(Value::Object).unwrap_or(Value::Null),
             "loop_lag_ms": median(&mut lags).map(jf),
