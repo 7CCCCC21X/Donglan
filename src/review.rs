@@ -181,6 +181,23 @@ fn word<'a>(o: &'a Obj, key: &str) -> Cow<'a, str> {
     }
 }
 
+/// An order's filled shares as the export writes them: the figure kept — and one kept a digit off its decimals as those
+/// decimals (58.99999999999999 for 59, 40.699999999999996 for 40.7: what the floats made of Predict's figure before
+/// 2026-12-24, predict::order_fill; the record itself is left as it is). Only a figure the floats' own error could have
+/// moved (theirs is two parts in 10^16 at the most: twice that is allowed) from one of six decimal places at the most, and
+/// under a hundred thousand shares, where a float still tells such a figure from its neighbours: any other is written as
+/// it stands.
+fn filled_word(o: &Obj) -> Cow<'_, str> {
+    let x = o.f("filled");
+    if x.is_finite() && x.abs() < 1e5 {
+        let near = (x * 1e6).round() / 1e6;
+        if near != x && (near - x).abs() <= 4.0 * f64::EPSILON * x.abs() {
+            return Cow::Owned(py_str(&jf(near)));
+        }
+    }
+    word(o, "filled")
+}
+
 /// util::g() of ``x`` rounded to four places: under a hundred — six figures at the most — the rounding alone writes it.
 fn four_places(x: f64) -> String {
     if x.abs() >= 99.9999 || !x.is_finite() {
@@ -280,7 +297,7 @@ pub fn csv_of(recs: &Recs, columns: usize) -> String {
                 word(o, "state"),
                 word(o, "limit"),
                 word(o, "shares"),
-                if o.t("filled") { word(o, "filled") } else { "0".into() },
+                if o.t("filled") { filled_word(o) } else { "0".into() },
                 word(o, "avg"),
                 if o.none("fee_bps") { blank.clone() } else { py_str(&o["fee_bps"]).into() },
                 if o.t("live") { "是".into() } else { blank.clone() },
@@ -447,5 +464,58 @@ mod tests {
         assert_eq!(of("0xbookless"), (String::new(), String::new()), "{csv}");
         // (the columns the Python version writes too: as they were, the new one after them all)
         assert_eq!(csv_of(&recs, CSV_SHARED).split("\r\n").next().unwrap().split(',').count(), CSV_SHARED);
+    }
+
+    /// Records kept before 2026-12-24 hold fills a digit off Predict's figure (the floats that worked them out): the export
+    /// writes the figure meant, the record untouched — and any other figure as it stands.
+    #[test]
+    fn the_csv_writes_a_fill_kept_a_digit_off_as_the_figure_it_was() {
+        let cases: [(&str, f64, f64, &str); 17] = [
+            ("0xa", 59.0, 58.99999999999999, "59.0"),
+            ("0xb", 118.0, 117.99999999999999, "118.0"),
+            ("0xc", 110.0, 109.99999999999999, "110.0"),
+            ("0xd", 150.0, 40.699999999999996, "40.7"),
+            ("0xe", 500.0, 15.100000000000001, "15.1"),
+            ("0xf", 150.0, 55.819300000000005, "55.8193"),
+            ("0x10", 391.412, 391.4119999999999, "391.412"),
+            // (three of the float's last steps off: within what the floats' sums could do)
+            ("0x16", 59.0, 58.99999999999998, "59.0"),
+            // figures as they are: whole, short, of more places than six, further off than the floats put one (by much, by
+            // a hair), a fee's six places, one too large for a float to tell six places from seven
+            ("0x11", 20.0, 20.0, "20.0"),
+            ("0x12", 300.0, 264.661, "264.661"),
+            ("0x13", 50.0, 12.345678901234, "12.345678901234"),
+            ("0x14", 59.0, 58.9999999999, "58.9999999999"),
+            ("0x15", 59.0, 58.99999999999993, "58.99999999999993"),
+            ("0x17", 1.0, 0.649664, "0.649664"),
+            ("0x18", 2e9, 1000000000.1234567, "1000000000.1234567"),
+            ("0x19", 2e5, 99999.1234567, "99999.1234567"),
+            // (two parts in 10^16 from a figure of nine places: of six it is none)
+            ("0x1a", 2e5, 99999.12345678905, "99999.12345678905"),
+        ];
+        let list: Vec<Value> = cases
+            .iter()
+            .map(|(hash, shares, filled, _)| {
+                json!({"hash": hash, "state": "final", "shares": shares, "filled": filled, "limit": 0.6, "avg": 0.5, "fee_bps": 200})
+            })
+            .collect();
+        let rec: Obj = serde_json::from_value(
+            json!({"slug": "w", "rule": "gold_shut", "mode": "on", "side": "up", "start_ms": 1_763_500_000_000i64, "orders": list}),
+        )
+        .unwrap();
+        let mut recs = Recs::new();
+        recs.insert("w".into(), rec);
+        let csv = records_csv(&recs);
+        let heads: Vec<&str> = csv.split("\r\n").next().unwrap().split(',').collect();
+        assert_eq!(heads[9], "成交", "{heads:?}");
+        for (hash, _, filled, want) in cases {
+            let line = csv.split("\r\n").find(|l| l.split(',').nth(5) == Some(hash)).unwrap();
+            assert_eq!(line.split(',').nth(9), Some(want), "{filled}: {line}");
+        }
+        // the record as it was
+        assert_eq!(orders(&recs["w"]).next().unwrap().f("filled"), 58.99999999999999);
+        // nothing filled, or no figure: as before
+        let o: Obj = serde_json::from_value(json!({"filled": 0.0})).unwrap();
+        assert_eq!(filled_word(&o), "");
     }
 }

@@ -6853,6 +6853,172 @@ fn a_restart_takes_off_a_let_go_pre_sent_order_its_record_still_holds() {
     });
 }
 
+/// The sandbox trial of 12-24: the service killed in a race's pre-send seconds and begun again. Its window's shares were
+/// all on the pre-sent orders found in the record, so each look of it ended there, before its market was found: its book
+/// not followed nor recorded and the offer on it never seen until those orders' shares came free ten seconds on — the replay
+/// had the offer two seconds late, and our order before it.
+#[test]
+fn a_window_begun_again_with_its_shares_on_their_way_finds_its_market_all_the_same() {
+    run(async {
+        let (dir, path) = store_at("restart-held");
+        let api = FakePredict::new();
+        let lead = [("RULE_LEAD_MINUTES", "300"), ("RULE_PRESEND_MS", "50")];
+        let slug = slug_of(start());
+        let r = rig_with(moment() + 2_000, Store::open(&path).unwrap(), api.clone(), &lead);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            let w = t.track.get(&slug).unwrap();
+            w.borrow_mut().open_ms = t.now();
+        }
+        let r = presend_quiet(with_feed(r)).await;
+        for _ in 0..7 {
+            presend_turn(&r).await;
+            r.advance(50);
+        }
+        // the window's 50 shares all on pre-sent orders on their way when the process ends
+        let held = "这一场的 50 份都在预发单上，等它们的结果（没碰到卖单的被 Predict 撤掉，份数空出来再发）";
+        assert_eq!(rec_orders(&r), vec![(true, "open".to_string(), 10.0); 5]);
+        assert_eq!(r.word(), held);
+        let file = dir.join("books").join(format!("{slug}.jsonl"));
+        let lines = |rig: &Rig| {
+            assert!(rig.me.borrow().recorder.clone().expect("books recorded beside the state").flush(5.0));
+            let all = crate::replay::read(&file);
+            let count = |e: &str| all.iter().filter(|l| l["e"] == e).count();
+            (count("window"), count("book"))
+        };
+        let before = lines(&r);
+        assert_eq!(before.0, 1, "the window named to the recording when its market was found");
+        assert!(r.me.borrow().store.flush(10.0));
+        drop(r);
+        // begun again half a second on: the record back, its orders' fates not known, the window's market not found yet
+        let asked = api.calls.borrow().len();
+        let again = with_feed(rig_with(moment() + 2_500, Store::open(&path).unwrap(), api.clone(), &lead));
+        {
+            let mut t = again.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+            t.planned_ms = now;
+            assert!(t.track.get(&slug).expect("followed").borrow().market.is_none());
+            assert!(t.by_market.is_empty());
+        }
+        assert_eq!(rec_orders(&again), vec![(true, "open".to_string(), 10.0); 5]);
+        flow::turn(&again.me).await;
+        let again = presend_quiet(again).await;
+        let category = format!("GET /categories/{slug}");
+        let reads = |api: &FakePredict| api.calls.borrow()[asked..].iter().filter(|c| **c == category).count();
+        {
+            let t = again.me.borrow();
+            let w = t.track.get(&slug).unwrap().borrow();
+            // found, followed and named to the recording — and nothing bought on that look, as its word says
+            assert!(w.market.is_some(), "{}", w.word);
+            assert_eq!(w.word, held);
+            assert_eq!(t.by_market.get(MID), Some(&slug));
+            assert!(again.stream.wanted.borrow().contains(MID));
+        }
+        assert_eq!((reads(&api), again.created().len()), (1, 5));
+        // (…its book read once beside the pushes, as any window's just found: recorded too)
+        let found = lines(&again);
+        assert_eq!((found.0, found.1 >= before.1), (before.0 + 1, true));
+        // the offer comes onto the book: seen on its first push — on the record, and the pre-sending ended — and recorded
+        again.advance(400);
+        again.push(MID, book(&[("0.55", "30")], &[("0.40", "5")]));
+        again.sends().await;
+        {
+            let t = again.me.borrow();
+            let mut w = t.track.get(&slug).unwrap().borrow_mut();
+            assert!(w.offer && w.presend_over, "{}", w.word);
+            assert_eq!(w.watch().i("offer_ms"), t.now());
+            assert_eq!(w.word, held);
+        }
+        assert_eq!(again.created().len(), 5, "its shares still on the pre-sent orders: no order of its own");
+        assert_eq!(lines(&again), (found.0, found.1 + 1));
+        // their shares come free — no word of an order comes to a process begun after it went out: each is read ten seconds
+        // after it left —: the offer is ordered at once, with no read of the market first
+        *again.api.feed.borrow_mut() = None;
+        again.clock.set(again.order(4).i("at") + taker::PRESEND_READ_MS);
+        orders::follow(&again.me).await;
+        assert!(rec_orders(&again).is_empty(), "nothing bought by the five: dropped");
+        flow::turn(&again.me).await;
+        again.sends().await;
+        assert_eq!(rec_orders(&again), vec![(false, "open".to_string(), 50.0)], "{}", again.word());
+        assert_eq!((again.created().len(), reads(&api)), (6, 1));
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+/// …only a window that will buy again, and only while orders are made: one bought whole reads nothing (as before), nor one
+/// whose orders are on their way while the taker is paused, nor a US stock window (bought once at its second).
+#[test]
+fn a_window_begun_again_that_buys_nothing_more_reads_nothing() {
+    run(async {
+        let order = |state: &str, shares: f64, filled: f64, at: i64| {
+            json!({"hash": format!("0x{:064x}", 7), "id": "o7", "state": state, "shares": shares, "limit": 0.58, "filled": filled,
+                "avg": 0.55, "fee_bps": 200, "at": at, "expires": at / 1000 + 600, "next_ms": at + 3_600_000})
+        };
+        // (the window as a process just begun has it: its market not found — off the index, a look of it due)
+        let forget = |r: &Rig, slug: &str| {
+            let mut t = r.me.borrow_mut();
+            t.by_market.clear();
+            let w = t.track.get(slug).cloned().expect("followed");
+            let mut b = w.borrow_mut();
+            (b.market, b.probe_ms, b.look_ms) = (None, 0, 0);
+        };
+        let found = |r: &Rig, slug: &str| r.me.borrow().track.get(slug).is_some_and(|w| w.borrow().market.is_some());
+        let word = |r: &Rig, slug: &str| r.me.borrow().track.get(slug).map(|w| w.borrow().word.clone()).unwrap_or_default();
+        let reads = |r: &Rig, slug: &str| r.api.calls.borrow().iter().filter(|c| **c == format!("GET /categories/{slug}")).count();
+        let gold = slug_of(start());
+        let record = |r: &Rig, o: Value| {
+            let mut t = r.me.borrow_mut();
+            let at = t.now();
+            let rec = json!({"slug": gold, "rule": "gold_shut", "card": "XAU-15M", "side": "up", "mode": "on", "name": "黄金 15分涨跌",
+                "start_ms": start(), "end_ms": start() + 900_000, "market_id": MID, "index_set": 1, "cents": 58, "day": day_of(at),
+                "orders": [o]});
+            t.recs.insert(gold.clone(), rec.as_object().cloned().unwrap());
+        };
+        // bought whole: nothing more to buy, nothing read
+        let r = at_the_moment(2_000, &[]).await;
+        let at = r.clock.get();
+        record(&r, order("final", 50.0, 50.0, at));
+        forget(&r, &gold);
+        let before = reads(&r, &gold);
+        flow::turn(&r.me).await;
+        assert_eq!((found(&r, &gold), word(&r, &gold), reads(&r, &gold) - before), (false, "这一场已买满 50 份".to_string(), 0));
+        // its shares on an order on its way, the taker paused: nothing is ordered anyway, nothing read
+        let waiting = "这一场的 50 份已全部下单，等结果（撤回的部分 60 秒后确认没有晚到的成交才算空出来）";
+        record(&r, order("open", 50.0, 0.0, at));
+        r.me.borrow_mut().paused = "测试".into();
+        forget(&r, &gold);
+        flow::turn(&r.me).await;
+        assert_eq!((found(&r, &gold), word(&r, &gold), reads(&r, &gold) - before), (false, waiting.to_string(), 0));
+        // …resumed: found on the next look, the order still on its way and nothing bought
+        r.me.borrow_mut().paused.clear();
+        flow::turn(&r.me).await;
+        assert_eq!((found(&r, &gold), word(&r, &gold), reads(&r, &gold) - before), (true, waiting.to_string(), 1));
+        assert!(r.created().is_empty());
+        // a US stock window, its 25 shares on an order on its way: left as it was
+        let t0 = start();
+        let (feed, _asked) = stock_feed(t0, 100.1, 100.12);
+        let r = stock_rig(t0, feed, &[("RULE_STOCK", "on")]).await;
+        let avgo = avgo_slug(t0);
+        assert!(found(&r, &avgo), "{}", word(&r, &avgo));
+        {
+            let mut t = r.me.borrow_mut();
+            let at = t.now();
+            let rec = json!({"slug": avgo, "rule": "stock_avgo", "side": "up", "mode": "on", "start_ms": t0, "end_ms": t0 + 900_000,
+                "market_id": STOCK_MID, "index_set": 1, "day": day_of(at), "orders": [order("open", 25.0, 0.0, at)]});
+            t.recs.insert(avgo.clone(), rec.as_object().cloned().unwrap());
+            assert!(t.block(0.0, None).is_empty(), "orders are made: {}", t.block(0.0, None));
+        }
+        forget(&r, &avgo);
+        let before = reads(&r, &avgo);
+        let w = stock_win(&r);
+        taker::look::look(&r.me, &avgo, &w).await.unwrap();
+        let waiting = "这一场的 25 份已全部下单，等结果（撤回的部分 60 秒后确认没有晚到的成交才算空出来）";
+        assert_eq!((found(&r, &avgo), word(&r, &avgo), reads(&r, &avgo) - before), (false, waiting.to_string(), 0));
+    });
+}
+
 #[test]
 fn a_pre_sent_order_on_its_way_counts_against_the_balance() {
     run(async {

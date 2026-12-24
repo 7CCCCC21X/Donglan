@@ -10,7 +10,7 @@
 //! Predict's 240): a read waits for its token, an order or a cancel may borrow a burst ahead of the reads. A 429 pauses every
 //! request on the client for its retry-after (20 s without one). Orders and cancels have slots of their own, never queued
 //! behind a read.
-use crate::rules::Level;
+use crate::rules::{Level, dec_f64, f64_dec};
 use crate::util::{Obj, Py, RemoteError, Res, as_f64, brief_error, clean_error, http_error_text, mono, py_str, truthy};
 use crate::wallet::{Protocol, Wallet, keccak};
 use base64::Engine;
@@ -1672,13 +1672,30 @@ fn big_int(v: Option<&Value>) -> Option<i128> {
     }
 }
 
-/// (shares filled, status) of an order record: amountFilled / amount of the shares ordered, the status upper-cased.
+/// ``ordered × got / amount`` of two wei counts, worked out in decimals: the float nearest to that figure. None where the
+/// decimals cannot hold the counts (past 96 bits): the floats' own answer stands then.
+fn part_of(ordered: f64, got: i128, amount: i128) -> Option<f64> {
+    let count = |n: i128| Decimal::try_from_i128_with_scale(n, 0).ok();
+    let (o, g, a) = (f64_dec(ordered), count(got)?, count(amount)?);
+    let part = o.checked_mul(g).and_then(|x| x.checked_div(a)).or_else(|| g.checked_div(a).and_then(|x| x.checked_mul(o)))?;
+    Some(dec_f64(part))
+}
+
+/// (shares filled, status) of an order record: amountFilled / amount of the shares ordered, the status upper-cased. The
+/// shares are Predict's figure to the last digit: an order filled whole has the shares ordered, and a part of one is worked
+/// out in decimals — in floats 59 × 59e18 / 59e18 is 58.99999999999999 (one whole fill in twenty-five, a part in three,
+/// came out a digit off like that, and the export showed it).
 pub fn order_fill(row: &Obj, ordered_shares: f64) -> (f64, String) {
     let status = row.s("status").to_uppercase();
     let got_value = if row.t("amountFilled") { row.get("amountFilled") } else { row.get("filled") };
-    let (amount, mut got) = match (big_int(row.get("amount")), big_int(got_value)) {
-        (Some(a), Some(g)) => (a as f64, g as f64),
-        _ => {
+    // (wei counts as Predict writes them: whole numbers, kept as they are for the decimals below)
+    let counts = match (big_int(row.get("amount")), big_int(got_value)) {
+        (Some(a), Some(g)) => Some((a, g)),
+        _ => None,
+    };
+    let (amount, mut got) = match counts {
+        Some((a, g)) => (a as f64, g as f64),
+        None => {
             // int(float(...)) of what does not read as an integer — never "NaN" or "inf" (a NaN fill read as the whole order)
             let f = |v: Option<&Value>| -> Option<f64> {
                 match v {
@@ -1703,7 +1720,20 @@ pub fn order_fill(row: &Obj, ordered_shares: f64) -> (f64, String) {
     if got <= 0.0 && FILLED_STATUSES.contains(&status.as_str()) {
         got = amount;
     }
-    (ordered_shares.min(ordered_shares * got / amount), status)
+    let floats = ordered_shares.min(ordered_shares * got / amount);
+    if !(ordered_shares > 0.0 && got > 0.0) {
+        return (floats, status); // (nothing filled — most of the records read by far —: no decimals worked for it)
+    }
+    if got >= amount {
+        return (ordered_shares, status);
+    }
+    // (a part of the order, in decimals — taken only where it is the floats' answer but for its last digits: anything else
+    // would be the decimals gone wrong, not a better figure)
+    let exact = counts
+        .and_then(|(a, g)| part_of(ordered_shares, g, a))
+        .filter(|x| (x - floats).abs() <= floats.abs() * 1e-12)
+        .map(|x| x.min(ordered_shares));
+    (exact.unwrap_or(floats), status)
 }
 
 pub fn order_final(row: &Obj, ordered_shares: f64) -> bool {
@@ -2082,5 +2112,84 @@ mod tests {
         assert_eq!(answer_shape(&json!({"success": true, "data": {"b": 1, "a": 2}})), "data,success,data{a,b}");
         let jwt = format!("x.{}.y", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":1790000000}"#));
         assert_eq!(jwt_expiry(&jwt), 1_790_000_000);
+    }
+
+    /// The sandbox trial of 12-24: an order of 59 shares, filled whole, was kept — and exported — as 58.99999999999999 (59 ×
+    /// 59e18 / 59e18 in floats). A fill is Predict's own figure to the last digit, filled whole or in part.
+    #[test]
+    fn an_order_s_fill_is_predict_s_figure_to_the_last_digit() {
+        // (shares written in decimals → their wei count, as Predict writes it: no float on the way)
+        let wei = |shares: &str| (Decimal::from_str(shares).unwrap() * Decimal::from(10u64.pow(18))).normalize().to_string();
+        let row = |status: &str, amount: &str, got: &str| -> Obj {
+            serde_json::from_value(json!({"status": status, "amount": amount, "amountFilled": got})).unwrap()
+        };
+        // the floats' own answers, to see the fault is the one met: a hair under for a whole fill, a digit off for a part
+        assert_eq!(59.0_f64 * 59e18 / 59e18, 58.99999999999999);
+        assert_eq!(102.0_f64 * 29.5e18 / 102e18, 29.499999999999996);
+        // filled whole: the shares ordered
+        for shares in ["59", "102", "110", "150", "40.7", "264.661", "1309"] {
+            let ordered: f64 = shares.parse().unwrap();
+            for status in ["FILLED", "OPEN", "CANCELLED"] {
+                let r = row(status, &wei(shares), &wei(shares));
+                assert_eq!(order_fill(&r, ordered).0, ordered, "{shares} whole, {status}");
+            }
+            assert!(order_final(&row("SOMETHING", &wei(shares), &wei(shares)), ordered), "{shares} whole is final");
+            // …named filled with no count of it: whole too
+            assert_eq!(order_fill(&row("FILLED", &wei(shares), "0"), ordered).0, ordered, "{shares} named filled");
+            // …and more than whole (never seen): the shares ordered, not more
+            assert_eq!(order_fill(&row("OPEN", &wei(shares), &wei("2000")), ordered).0, ordered, "{shares} over");
+        }
+        // …whole in counts that are no whole numbers as written (read as floats): the shares ordered all the same
+        let r = row("OPEN", "5.9e19", "5.9e19");
+        assert_eq!(order_fill(&r, 59.0).0, 59.0);
+        // filled in part: the part, as its decimals read
+        for (ordered, part) in [
+            ("102", "29.5"),
+            ("1309", "738.7585"),
+            ("745.125", "579.133"),
+            ("859.97", "597.9335"),
+            ("1018", "855.09"),
+            ("867.341", "246.842"),
+            ("521.16", "88"),
+            ("39.2", "5.82"),
+            ("300", "264.661"),
+            ("150", "129.076"),
+            ("60", "9.8193"),
+        ] {
+            let got = order_fill(&row("OPEN", &wei(ordered), &wei(part)), ordered.parse().unwrap()).0;
+            assert_eq!(got, part.parse::<f64>().unwrap(), "{part} of {ordered}");
+        }
+        // …every count of a sweep of them: 1 to 1500 shares ordered, a part in thousandths
+        let mut seed = 20261224_u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut off = 0;
+        for _ in 0..4000 {
+            let ordered = 1 + next(1500);
+            let thousandths = 1 + next(ordered * 1000 - 1);
+            let (text, part) = (ordered.to_string(), format!("{}.{:03}", thousandths / 1000, thousandths % 1000));
+            let want: f64 = part.parse().unwrap();
+            let got = order_fill(&row("OPEN", &wei(&text), &wei(&part)), ordered as f64).0;
+            assert_eq!(got, want, "{part} of {text}");
+            assert!(got < ordered as f64);
+            off += usize::from(ordered as f64 * (thousandths as f64 * 1e15) / (ordered as f64 * 1e18) != want);
+        }
+        assert!(off > 400, "the floats alone had {off} of 4000 a digit off"); // (what the sweep is there to catch)
+        // counts in another unit than wei: the same part of the shares ordered (the nearest float to 10 / 3)
+        assert_eq!(order_fill(&row("OPEN", "50", "10"), 50.0).0, 10.0);
+        assert_eq!(order_fill(&row("OPEN", "3", "1"), 10.0).0, 10.0 / 3.0);
+        // nothing filled, or nothing ordered: nothing
+        assert_eq!(order_fill(&row("OPEN", &wei("59"), "0"), 59.0).0, 0.0);
+        assert_eq!(order_fill(&row("OPEN", &wei("59"), &wei("59")), 0.0).0, 0.0);
+        // counts the decimals hold, their product with the shares ordered past them: the part of the count first, the same
+        // figure (the floats' own: 551.3827504372682)
+        let (amount, got) = ("23464247268000000000000000000", "22040513110000000000000000000");
+        assert_eq!(order_fill(&row("OPEN", amount, got), 587.0).0, 551.3827504372683);
+        assert_ne!(587.0_f64 * 2.204051311e28 / 2.3464247268e28, 551.3827504372683);
+        // counts past what the decimals hold (96 bits): the floats' answer, as before
+        let (amount, got) = ("1000000000000000000000000000000", "250000000000000000000000000000");
+        assert_eq!(order_fill(&row("OPEN", amount, got), 100.0).0, 100.0_f64 * 2.5e29 / 1e30);
     }
 }

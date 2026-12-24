@@ -443,7 +443,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
     let saver = WatchSave { me, slug, w, due: std::cell::Cell::new(false) };
     let watch_due = &saver.due;
     // -- the window's phase, whether it is due --
-    let (rule, course, early, cents, settings, api) = {
+    let (rule, course, early, cents, settings, api, waiting) = {
         let mut held_t = me.borrow_mut();
         let t = &mut *held_t;
         let now = t.now();
@@ -501,7 +501,17 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             cents = cents.min(t.settings.price_at(rule.key, b.start));
         }
         let done = t.finished(slug, rule, course);
-        if !done.is_empty() {
+        // (nothing more bought now, its market not found yet, and orders of its on their way whose shares may come free — the
+        // service began again in the seconds of its race —: the market is found below all the same, as it was before the
+        // stop. Its book is followed and recorded from there on, the offers on it are seen, and the shares that come free
+        // are ordered without that read first; nothing is bought on this look. Not a US stock window's, bought once at its
+        // second; not while nothing is ordered anyway)
+        let find = !done.is_empty()
+            && b.market.is_none()
+            && !rule.stock()
+            && t.record(slug, None).is_some_and(crate::rules::in_flight)
+            && (t.mode_of(rule) != "on" || t.block(0.0, None).is_empty());
+        if !done.is_empty() && !find {
             if rule.opening() && course {
                 // (bought, or recorded once: what the book has for it is looked at to the end of its minute all the same)
                 if let Some((bids, asks)) = b.mid().and_then(|mid| t.stream.book(&mid)) {
@@ -544,7 +554,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             b.probe_ms = now;
             t.reads += 1;
         }
-        (rule, course, early, cents, t.settings.clone(), t.api.clone())
+        (rule, course, early, cents, t.settings.clone(), t.api.clone(), if find { done } else { String::new() })
     };
     // -- the market, as Predict lists it --
     if w.borrow().market.is_none() {
@@ -593,6 +603,12 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         let ids: std::collections::BTreeSet<String> = t.by_market.keys().cloned().collect();
         t.stream.want(&ids); // subscribed now, not at the tick's end
+    }
+    if !waiting.is_empty() {
+        // (its market found, for the looks to come: the one its book's first push sets off, the one a fate that frees its
+        // shares asks for — this one bought nothing, as it said)
+        w.borrow_mut().word = waiting;
+        return Ok(());
     }
     // -- a follow rule's side for this look: Binance's premium's, RULE_OIL_SHUT_FROM_S before the start on and in the course
     // (its market found and its book subscribed long before) --
