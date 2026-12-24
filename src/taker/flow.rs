@@ -852,7 +852,9 @@ impl Taker {
         };
         if now < w.look_ms {
             self.stream.changed.borrow_mut().remove(&mid);
+            // (the looks a push of Binance's or a pre-sent order's fate asked for, not run: the next one is not theirs)
             w.indexed = 0;
+            w.freed = 0;
             return false;
         }
         if self.stream.changed.borrow().contains(&mid) {
@@ -1559,7 +1561,9 @@ pub async fn turn(me: &Me) {
         if t.settings.mode == "off" || t.cooling() > 0.0 {
             t.stream.changed.borrow_mut().clear();
             for w in t.track.values() {
-                w.borrow_mut().indexed = 0;
+                let mut b = w.borrow_mut();
+                b.indexed = 0;
+                b.freed = 0;
             }
         }
         let mut order: Vec<(String, W)> = vec![];

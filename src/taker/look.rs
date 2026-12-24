@@ -476,7 +476,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         // (set off by a pre-sent order's fate that left shares free — presend::drop_presend —: an order of this look's waited
         // for that word since its book came)
         let freed = std::mem::take(&mut b.freed);
-        b.freed_wall = if (0..2_000).contains(&(b.look_wall - freed)) { freed } else { 0 };
+        b.freed_wall = if (0..FREED_FRESH_MS).contains(&(b.look_wall - freed)) { freed } else { 0 };
         // (an index push's look: in the course, and a follow or momentum rule's before its start — the index decides there too)
         let by_index = course || rule.follow || rule.momentum || rule.opening();
         b.index_wall = if by_index && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };

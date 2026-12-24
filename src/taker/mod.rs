@@ -228,6 +228,10 @@ pub const PRESEND_FLIGHT_MS: i64 = 280;
 /// ends before it began, is no measure of Predict (two clocks that do not go together) and counts for nothing.
 pub const PRESEND_SLOW_MS: i64 = 2 * PRESEND_FLIGHT_MS;
 pub const PRESEND_TOLD_MOST_MS: i64 = 60_000;
+/// How old the moment a pre-sent order's fate left shares free may be for a look to go by it (ms): past that the look was
+/// not set off by it — and a word's arrival further back than that, or ahead of the clock, is not taken for the moment at
+/// all (the taker's own clock then: Win.freed).
+pub const FREED_FRESH_MS: i64 = 2_000;
 /// A pre-sent order's expiry from its signing (s): it is matched or cancelled within its speed bump, never rests — an order
 /// lost to sight is given up GIVE_UP_MS after it, not hours on at the window's start (Predict's least: PREDICT_EXPIRY_MIN_S)
 pub const PRESEND_EXPIRY_S: i64 = 300;
@@ -368,8 +372,10 @@ pub struct Win {
     /// shortest first (their count, median and longest on the record: presend_told)
     pub presend_told: Option<(i64, i64)>,
     pub presend_tolds: Vec<i64>,
-    /// when a pre-sent order's fate left shares of the window free with an offer in its last sight (the wall's ms; 0: none
-    /// since its last look), and the one the look under way was set off by: its order waited for that word, not for the taker
+    /// when a pre-sent order's fate left shares of the window free with an offer in its last sight (the wall's ms — the word's
+    /// arrival, not the taker's getting round to it: what lies between is the taker's own time; 0: none since its last look,
+    /// or since a look not run let it go), and the one the look under way was set off by: its order waited for that word,
+    /// not for the taker
     pub freed: i64,
     pub freed_wall: i64,
     /// a follow rule's side for the window as its last look chose it from Binance's premium ("" — none yet): side()

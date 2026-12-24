@@ -198,7 +198,8 @@ pub fn records_csv(recs: &Recs) -> String {
 }
 
 /// The CSV's columns up to the window's P&L: those the Python version writes too. The ones after them — what each order's
-/// fills cost, whichever protocol it was placed on — are this version's alone, and come last: a column keeps its place.
+/// fills cost, whichever protocol it was placed on; how much of its wait was for a pre-sent order's fate — are this
+/// version's alone, and come last: a column keeps its place.
 #[cfg(test)]
 pub const CSV_SHARED: usize = 19;
 
@@ -248,6 +249,7 @@ pub fn csv_of(recs: &Recs, columns: usize) -> String {
         "实际花费 USDT",
         "到手份数",
         "成交价已核对",
+        "其中等预发单的结果 ms",
     ]
     .map(Cow::Borrowed));
     let mut all: Vec<&Obj> = recs.values().collect();
@@ -295,7 +297,9 @@ pub fn csv_of(recs: &Recs, columns: usize) -> String {
                 of_fills(cost),
                 of_fills(net),
                 // (by Predict's match events, which alone say what the fills cost: nothing to check of one recorded only)
-                if !took || o.t("paper") { blank } else { if o.is_true("avg_stated") { "是" } else { "否" }.into() },
+                if !took || o.t("paper") { blank.clone() } else { if o.is_true("avg_stated") { "是" } else { "否" }.into() },
+                // (of "到达→发出 ms": held back, its book in hand, until Predict's word of a pre-sent order left it shares)
+                if o.t("freed_wall") && o.i("freed_wall") >= o.i("seen_wall") { pair("freed_wall", "seen_wall") } else { blank },
             ]);
         }
     }
@@ -321,7 +325,8 @@ mod tests {
         assert_eq!(t["wins"], 1);
         let csv = records_csv(&recs);
         assert!(csv.contains(",0xab,final,0.55,10.0,10.0,0.55,200,,"), "{csv}");
-        assert!(csv.contains(",50,2,28,up,4.5,旧协议,0.1636,0,5.5,5.5,9.8364,否\r\n"), "{csv}");
+        // (its last cell: no wait for a pre-sent order's fate — empty)
+        assert!(csv.contains(",50,2,28,up,4.5,旧协议,0.1636,0,5.5,5.5,9.8364,否,\r\n"), "{csv}");
         // a window of three orders (one never sent, two filled): its P&L on one line — the column summed counts it once
         let rec: Obj = serde_json::from_value(json!({"slug": "w2", "rule": "gold_shut", "mode": "on", "side": "up",
             "start_ms": 1_763_600_000_000i64, "pnl": 10.5, "result": "up",
@@ -351,7 +356,7 @@ mod tests {
                 "orders": [{"hash": Value::Null, "state": "open", "limit": "0.58", "shares": 40, "live": true}]});
             recs.insert(format!("w{k}"), rec.as_object().cloned().unwrap());
             let csv = records_csv(&recs);
-            let want = format!(",{cell},no_such_rule,只记录,跌,,open,0.58,40,0,,,是,,,,,,,旧协议,,,,,,\r\n");
+            let want = format!(",{cell},no_such_rule,只记录,跌,,open,0.58,40,0,,,是,,,,,,,旧协议,,,,,,,\r\n");
             assert!(csv.ends_with(&want), "{csv}");
         }
     }
@@ -397,11 +402,50 @@ mod tests {
             let line = csv.split("\r\n").find(|l| l.contains(hash)).unwrap();
             line.split(',').skip(CSV_SHARED).map(str::to_string).collect()
         };
-        assert_eq!(of("0xold"), ["旧协议", "1.9", "0", "50", "50", "98.1", "是"], "{csv}");
-        assert_eq!(of("0xnew"), ["新协议", "0", "0.47", "50", "50.47", "100", "是"], "{csv}");
+        assert_eq!(of("0xold"), ["旧协议", "1.9", "0", "50", "50", "98.1", "是", ""], "{csv}");
+        assert_eq!(of("0xnew"), ["新协议", "0", "0.47", "50", "50.47", "100", "是", ""], "{csv}");
         // (its match events not read yet: the rate's, 0.02 × 0.5 × 0.5 a share)
-        assert_eq!(of("0xrate"), ["新协议", "0", "0.5", "50", "50.5", "100", "否"], "{csv}");
-        assert_eq!(of("0xnone"), ["新协议", "", "", "", "", "", ""], "{csv}");
-        assert_eq!(of("0xpaper"), ["旧协议", "2", "0", "50", "50", "98", ""], "{csv}");
+        assert_eq!(of("0xrate"), ["新协议", "0", "0.5", "50", "50.5", "100", "否", ""], "{csv}");
+        assert_eq!(of("0xnone"), ["新协议", "", "", "", "", "", "", ""], "{csv}");
+        assert_eq!(of("0xpaper"), ["旧协议", "2", "0", "50", "50", "98", "", ""], "{csv}");
+    }
+
+    /// An order held back, its book in hand, until Predict's word of a pre-sent order left it shares: the CSV's "到达→发出 ms"
+    /// is the whole of its wait as ever, and its last column says how much of that was for the word — empty for an order
+    /// that waited for none (no stamp, or one older than its book: a word that came before the book is no wait of it).
+    #[test]
+    fn the_csv_says_how_long_an_order_waited_for_a_pre_sent_order_s_fate() {
+        let order = |hash: &str, extra: Value| {
+            let mut o = json!({"hash": hash, "state": "final", "shares": 10.0, "filled": 10.0, "limit": 0.6, "avg": 0.5, "fee_bps": 200,
+                               "book_ts": 900, "seen_wall": 1_000, "sent_wall": 2_040, "answered_wall": 2_100});
+            for (k, v) in extra.as_object().unwrap() {
+                o[k] = v.clone();
+            }
+            o
+        };
+        let mut recs = Recs::new();
+        let rec: Obj = serde_json::from_value(json!({"slug": "w", "rule": "gold_shut", "mode": "on", "side": "up", "start_ms": 1_763_500_000_000i64,
+            "orders": [
+                order("0xheld", json!({"freed_wall": 2_026})),
+                order("0xsame", json!({"freed_wall": 1_000})),
+                order("0xplain", json!({})),
+                order("0xolder", json!({"freed_wall": 999})),
+                order("0xbookless", json!({"freed_wall": 2_026, "seen_wall": 0}))]})).unwrap();
+        recs.insert("w".into(), rec);
+        let csv = records_csv(&recs);
+        let heads: Vec<&str> = csv.split("\r\n").next().unwrap().split(',').collect();
+        assert_eq!((heads.len(), heads[15], heads[heads.len() - 1]), (27, "到达→发出 ms", "其中等预发单的结果 ms"), "{heads:?}");
+        let of = |hash: &str| -> (String, String) {
+            let cells: Vec<&str> = csv.split("\r\n").find(|l| l.contains(hash)).unwrap().split(',').collect();
+            assert_eq!(cells.len(), heads.len(), "{cells:?}");
+            (cells[15].to_string(), cells[cells.len() - 1].to_string())
+        };
+        assert_eq!(of("0xheld"), ("1040".to_string(), "1026".to_string()), "{csv}");
+        assert_eq!(of("0xsame"), ("1040".to_string(), "0".to_string()), "{csv}");
+        assert_eq!(of("0xplain"), ("1040".to_string(), String::new()), "{csv}");
+        assert_eq!(of("0xolder"), ("1040".to_string(), String::new()), "{csv}");
+        assert_eq!(of("0xbookless"), (String::new(), String::new()), "{csv}");
+        // (the columns the Python version writes too: as they were, the new one after them all)
+        assert_eq!(csv_of(&recs, CSV_SHARED).split("\r\n").next().unwrap().split(',').count(), CSV_SHARED);
     }
 }

@@ -1260,7 +1260,8 @@ pub fn closed_by_predict(o: &Obj) -> Value {
 pub const HELD_FOR: &str = "等预发单的结果";
 
 /// The pre-sent orders' words in a race's line: how long Predict's word that one met nothing took from its leaving, by the
-/// median — and, PRESEND_SLOW_MS or more, that it was slow and what that does ("" for a record that has none).
+/// median — and, PRESEND_SLOW_MS or more, that it was slow and what that does ("" for a record that has none). From the
+/// leaving to the coming: Predict's speed bump and the way there and back are both in it, and the line says which it counts.
 fn told_text(row: &Obj) -> String {
     let told: Vec<i64> = row.arr("presend_told").iter().filter_map(Value::as_i64).collect();
     let [n, middle, longest] = told[..] else { return String::new() };
@@ -1271,7 +1272,7 @@ fn told_text(row: &Obj) -> String {
         return format!("，撤单消息中位 {middle} ms");
     }
     format!(
-        "，撤单消息中位 {middle} ms、最长 {longest} ms ⚠️ 慢（平时约 {} ms）：消息到之前每张预发单都占着份数和额度，发得稀",
+        "，撤单消息中位 {middle} ms、最长 {longest} ms ⚠️ 慢（从发出到收到，平时约 {} ms）：消息到之前每张预发单都占着份数和额度，发得稀",
         crate::taker::PRESEND_FLIGHT_MS
     )
 }
@@ -1480,8 +1481,9 @@ pub fn race_summary(rows: &[Obj]) -> String {
         .iter()
         .flat_map(|r| r.arr("orders").iter().filter_map(Value::as_object))
         // (only an order sent on a book from the offer's first showing is set against the fastest hand: one that went out on a
-        // later book — the offer back again, matching opened hours on — says nothing of how quick we were)
-        .filter(|o| o.t("first") && !o.is_false("fresh"))
+        // later book — the offer back again, matching opened hours on — says nothing of how quick we were; nor one held back,
+        // that book in hand, until Predict's word of a pre-sent order left it shares — ``held`` —: it left on that word)
+        .filter(|o| o.t("first") && !o.is_false("fresh") && !o.contains_key("held"))
         .filter_map(|o| o.get("after").and_then(Value::as_i64))
         .map(|a| a as f64)
         .collect();

@@ -35,8 +35,8 @@ impl Taker {
         let all = slow.len();
         let said: Vec<String> = slow.into_iter().take(3).map(|(_, text)| text).collect();
         format!(
-            "预发单：Predict 的撤单消息来得慢（平时约 {PRESEND_FLIGHT_MS} ms）——{}{}。消息到之前每张预发单都占着份数和额度，所以发得稀；\
-             这种时候程序把它们匀开发，不再连发几张再干等",
+            "预发单：撤单消息来得慢（从发出到收到，平时约 {PRESEND_FLIGHT_MS} ms）——{}{}。消息到之前每张预发单都占着份数和额度，所以发得稀；\
+             这种时候程序把它们匀开发，不再连发几张再干等。那一场回放里“往返”正常就是 Predict 慢，往返也慢就是网络慢",
             said.join("、"),
             if all > said.len() { format!(" 等 {all} 场") } else { String::new() }
         )

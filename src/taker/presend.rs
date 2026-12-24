@@ -178,11 +178,13 @@ impl Taker {
     /// How many of window ``b``'s pre-sent orders may be on their way at once now: those that are, and as many more as the
     /// ceiling leaves room for and the money (clamp()) lets out — of the money, its part: ``sharers`` windows pre-send on it
     /// now, and each counting the whole of it would pace itself by orders the others take (rounded up: none of them is
-    /// counted out of the last of it).
-    fn presend_slots(&self, slug: &str, b: &Win, now: i64, tail: bool, sharers: usize) -> i64 {
+    /// counted out of the last of it). On their way: out no longer than twice ``took``, the wait Predict's last word took —
+    /// one out past that (its event lost: read by its hash PRESEND_READ_MS on; its answer lost) holds its shares and its
+    /// money as ever, but is not one that comes back and leaves again within the wait: the pace is not shared with it.
+    fn presend_slots(&self, slug: &str, b: &Win, now: i64, tail: bool, sharers: usize, took: i64) -> i64 {
         let z = self.presend_sizes(slug, b, tail);
         let Some(market) = b.market.as_ref().filter(|_| z.slice > Decimal::ZERO) else { return 0 };
-        let out = |o: &&Obj| o.t("presend") && !is_final(o.state());
+        let out = |o: &&Obj| o.t("presend") && !is_final(o.state()) && now - o.i("at") <= 2 * took;
         let flying = self.recs.get(&rid(slug, "on")).map(|rec| crate::rules::orders(rec).filter(out).count()).unwrap_or(0);
         let each = parse_market(market, self.config.fee_bps).most_a_share(z.limit);
         let by_ceiling = dec_f64((z.room.max(Decimal::ZERO) / z.slice).floor()) as i64;
@@ -199,11 +201,33 @@ impl Taker {
     /// through it. Each holds its shares and its money until its word comes: at the interval set they would all leave at
     /// once, and none after them until the first is told (12-24 02:00, three at a time, 1.5 s a word: 40 ms, 40 ms, then
     /// 1 400 ms with none on its way to meet an offer). None while the word comes as it does: the interval set, as ever.
-    fn presend_spread(&self, slug: &str, w: &W, now: i64, tail: bool, sharers: usize) -> Option<i64> {
+    /// ``sharers``: how many windows pre-send on the money now (presend_sharers()) — asked only once a word is late.
+    fn presend_spread(&self, slug: &str, w: &W, now: i64, tail: bool, sharers: impl FnOnce() -> usize) -> Option<i64> {
         let b = w.borrow();
         let (took, _) = b.presend_told.filter(|(took, at)| *took >= PRESEND_SLOW_MS && now - at <= 2 * took)?;
-        let slots = self.presend_slots(slug, &b, now, tail, sharers);
+        let slots = self.presend_slots(slug, &b, now, tail, sharers(), took);
         (slots > 0).then(|| took / slots)
+    }
+
+    /// Why no pre-sent order goes out for window ``b`` whatever room and money there are ("" when one may): its rule off at
+    /// this window, or only recorded (RULE_PAPER_RULES), or the window done — by its fills and its own orders alone, or
+    /// (``whole``) with its pre-sent orders on their way counted whole.
+    fn presend_off(&self, slug: &str, b: &Win, whole: bool) -> String {
+        let rule = b.rule();
+        if !crate::rules::live_rule_at(&self.settings, rule, b.start) {
+            return super::off_word(&self.settings, rule).into();
+        }
+        if self.mode_of(rule) != "on" {
+            return "这条规则只记录（RULE_PAPER_RULES）：不发预发单，卖单出现时按盘口记一次".into();
+        }
+        self.finished_with(slug, rule, false, whole)
+    }
+
+    /// How many of ``windows`` (in their pre-send seconds) pre-sent orders really go out for — the ones that share the money
+    /// between them: not a window whose rule is off there or only recorded, nor one done (presend_off(); its pre-sent orders
+    /// on their way not counted whole — a window with all its shares out on them is one that sends).
+    pub fn presend_sharers(&self, windows: &[(String, W, bool)]) -> usize {
+        windows.iter().filter(|(slug, w, _)| w.try_borrow().is_ok_and(|b| self.presend_off(slug, &b, false).is_empty())).count()
     }
 
     /// The money the next moment's pre-sent orders may take, and which of the limits it is by (as clamp() counts them): the
@@ -416,6 +440,11 @@ impl Taker {
     /// recovery (a line saying so): nothing of it is held, owed or read again — but, once it can no longer trade, looked for in
     /// the match events (journal::check_let_go), unless Predict never took it.
     pub fn drop_presend(&mut self, key: &str, hash: &str) {
+        self.drop_presend_at(key, hash, now_ms());
+    }
+
+    /// drop_presend(), its shares free since ``freed`` (the wall's ms): Predict's word of it, come then and taken up now.
+    pub fn drop_presend_at(&mut self, key: &str, hash: &str, freed: i64) {
         self.presend_live.remove(hash);
         let Some(rec) = self.recs.get_mut(key) else { return };
         let Some(Value::Array(list)) = rec.get_mut("orders") else { return };
@@ -435,7 +464,7 @@ impl Taker {
             // (the look this sets off: its order waited for this word, not for the taker — look(), the race's line)
             if let Ok(mut b) = w.try_borrow_mut() {
                 if b.offer && b.freed == 0 {
-                    b.freed = now_ms();
+                    b.freed = freed;
                 }
             }
             if let Ok(b) = w.try_borrow() {
@@ -519,7 +548,12 @@ impl Taker {
                     self.note_told(&key, &hash, &slug, arrived, now);
                 }
                 self.record_fate(&key, &hash, "gone", arrived, crate::obj! {"reason" => reason});
-                self.drop_presend(&key, &hash);
+                // (its shares free since the word came, not since this turn got round to it — up to a tick later, the
+                // taker's own time: an order that then leaves says so. An arrival no wall's clock gave — ahead of it, or
+                // further back than a look goes by —: this moment, as for a fate the taker finds out itself)
+                let wall = now_ms();
+                let freed = if (0..FREED_FRESH_MS).contains(&(wall - arrived)) { arrived } else { wall };
+                self.drop_presend_at(&key, &hash, freed);
             }
             _ => {}
         }
@@ -591,14 +625,17 @@ impl Taker {
             }
             return vec![];
         }
-        let (mut out, sharers) = (vec![], windows.len());
-        for (slug, w, tail) in windows {
+        // (how many of them share the money: counted once, and only when a late word asks — presend_spread())
+        let (mut out, sharers) = (vec![], std::cell::OnceCell::new());
+        for (slug, w, tail) in &windows {
+            let (slug, tail) = (slug.as_str(), *tail);
             let (gap, since) = (self.presend_gap(tail), now - w.borrow().presend_last);
             if since < gap {
                 continue;
             }
             // (Predict's word of them coming late: they leave evenly through the wait, not all at once — presend_spread())
-            let pace = self.presend_spread(&slug, &w, now, tail, sharers).map_or(gap, |ms| ms.max(gap));
+            let count = || *sharers.get_or_init(|| self.presend_sharers(&windows));
+            let pace = self.presend_spread(slug, w, now, tail, count).map_or(gap, |ms| ms.max(gap));
             if since < pace {
                 continue;
             }
@@ -607,7 +644,7 @@ impl Taker {
                 self.presend_waits += 1;
                 break;
             }
-            if let Some(made) = self.presend_one(&slug, &w, now, tail, pace) {
+            if let Some(made) = self.presend_one(slug, w, now, tail, pace) {
                 out.push(made);
             }
         }
@@ -624,22 +661,12 @@ impl Taker {
         let b = w.borrow();
         let rule = b.rule();
         let cents = self.settings.price_at(rule.key, b.start);
-        if !crate::rules::live_rule_at(&self.settings, rule, b.start) {
-            drop(b);
-            w.borrow_mut().word = super::off_word(&self.settings, rule).into();
-            return None;
-        }
-        if self.mode_of(rule) != "on" {
-            drop(b);
-            w.borrow_mut().word = "这条规则只记录（RULE_PAPER_RULES）：不发预发单，卖单出现时按盘口记一次".into();
-            return None;
-        }
         // (RULE_PRESEND_SHARES: the window full by its fills — the pre-sent orders on their way may hold more than its shares)
         let own = self.settings.presend.shares > 0;
-        let done = self.finished_with(slug, rule, false, !own);
-        if !done.is_empty() {
+        let off = self.presend_off(slug, &b, !own);
+        if !off.is_empty() {
             drop(b);
-            w.borrow_mut().word = done;
+            w.borrow_mut().word = off;
             return None;
         }
         let key = rid(slug, "on");
@@ -735,7 +762,9 @@ impl Taker {
             take.normalize()
         );
         if let (true, Some((took, _))) = (pace > gap, b.presend_told) {
-            b.word += &format!("｜Predict 的撤单消息慢（{took} ms 才到），预发单匀开发：约每 {pace} ms 一张");
+            // (from the order's leaving to the word's coming: Predict's speed bump and the way there and back — not named
+            // as Predict's alone)
+            b.word += &format!("｜撤单消息慢（发出后 {took} ms 才收到），预发单匀开发：约每 {pace} ms 一张");
         }
         Some((key, hash, slug.to_string(), body))
     }
