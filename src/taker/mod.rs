@@ -222,6 +222,12 @@ pub const PRESEND_READ_MS: i64 = 10_000;
 /// How long a pre-sent order holds its shares: from its leaving to the event of its fate (0.27 to 0.30 s on the gold markets,
 /// 12-09 … 12-23) — for the pace the status names.
 pub const PRESEND_FLIGHT_MS: i64 = 280;
+/// Predict's word of a pre-sent order come this long after its leaving (twice the usual) or later is slow: its window's
+/// pre-sent orders leave evenly through that wait from then on (presend::presend_spread), and the race's line says so
+/// (12-24 02:00: 1.5 s a word — three on their way, the next 1.4 s later). A wait past PRESEND_TOLD_MOST_MS, or one that
+/// ends before it began, is no measure of Predict (two clocks that do not go together) and counts for nothing.
+pub const PRESEND_SLOW_MS: i64 = 2 * PRESEND_FLIGHT_MS;
+pub const PRESEND_TOLD_MOST_MS: i64 = 60_000;
 /// A pre-sent order's expiry from its signing (s): it is matched or cancelled within its speed bump, never rests — an order
 /// lost to sight is given up GIVE_UP_MS after it, not hours on at the window's start (Predict's least: PREDICT_EXPIRY_MIN_S)
 pub const PRESEND_EXPIRY_S: i64 = 300;
@@ -357,6 +363,15 @@ pub struct Win {
     pub presend_last: i64,
     pub presend_n: u64,
     pub presend_over: bool,
+    /// its pre-sent orders that met nothing: how long Predict's word of the last took from its leaving (ms) and when it came
+    /// (the clock's ms) — the pace follows it while it is slow (presend::presend_spread) —, and every one's wait, the
+    /// shortest first (their count, median and longest on the record: presend_told)
+    pub presend_told: Option<(i64, i64)>,
+    pub presend_tolds: Vec<i64>,
+    /// when a pre-sent order's fate left shares of the window free with an offer in its last sight (the wall's ms; 0: none
+    /// since its last look), and the one the look under way was set off by: its order waited for that word, not for the taker
+    pub freed: i64,
+    pub freed_wall: i64,
     /// a follow rule's side for the window as its last look chose it from Binance's premium ("" — none yet): side()
     pub chosen: &'static str,
     /// that look's premium (the mark price over the index) and the lead it expects on the side chosen, basis points: on the order
@@ -1210,7 +1225,10 @@ impl Taker {
                 if o.t("sent_wall") {
                     at = o.i("sent_wall");
                 }
-                copy(&mut fields, &["shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live", "presend"]);
+                copy(
+                    &mut fields,
+                    &["shares", "limit", "seen_wall", "book_ts", "via", "first", "presigned", "live", "presend", "freed_wall"],
+                );
             }
             "answer" => {
                 if o.t("answered_wall") {

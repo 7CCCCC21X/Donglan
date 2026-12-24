@@ -27,6 +27,18 @@ use crate::util::{DUST, g};
 use crate::wallet::{MAX_SALT, build_order, limit_amounts, market_body, to_wei};
 use sha2::{Digest, Sha256};
 
+/// A window's next pre-sent order by the numbers (Taker::presend_sizes): the rule's shares and price, the dense orders'
+/// own shares, the ceiling the window's orders and fills may come to, this one's shares, and the room left under the ceiling
+/// by the window's orders not known done (counted whole) and its fills.
+struct Sizes {
+    shares: i64,
+    limit: Decimal,
+    dense: Decimal,
+    ceiling: Decimal,
+    slice: Decimal,
+    room: Decimal,
+}
+
 impl Taker {
     /// The pre-sent orders' interval (s); None when they are off (RULE_PRESEND_MS 0).
     pub fn presend_every(&self) -> Option<f64> {
@@ -148,6 +160,50 @@ impl Taker {
         }
         let most = shares.saturating_add(p.over.unwrap_or(shares));
         (slice * Decimal::from(p.part.max(1))).min(Decimal::from(most))
+    }
+
+    /// Window ``b``'s next pre-sent order by the numbers (``tail``: one of the sparse ones — larger or not, within what the
+    /// dense ones may come to, never larger than the ceiling itself, which none on its way would leave room for).
+    fn presend_sizes(&self, slug: &str, b: &Win, tail: bool) -> Sizes {
+        let rule = b.rule();
+        let limit = Decimal::from(self.settings.price_at(rule.key, b.start)) / Decimal::from(100);
+        let shares = self.settings.shares_for(rule);
+        let dense = self.presend_slice(shares, limit);
+        let ceiling = self.presend_ceiling(shares, dense);
+        let slice = if tail { self.presend_tail_slice(shares, limit).min(ceiling) } else { dense };
+        let room = ceiling - f64_dec(self.recs.get(&rid(slug, "on")).map(held).unwrap_or(0.0));
+        Sizes { shares, limit, dense, ceiling, slice, room }
+    }
+
+    /// How many of window ``b``'s pre-sent orders may be on their way at once now: those that are, and as many more as the
+    /// ceiling leaves room for and the money (clamp()) lets out — of the money, its part: ``sharers`` windows pre-send on it
+    /// now, and each counting the whole of it would pace itself by orders the others take (rounded up: none of them is
+    /// counted out of the last of it).
+    fn presend_slots(&self, slug: &str, b: &Win, now: i64, tail: bool, sharers: usize) -> i64 {
+        let z = self.presend_sizes(slug, b, tail);
+        let Some(market) = b.market.as_ref().filter(|_| z.slice > Decimal::ZERO) else { return 0 };
+        let out = |o: &&Obj| o.t("presend") && !is_final(o.state());
+        let flying = self.recs.get(&rid(slug, "on")).map(|rec| crate::rules::orders(rec).filter(out).count()).unwrap_or(0);
+        let each = parse_market(market, self.config.fee_bps).most_a_share(z.limit);
+        let by_ceiling = dec_f64((z.room.max(Decimal::ZERO) / z.slice).floor()) as i64;
+        // (what the money alone would let out, whatever the window's own room: no more of them than the ceiling's are asked about)
+        let asked = z.slice * Decimal::from(by_ceiling.max(0) * sharers.max(1) as i64);
+        let by_money = dec_f64((self.clamp(asked, each, now) / z.slice).floor()) as i64;
+        let sharers = sharers.max(1) as i64;
+        flying as i64 + by_ceiling.min((by_money + sharers - 1) / sharers)
+    }
+
+    /// The pace (ms) of window ``w``'s pre-sent orders while Predict's word of them comes late — the last one's
+    /// PRESEND_SLOW_MS or more after its leaving, and heard within twice that wait (an older word says nothing of now) —:
+    /// that wait shared out over the orders that may be on their way at once (presend_slots()), so that they leave evenly
+    /// through it. Each holds its shares and its money until its word comes: at the interval set they would all leave at
+    /// once, and none after them until the first is told (12-24 02:00, three at a time, 1.5 s a word: 40 ms, 40 ms, then
+    /// 1 400 ms with none on its way to meet an offer). None while the word comes as it does: the interval set, as ever.
+    fn presend_spread(&self, slug: &str, w: &W, now: i64, tail: bool, sharers: usize) -> Option<i64> {
+        let b = w.borrow();
+        let (took, _) = b.presend_told.filter(|(took, at)| *took >= PRESEND_SLOW_MS && now - at <= 2 * took)?;
+        let slots = self.presend_slots(slug, &b, now, tail, sharers);
+        (slots > 0).then(|| took / slots)
     }
 
     /// The money the next moment's pre-sent orders may take, and which of the limits it is by (as clamp() counts them): the
@@ -333,6 +389,29 @@ impl Taker {
         recorder.order(&rec.s("market_id"), event, at, hash, Value::Object(fields));
     }
 
+    /// Predict's word, come at ``arrived``, that a pre-sent order of window ``slug`` met nothing: how long it took from the
+    /// order's leaving — on the window (the last one's: the pace follows it while it is slow, presend_spread()) and, by all
+    /// of the window's, on its record: their count, median and longest (``presend_told``, the race's line; counted over this
+    /// run's — a restart in the middle of a race starts the count again).
+    fn note_told(&mut self, key: &str, hash: &str, slug: &str, arrived: i64, now: i64) {
+        // (from its request's start, as the replay counts it — the wall's ms both; an event stamped on the taker's own clock:
+        // from that clock's moment the order was made at. A wait neither gives is none of Predict's: left out)
+        let Some(left) = self.order_of(key, hash).map(|o| [o.i("sent_wall"), o.i("at")]) else { return };
+        let Some(took) = left.into_iter().map(|at| arrived - at).find(|ms| (0..=PRESEND_TOLD_MOST_MS).contains(ms)) else { return };
+        let Some(w) = self.track.get(slug) else { return };
+        let Ok(mut b) = w.try_borrow_mut() else { return };
+        b.presend_told = Some((took, now));
+        let at = b.presend_tolds.partition_point(|x| *x <= took);
+        b.presend_tolds.insert(at, took);
+        let (all, n) = (&b.presend_tolds, b.presend_tolds.len());
+        let middle = if n % 2 == 1 { all[n / 2] } else { (all[n / 2 - 1] + all[n / 2] + 1) / 2 };
+        let told = json!([n, middle, all[n - 1]]);
+        drop(b);
+        if let Some(rec) = self.recs.get_mut(key) {
+            rec.insert("presend_told".into(), told);
+        }
+    }
+
     /// A pre-sent order that bought nothing, out of its record (counted there: ``presend_gone``) and out of the journal's
     /// recovery (a line saying so): nothing of it is held, owed or read again — but, once it can no longer trade, looked for in
     /// the match events (journal::check_let_go), unless Predict never took it.
@@ -353,6 +432,12 @@ impl Taker {
         // shares come free: the window looked at at once when the offer at its price is still in its last sight — look()
         // buys them, not the next push or the next turn
         if let Some(w) = self.track.get(&slug) {
+            // (the look this sets off: its order waited for this word, not for the taker — look(), the race's line)
+            if let Ok(mut b) = w.try_borrow_mut() {
+                if b.offer && b.freed == 0 {
+                    b.freed = now_ms();
+                }
+            }
             if let Ok(b) = w.try_borrow() {
                 if let Some(mid) = b.mid().filter(|m| b.offer && !self.presend_freed.contains(m)) {
                     self.presend_freed.push(mid);
@@ -430,6 +515,8 @@ impl Taker {
                 let reason = super::trial::plain(&data.s("reason"));
                 if reason != "noMarketMatch" {
                     self.presend_stop(&slug, &format!("Predict 没接预发单（{reason}）"));
+                } else {
+                    self.note_told(&key, &hash, &slug, arrived, now);
                 }
                 self.record_fate(&key, &hash, "gone", arrived, crate::obj! {"reason" => reason});
                 self.drop_presend(&key, &hash);
@@ -504,9 +591,15 @@ impl Taker {
             }
             return vec![];
         }
-        let mut out = vec![];
+        let (mut out, sharers) = (vec![], windows.len());
         for (slug, w, tail) in windows {
-            if now - w.borrow().presend_last < self.presend_gap(tail) {
+            let (gap, since) = (self.presend_gap(tail), now - w.borrow().presend_last);
+            if since < gap {
+                continue;
+            }
+            // (Predict's word of them coming late: they leave evenly through the wait, not all at once — presend_spread())
+            let pace = self.presend_spread(&slug, &w, now, tail, sharers).map_or(gap, |ms| ms.max(gap));
+            if since < pace {
                 continue;
             }
             // (the requests made in this turn not taken from the tokens yet: they go out after it)
@@ -514,7 +607,7 @@ impl Taker {
                 self.presend_waits += 1;
                 break;
             }
-            if let Some(made) = self.presend_one(&slug, &w, now, tail) {
+            if let Some(made) = self.presend_one(&slug, &w, now, tail, pace) {
                 out.push(made);
             }
         }
@@ -525,8 +618,9 @@ impl Taker {
     /// ones: presend_tail_slice()), a MARKET buy at the rule's price, signed (a salt of its own), on the window's record with
     /// its shares held, on its way (sending). None — and the window's word says why — while there is no room for it (the
     /// window's orders not known done and its fills leave less than presend_ceiling() does), the window has bought its shares,
-    /// the balance or the day's cap does not allow it, or the market's tokens cannot be told apart.
-    fn presend_one(&mut self, slug: &str, w: &W, now: i64, tail: bool) -> Option<(String, String, String, Rc<Vec<u8>>)> {
+    /// the balance or the day's cap does not allow it, or the market's tokens cannot be told apart. ``pace``: the interval it
+    /// goes out at (ms) — the one set, or presend_spread()'s.
+    fn presend_one(&mut self, slug: &str, w: &W, now: i64, tail: bool, pace: i64) -> Option<(String, String, String, Rc<Vec<u8>>)> {
         let b = w.borrow();
         let rule = b.rule();
         let cents = self.settings.price_at(rule.key, b.start);
@@ -548,15 +642,8 @@ impl Taker {
             w.borrow_mut().word = done;
             return None;
         }
-        let limit = Decimal::from(cents) / Decimal::from(100);
         let key = rid(slug, "on");
-        let shares = self.settings.shares_for(rule);
-        // (the ceiling the dense ones': a sparse one, larger or not, goes out within what those may come to — never larger
-        // than the ceiling itself, which none on its way would leave room for)
-        let dense = self.presend_slice(shares, limit);
-        let ceiling = self.presend_ceiling(shares, dense);
-        let slice = if tail { self.presend_tail_slice(shares, limit).min(ceiling) } else { dense };
-        let room = ceiling - f64_dec(self.recs.get(&key).map(held).unwrap_or(0.0));
+        let Sizes { shares, limit, dense, ceiling, slice, room } = self.presend_sizes(slug, &b, tail);
         let info = parse_market(b.market.as_ref()?, self.config.fee_bps);
         let usd = info.most(dec_f64(slice * limit));
         let why = if dec_f64(slice * limit) < 1.0 {
@@ -636,9 +723,10 @@ impl Taker {
         let gap = self.presend_gap(tail);
         let mut b = w.borrow_mut();
         // (the interval kept on the average: the clock turns every 10 ms or so, and one sent a few ms late is not followed by
-        // one a whole turn later still — its due moment is counted from the last one's. Late by two intervals or more, as
-        // after a wait for room: counted from now, none sent in a burst to make up)
-        b.presend_last = if now - b.presend_last < 2 * gap { b.presend_last + gap } else { now };
+        // one a whole turn later still — its due moment is counted from the last one's. Late by an interval set or more, as
+        // after a wait for room: counted from now, none sent in a burst to make up — at the pace of a late word too, whose
+        // first order waited for the word itself)
+        b.presend_last = if now - b.presend_last - pace < gap { b.presend_last + pace } else { now };
         b.presend_n += 1;
         b.word = format!(
             "预发中{}：已发 {} 张（每张 {} 份，≤{cents}¢），等卖单出现",
@@ -646,6 +734,9 @@ impl Taker {
             b.presend_n,
             take.normalize()
         );
+        if let (true, Some((took, _))) = (pace > gap, b.presend_told) {
+            b.word += &format!("｜Predict 的撤单消息慢（{took} ms 才到），预发单匀开发：约每 {pace} ms 一张");
+        }
         Some((key, hash, slug.to_string(), body))
     }
 }

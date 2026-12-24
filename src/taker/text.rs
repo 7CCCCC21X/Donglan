@@ -14,6 +14,34 @@ pub const STREAM_IDLE: &str = "待命（现在没有要盯的市场，下一场�
 pub const RESTART_QUIET_MS: i64 = 20 * 60_000;
 
 impl Taker {
+    /// The real windows of the last day, and those to come, for whose pre-sent orders Predict's word came late — by its
+    /// median PRESEND_SLOW_MS or more (their records' presend_told) —, the latest first (three named, the rest counted):
+    /// what that did, for the status ("" with none).
+    pub fn presend_slow_text(&self, now: i64) -> String {
+        let mut slow: Vec<(i64, String)> = self
+            .recs
+            .values()
+            .filter(|r| r.sv("mode") == "on" && r.i("start_ms") >= now - DAY_MS)
+            .filter_map(|r| {
+                let middle = r.arr("presend_told").get(1).and_then(Value::as_i64).filter(|ms| *ms >= PRESEND_SLOW_MS)?;
+                let name = crate::rules::rule_of(&r.s("rule")).map(|x| x.name.to_string()).unwrap_or_else(|| r.s("rule"));
+                Some((r.i("start_ms"), format!("{} {name} 中位 {middle} ms", bj(r.i("start_ms"), true))))
+            })
+            .collect();
+        if slow.is_empty() {
+            return String::new();
+        }
+        slow.sort_by_key(|(start, _)| std::cmp::Reverse(*start));
+        let all = slow.len();
+        let said: Vec<String> = slow.into_iter().take(3).map(|(_, text)| text).collect();
+        format!(
+            "预发单：Predict 的撤单消息来得慢（平时约 {PRESEND_FLIGHT_MS} ms）——{}{}。消息到之前每张预发单都占着份数和额度，所以发得稀；\
+             这种时候程序把它们匀开发，不再连发几张再干等",
+            said.join("、"),
+            if all > said.len() { format!(" 等 {all} 场") } else { String::new() }
+        )
+    }
+
     pub fn fast_line(&self, now: i64) -> String {
         let s = &self.settings;
         let lead = s.lead_minutes;
@@ -554,6 +582,10 @@ impl Taker {
             let pace = self.presend_pace_text();
             if !pace.is_empty() {
                 lines.push(format!("⚠️ {pace}"));
+            }
+            let slow = self.presend_slow_text(now);
+            if !slow.is_empty() {
+                lines.push(format!("⚠️ {slow}"));
             }
             let plan = self.first_plan(now);
             if !plan.is_empty() {

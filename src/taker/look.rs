@@ -473,6 +473,10 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.look_wall = now_ms();
         b.fresh = false;
         let indexed = std::mem::take(&mut b.indexed);
+        // (set off by a pre-sent order's fate that left shares free — presend::drop_presend —: an order of this look's waited
+        // for that word since its book came)
+        let freed = std::mem::take(&mut b.freed);
+        b.freed_wall = if (0..2_000).contains(&(b.look_wall - freed)) { freed } else { 0 };
         // (an index push's look: in the course, and a follow or momentum rule's before its start — the index decides there too)
         let by_index = course || rule.follow || rule.momentum || rule.opening();
         b.index_wall = if by_index && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
@@ -1306,6 +1310,10 @@ pub async fn place(
         }
         o.insert("fresh".into(), json!(b.fresh));
         o.insert("look_wall".into(), json!(b.look_wall));
+        // (its book in hand before the fate of a pre-sent order left it shares: held back until then — the race's line says so)
+        if b.freed_wall != 0 && seen_wall != 0 && b.freed_wall >= seen_wall {
+            o.insert("freed_wall".into(), json!(b.freed_wall));
+        }
         o.insert("signed_wall".into(), json!(now_ms()));
         if ahead {
             o.insert("presigned".into(), json!(true));

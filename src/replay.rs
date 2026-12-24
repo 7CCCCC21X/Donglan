@@ -374,7 +374,13 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
                     notes.push(format!("预发第 {} 张", int(l, "presend")));
                 }
                 if int(l, "seen_wall") > 0 {
-                    notes.push(format!("看到盘口后 {} ms", t - int(l, "seen_wall")));
+                    // (held back until a pre-sent order's fate left it shares — freed_wall —: that wait is not the taker's)
+                    let held = Some(int(l, "freed_wall") - int(l, "seen_wall")).filter(|ms| int(l, "freed_wall") > 0 && *ms >= 0);
+                    notes.push(format!(
+                        "看到盘口后 {} ms{}",
+                        t - int(l, "seen_wall"),
+                        held.map(|ms| format!("，其中{} {ms} ms", crate::rules::HELD_FOR)).unwrap_or_default()
+                    ));
                 }
                 if text(l, "via") == "rest" {
                     notes.push("REST 先看到".into());

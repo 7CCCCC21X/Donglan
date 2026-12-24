@@ -1,0 +1,471 @@
+//! Predict's word of the pre-sent orders coming late (12-24 02:00: 1.5 s where 0.3 s is the usual): they leave evenly through
+//! the wait; the race's line and the status say how long the word took; an order held back for it says so.
+use super::*;
+
+/// The turns of the pre-sent orders' clock from now for ``ms``, one every 10 ms — the wallet's events due at each handed over
+/// first —: when each order left, ms from the first turn.
+async fn left_at(r: &Rig, ms: i64) -> Vec<i64> {
+    let (from, mut out) = (r.clock.get(), vec![]);
+    let mut sent = r.created().len();
+    loop {
+        r.api.trip();
+        presend_turn(r).await;
+        let now = r.created().len();
+        out.extend(std::iter::repeat_n(r.clock.get() - from, now - sent));
+        sent = now;
+        if r.clock.get() - from >= ms {
+            return out;
+        }
+        r.advance(10);
+    }
+}
+
+/// Predict's word of a pre-sent order that meets nothing comes ``ms`` after it is taken (the stand-in holds it its speed bump,
+/// its event 9 ms on).
+fn word_after(r: &Rig, ms: i64) {
+    r.api.bump_ms.set(ms - 9);
+}
+
+/// Three orders of 50 at once (the rule's 50 shares and 100 more), one due every 50 ms.
+const THREE: [(&str, &str); 3] = [("RULE_PRESEND_SHARES", "50"), ("RULE_PRESEND_PART", "3"), ("RULE_PRESEND_OVER_SHARES", "100")];
+
+fn told(r: &Rig) -> Value {
+    r.me.borrow().record(&slug_of(start()), Some("on")).and_then(|rec| rec.get("presend_told").cloned()).unwrap_or(Value::Null)
+}
+
+fn race(r: &Rig) -> String {
+    let t = r.me.borrow();
+    let rows = crate::rules::races(&t.recs, "on", 0);
+    rows.first().map(crate::rules::race_text).unwrap_or_default()
+}
+
+#[test]
+fn with_predict_s_word_on_time_the_pre_sent_orders_go_at_the_interval_set_as_ever() {
+    run(async {
+        // the word 259 ms after each: three leave 50 ms apart, the next as each of them is told — no pace but the one set
+        let r = presend_rig(2_000, &THREE).await;
+        assert_eq!(left_at(&r, 640).await, [0, 50, 100, 260, 310, 360, 520, 570, 620], "{}", r.word());
+        assert!(!r.word().contains("匀开发"), "{}", r.word());
+        assert_eq!(told(&r), json!([6, 259, 259]));
+        let text = race(&r);
+        assert!(text.contains("没碰到卖单（Predict 撤了，没花钱），撤单消息中位 259 ms"), "{text}");
+        assert!(!text.contains("⚠️"), "{text}");
+        let t = r.me.borrow();
+        assert_eq!(t.presend_slow_text(t.now()), "");
+        assert!(!t.status().contains("撤单消息来得慢"));
+    });
+}
+
+#[test]
+fn pre_sent_orders_leave_evenly_once_predict_s_word_of_them_comes_late() {
+    run(async {
+        // 1.5 s a word, three at once: the first three leave as ever (nothing says yet that the word is late) — and from the
+        // first word on one every 500 ms, not three within 100 ms and none for the 1 400 ms after them
+        let r = presend_rig(2_000, &THREE).await;
+        word_after(&r, 1_500);
+        let left = left_at(&r, 4_000).await;
+        assert_eq!(left, [0, 50, 100, 1_500, 2_000, 2_500, 3_000, 3_500, 4_000], "{}", r.word());
+        assert!(r.word().contains("｜Predict 的撤单消息慢（1500 ms 才到），预发单匀开发：约每 500 ms 一张"), "{}", r.word());
+        assert_eq!(r.me.borrow().record(&slug_of(start()), Some("on")).map(held), Some(150.0), "three on their way, never more");
+        // the record: how many were told, the median and the longest wait — on the race's line, and in the status for a day
+        assert_eq!(told(&r), json!([6, 1_500, 1_500]));
+        let text = race(&r);
+        assert!(
+            text.contains(
+                "，撤单消息中位 1500 ms、最长 1500 ms ⚠️ 慢（平时约 280 ms）：消息到之前每张预发单都占着份数和额度，发得稀"
+            ),
+            "{text}"
+        );
+        {
+            let t = r.me.borrow();
+            let now = t.now();
+            let slow = t.presend_slow_text(now);
+            assert!(slow.starts_with("预发单：Predict 的撤单消息来得慢（平时约 280 ms）——11-19 06:00 黄金休市 4 档 中位 1500 ms。"), "{slow}");
+            assert!(t.status().contains(&format!("⚠️ {slow}")), "{}", t.status());
+            // (a day past the window's start: no longer today's news)
+            assert_eq!(t.presend_slow_text(start() + crate::util::DAY_MS), slow);
+            assert_eq!(t.presend_slow_text(start() + crate::util::DAY_MS + 1), "");
+        }
+        // (a night of them: the three latest named, the rest counted; one only recorded, or told on time, is none of them)
+        {
+            let mut t = r.me.borrow_mut();
+            for (i, (mode, middle)) in [("on", 900), ("on", 2_000), ("on", 559), ("paper", 3_000), ("on", 560)].into_iter().enumerate() {
+                let at = start() + (i as i64 + 1) * 900_000;
+                let slug = slug_of(at);
+                let rec = crate::obj! {"slug" => slug.clone(), "mode" => mode, "rule" => "gold_shut", "start_ms" => at,
+                "presend_told" => json!([9, middle, 4_000])};
+                t.recs.insert(crate::rules::rid(&slug, mode), rec);
+            }
+            let slow = t.presend_slow_text(t.now());
+            assert!(
+                slow.contains("——11-19 07:15 黄金休市 4 档 中位 560 ms、11-19 06:30 黄金休市 4 档 中位 2000 ms、11-19 06:15 黄金休市 4 档 中位 900 ms 等 4 场。"),
+                "{slow}"
+            );
+        }
+        // the word back to its usual 259 ms: the orders told late are still waited for at that pace, and once the last of them
+        // is told the interval set is kept again — three within 100 ms as each comes free
+        word_after(&r, 259);
+        let left = left_at(&r, 3_000).await;
+        let late = left.iter().rposition(|at| *at <= 1_500).unwrap();
+        let after: Vec<i64> = left[late + 1..].windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(after.len() >= 12 && after.iter().filter(|gap| **gap == 50).count() >= after.len() / 2, "{left:?}");
+        assert!(!r.word().contains("匀开发"), "{}", r.word());
+    });
+}
+
+#[test]
+fn the_pace_is_shared_out_over_the_orders_the_money_lets_out_and_a_stale_word_sets_none() {
+    run(async {
+        // $60 a day: two orders of 50 at 58¢ ($29 each) on their way, not the three the ceiling allows — 1.5 s shared by two
+        let mut pairs = THREE.to_vec();
+        pairs.push(("RULE_MAX_DAY_USD", "60"));
+        let r = presend_rig(2_000, &pairs).await;
+        word_after(&r, 1_500);
+        assert_eq!(left_at(&r, 3_750).await, [0, 50, 1_500, 2_250, 3_000, 3_750], "{}", r.word());
+        assert!(r.word().contains("预发单匀开发：约每 750 ms 一张"), "{}", r.word());
+        // (one order out, the word of it 1.5 s away, and a word of ``took`` ms heard ``ago`` ms before: when the next ones leave)
+        async fn after_a_word_of(pairs: &[(&str, &str)], took: i64, ago: i64, ms: i64) -> (Vec<i64>, String) {
+            let r = presend_rig(2_000, pairs).await;
+            word_after(&r, 1_500);
+            presend_turn(&r).await;
+            let window = r.me.borrow().track.get(&slug_of(start())).cloned().unwrap();
+            window.borrow_mut().presend_told = Some((took, r.clock.get() - ago));
+            (left_at(&r, ms).await, r.word())
+        }
+        async fn after_a_word(took: i64, ago: i64, ms: i64) -> Vec<i64> {
+            after_a_word_of(&THREE, took, ago, ms).await.0
+        }
+        // a late word heard a moment ago: its wait shared by the three that may be out — one every 500 ms
+        assert_eq!(after_a_word(1_500, 0, 1_100).await, [500, 1_000]);
+        // one heard more than twice its wait ago says nothing of now: the interval set (as with no word at all)
+        assert_eq!(after_a_word(1_500, 3_001, 600).await, [50, 100]);
+        // (within twice its wait when the next is due, and no longer 600 ms on: the one after at the interval set from there)
+        assert_eq!(after_a_word(1_500, 2_400, 1_100).await, [500, 610]);
+        // (twice its wait to the ms: still heeded at the turn the next was due by the interval set, and no longer a turn on)
+        assert_eq!(after_a_word(1_500, 2_950, 100).await, [60, 100]);
+        assert_eq!(after_a_word(1_500, 2_951, 100).await, [50, 100]);
+        // slow is twice the usual 280 ms and more: a word just short of it sets no pace, one of 560 ms does (a third of it each)
+        assert_eq!(taker::PRESEND_SLOW_MS, 560);
+        assert_eq!(after_a_word(559, 0, 400).await, [50, 100]);
+        assert_eq!(after_a_word(560, 0, 400).await, [190, 380]);
+        // never closer than the interval set: twenty of 5 shares may be out, a word of 600 ms shared by them is 30 ms an
+        // order — they leave 50 ms apart, as set, and nothing is said of a pace
+        let twenty = [("RULE_PRESEND_SHARES", "5"), ("RULE_PRESEND_PART", "20"), ("RULE_PRESEND_OVER_SHARES", "50")];
+        let (left, word) = after_a_word_of(&twenty, 600, 0, 200).await;
+        assert_eq!(left, [50, 100, 150, 200], "{word}");
+        assert!(!word.contains("匀开发"), "{word}");
+    });
+}
+
+#[test]
+fn two_windows_sharing_the_money_both_keep_an_even_pace_through_a_late_word() {
+    run(async {
+        // $24 a day, 10 shares at 58¢ ($5.80) an order: four on their way over the two windows, three the most a window's
+        let pairs = [("RULE_MAX_DAY_USD", "24"), ("RULE_PRESEND_SHARES", "10"), ("RULE_PRESEND_PART", "3"), ("RULE_PRESEND_OVER_SHARES", "20")];
+        let (r, gold, oil) = presend_two(2_000, &pairs).await;
+        word_after(&r, 1_500);
+        let times = both_left_at(&r, [&gold, &oil], 6_000).await;
+        // two each: one every 750 ms from the first word on — not two within 50 ms and none for the 1 450 ms after them
+        let even = vec![0, 50, 1_500, 2_250, 3_000, 3_750, 4_500, 5_250, 6_000];
+        assert_eq!(times, [even.clone(), even], "{} / {}", r.word(), r.me.borrow().track.get(&oil).unwrap().borrow().word);
+        // never more than the four the money allows on their way; and past the first word neither window is left without one
+        // leaving for longer than the wait shared by its two (750 ms) and a turn or two
+        let flying = |slug: &str| r.me.borrow().record(slug, Some("on")).map(|rec| crate::rules::orders(rec).count()).unwrap_or(0);
+        assert!(flying(&gold) + flying(&oil) <= 4, "{times:?}");
+        for own in &times {
+            let late: Vec<i64> = own.iter().copied().filter(|at| *at >= 1_500).collect();
+            let longest = late.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or(i64::MAX);
+            assert!(late.len() >= 6 && longest <= 780, "{times:?}");
+        }
+        let all = times.iter().flatten().filter(|at| (1_500..4_500).contains(*at)).count();
+        assert_eq!(all, 8, "four at a time, each told 1.5 s on: eight in 3 s — {times:?}");
+    });
+}
+
+/// The two windows' pre-sent orders through ``ms`` of turns: when each one's left, ms from the first turn.
+async fn both_left_at(r: &Rig, slugs: [&str; 2], ms: i64) -> Vec<Vec<i64>> {
+    let from = r.clock.get();
+    let sent = |slug: &str| r.me.borrow().record(slug, Some("on")).map(|rec| rec.i("presend_sent")).unwrap_or(0);
+    let (mut times, mut seen): (Vec<Vec<i64>>, [i64; 2]) = (vec![vec![], vec![]], [0, 0]);
+    while r.clock.get() - from <= ms {
+        r.api.trip();
+        presend_turn(r).await;
+        for (i, slug) in slugs.into_iter().enumerate() {
+            let now = sent(slug);
+            times[i].extend(std::iter::repeat_n(r.clock.get() - from, (now - seen[i]) as usize));
+            seen[i] = now;
+        }
+        r.advance(10);
+    }
+    times
+}
+
+#[test]
+fn two_windows_with_money_enough_each_keep_the_pace_of_one_alone() {
+    run(async {
+        // three of 10 shares a window, and money for all six: the other window's pre-sending takes nothing from a window's
+        // pace — one every 500 ms each, as a window alone (not one of them counted out of money it never lacked)
+        let pairs = [("RULE_PRESEND_SHARES", "10"), ("RULE_PRESEND_PART", "3"), ("RULE_PRESEND_OVER_SHARES", "20")];
+        let (r, gold, oil) = presend_two(2_000, &pairs).await;
+        word_after(&r, 1_500);
+        let times = both_left_at(&r, [&gold, &oil], 4_000).await;
+        let alone = vec![0, 50, 100, 1_500, 2_000, 2_500, 3_000, 3_500, 4_000];
+        assert_eq!(times, [alone.clone(), alone], "{}", r.word());
+        // (and with the word on time: as ever)
+        let (r, gold, oil) = presend_two(2_000, &pairs).await;
+        let times = both_left_at(&r, [&gold, &oil], 640).await;
+        let ever = vec![0, 50, 100, 260, 310, 360, 520, 570, 620];
+        assert_eq!(times, [ever.clone(), ever], "{}", r.word());
+    });
+}
+
+#[test]
+fn the_loss_line_s_last_money_shared_by_two_windows_is_paced_by_what_each_has_of_it() {
+    run(async {
+        // the night of 12-24 02:00 in small: the day's loss line leaves money for three orders ($5.80 each at 58¢, $18 to
+        // lose) between the gold window and the oil one, Predict's word 1.5 s — the first has two of them, one every 750 ms;
+        // the second its one, as each comes back (one a wait is all one slot gives: no pace makes it more)
+        let pairs = [("RULE_MAX_DAILY_LOSS_USD", "18"), ("RULE_PRESEND_SHARES", "10"), ("RULE_PRESEND_PART", "5"), ("RULE_PRESEND_OVER_SHARES", "40")];
+        let (r, gold, oil) = presend_two(2_000, &pairs).await;
+        word_after(&r, 1_500);
+        let times = both_left_at(&r, [&gold, &oil], 4_500).await;
+        assert_eq!(times, [vec![0, 50, 1_500, 2_250, 3_000, 3_750, 4_500], vec![0, 1_500, 3_000, 4_500]], "{}", r.word());
+        // (the same night with the word on time: as ever — two and one as each comes back)
+        let (r, gold, oil) = presend_two(2_000, &pairs).await;
+        let times = both_left_at(&r, [&gold, &oil], 600).await;
+        assert_eq!(times, [vec![0, 50, 260, 310, 520, 570], vec![0, 260, 520]], "{}", r.word());
+    });
+}
+
+#[test]
+fn an_order_held_back_for_a_pre_sent_order_s_fate_says_so_and_is_no_measure_of_the_taker() {
+    run(async {
+        let (r, dir) = recording_rig("spread-held", &[]);
+        r.found().await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        let r = with_feed(presend_quiet(r).await);
+        // two pre-sent orders of 10 on their way (the rule's 50 shares: 30 free) when the offer shows: the window's own order
+        // takes the 30 at once — it waited for nothing
+        presend_turn(&r).await;
+        r.advance(50);
+        presend_turn(&r).await;
+        r.push(MID, book(&[("0.55", "100")], &[]));
+        r.sends().await;
+        let orders = || -> Vec<Obj> {
+            let t = r.me.borrow();
+            let rec = t.record(&slug_of(start()), Some("on")).expect("a record");
+            crate::rules::orders(rec).filter(|o| !o.t("presend")).cloned().collect()
+        };
+        let own = orders();
+        assert_eq!((own.len(), own[0].f("shares"), own[0].has("freed_wall")), (1, 30.0, false), "{own:?}");
+        // Predict's word of the two, 40 ms of the wall's clock on: their 20 shares free, bought at once off the offer still in
+        // sight — an order that left on that word, its book long in hand
+        crate::sync::sleep(0.04).await;
+        r.advance(300);
+        r.api.trip();
+        presend_turn(&r).await;
+        r.sends().await;
+        let own = orders();
+        assert_eq!((own.len(), own[1].f("shares")), (2, 20.0), "{own:?}");
+        // (the wall's clock: the 40 ms slept and no more is asked of it — a busy machine takes what it takes)
+        let (seen, freed, looked) = (own[1].i("seen_wall"), own[1].i("freed_wall"), own[1].i("look_wall"));
+        assert!(freed - seen >= 35 && looked >= freed, "{seen} {freed} {looked}");
+        assert_eq!(own[1].i("seen_wall"), own[0].i("seen_wall"), "the same book");
+        // the race's line: the first as ever, the second by what it waited for
+        let text = race(&r);
+        let (first, second) = text.split_once("｜第 2 张").expect(&text);
+        assert!(first.contains("［到达→开始处理 ") && !first.contains("等预发单的结果"), "{text}");
+        let held = freed - seen;
+        assert!(second.contains(&format!("［等预发单的结果 {held} ms、消息到→开始处理 {} ms、处理→签好 ", looked - freed)), "{text}");
+        assert!(!second.contains("、到达→开始处理") && !second.contains("不是盘口一到就下的"), "{text}");
+        // the speed over the orders: the one that left on its book's coming alone
+        let speed = crate::rules::speed_stats(&r.me.borrow().recs, 0).expect("orders");
+        assert_eq!((speed.i("orders"), speed.i("timed")), (2, 1), "{speed:?}");
+        let first = |from: &str, to: &str| (own[0].i(to) - own[0].i(from)) as f64;
+        assert_eq!((speed.f("own"), speed.f("wake")), (first("seen_wall", "sent_wall"), first("seen_wall", "look_wall")), "{speed:?}");
+        // the recording, and its replay
+        assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
+        let lines = crate::replay::read(&dir.join("books").join(format!("{}.jsonl", slug_of(start()))));
+        let kept: Vec<&Value> = lines.iter().filter(|l| l["e"] == "order" && l["presend"].is_null()).collect();
+        assert_eq!((kept.len(), kept[0]["freed_wall"].is_null(), kept[1]["freed_wall"].as_i64()), (2, true, Some(freed)), "{kept:?}");
+        let text = crate::replay::timeline(&lines, &crate::replay::Opts { all: true, ..Default::default() });
+        let sent = own[1].i("sent_wall");
+        assert!(text.contains(&format!("发单：20 份 ≤58¢（看到盘口后 {} ms，其中等预发单的结果 {held} ms", sent - seen)), "{text}");
+        assert!(text.contains("发单：30 份 ≤58¢（看到盘口后 ") && text.matches("其中等预发单的结果").count() == 1, "{text}");
+    });
+}
+
+#[test]
+fn the_race_s_line_says_how_long_predict_s_word_of_the_pre_sent_orders_took() {
+    use crate::rules::{race_text, races};
+    let rec = |told: Value| -> crate::rules::Recs {
+        let mut rec = json!({"slug": slug_of(start()), "mode": "on", "rule": "gold_shut", "name": "黄金 15分涨跌 06:00–06:15",
+                             "start_ms": start(), "cents": 58, "side": "up", "presend_sent": 39, "presend_gone": 39, "orders": []});
+        if !told.is_null() {
+            rec["presend_told"] = told;
+        }
+        [(crate::rules::rid(&slug_of(start()), "on"), rec.as_object().cloned().unwrap())].into_iter().collect()
+    };
+    let line = |told: Value| race_text(&races(&rec(told), "on", 0)[0]);
+    // a record from before the word was timed: as ever
+    let plain = "盘口上没出现过≤58¢ 的卖单（没人挂，或没露面就被别人吃光了）；预发 39 张，39 张没碰到卖单（Predict 撤了，没花钱）";
+    assert!(line(Value::Null).ends_with(plain), "{}", line(Value::Null));
+    assert!(line(json!([39, 296, 341])).ends_with(&format!("{plain}，撤单消息中位 296 ms")));
+    assert!(line(json!([39, 559, 2_000])).ends_with("，撤单消息中位 559 ms"));
+    let slow = line(json!([39, 560, 1_702]));
+    assert!(
+        slow.ends_with(&format!(
+            "{plain}，撤单消息中位 560 ms、最长 1702 ms ⚠️ 慢（平时约 280 ms）：消息到之前每张预发单都占着份数和额度，发得稀"
+        )),
+        "{slow}"
+    );
+    // (what is no such count says nothing)
+    for odd in [json!([]), json!([0, 0, 0]), json!([3, 600]), json!("x"), json!({"n": 3})] {
+        assert!(line(odd.clone()).ends_with(plain), "{odd}");
+    }
+    let row = &races(&rec(json!([39, 1_529, 1_702])), "on", 0)[0];
+    assert_eq!((row["presend_told"].clone(), row["presend_slow"].clone()), (json!([39, 1_529, 1_702]), json!(true)));
+    assert!(races(&rec(json!([39, 296, 341])), "on", 0)[0].get("presend_slow").is_none());
+    // an order's wait for a fate: from its book's coming to the fate, and its look timed from the fate — a fate stamped
+    // before the book came (no such order is written; a record from elsewhere) is no wait: timed from the book as ever
+    let timed = |freed: Value| -> (Value, Value) {
+        let mut order = json!({"hash": "0x1", "state": "final", "final": "CANCELLED", "shares": 10.0, "limit": 0.58, "filled": 0.0,
+                               "at": start() - 18_000_000, "book_ts": 990, "seen_wall": 1_000, "look_wall": 1_030, "signed_wall": 1_031,
+                               "sent_wall": 1_033, "answered_wall": 1_080, "fresh": true, "first": true});
+        if !freed.is_null() {
+            order["freed_wall"] = freed;
+        }
+        let mut recs = rec(Value::Null);
+        recs.values_mut().next().unwrap().insert("orders".into(), json!([order]));
+        let row = races(&recs, "on", 0).remove(0);
+        let o = row.arr("orders")[0].clone();
+        (o.get("held").cloned().unwrap_or(Value::Null), o["wake"].clone())
+    };
+    assert_eq!(timed(Value::Null), (Value::Null, json!(30)));
+    assert_eq!(timed(json!(1_026)), (json!(26), json!(4)));
+    assert_eq!(timed(json!(1_000)), (json!(0), json!(30)));
+    assert_eq!(timed(json!(999)), (Value::Null, json!(30)));
+}
+
+#[test]
+fn the_median_of_the_words_is_kept_as_they_come_and_a_wait_no_clock_gives_is_left_out() {
+    run(async {
+        let r = presend_rig(2_000, &[("RULE_PRESEND_SHARES", "10"), ("RULE_PRESEND_PART", "5"), ("RULE_PRESEND_OVER_SHARES", "0")]).await;
+        for _ in 0..5 {
+            presend_turn(&r).await;
+            r.advance(50);
+        }
+        let hashes: Vec<(String, i64)> = (0..5).map(|i| (r.order(i).s("hash"), r.order(i).i("sent_wall"))).collect();
+        let gone = |hash: &str| json!({"type": "orderNotAccepted", "orderHash": hash, "reason": "noMarketMatch"});
+        let now = r.clock.get();
+        let hear = |i: usize, after: i64| r.me.borrow_mut().presend_fate(&gone(&hashes[i].0), hashes[i].1 + after, now);
+        // (from each one's own leaving, by the wall's clock: the replay's measure)
+        hear(0, 300);
+        assert_eq!(told(&r), json!([1, 300, 300]));
+        hear(1, 900);
+        assert_eq!(told(&r), json!([2, 600, 900]));
+        hear(2, 200);
+        assert_eq!(told(&r), json!([3, 300, 900]));
+        // one told before it left, and one a minute and more on: no measure of Predict — dropped as ever, counted in no median
+        hear(3, -5);
+        hear(4, taker::PRESEND_TOLD_MOST_MS + 1);
+        assert_eq!((told(&r), rec_i(&r, "presend_gone")), (json!([3, 300, 900]), 5));
+        let window = r.me.borrow().track.get(&slug_of(start())).cloned().unwrap();
+        assert_eq!(window.borrow().presend_told, Some((200, now)), "the last one heard: the pace's");
+        assert_eq!(window.borrow().presend_tolds, vec![200, 300, 900]);
+        // one Predict would not take for another reason: its window's pre-sending ends — not one that met nothing, not counted
+        presend_turn(&r).await;
+        // (the five told are off the record: the one just sent is its only order)
+        assert_eq!(r.created().len(), 6);
+        let (hash, left) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        let refused = json!({"type": "orderNotAccepted", "orderHash": hash, "reason": "insufficientCollateral"});
+        r.me.borrow_mut().presend_fate(&refused, left + 2_000, r.clock.get());
+        assert_eq!((told(&r), rec_i(&r, "presend_gone")), (json!([3, 300, 900]), 6));
+        assert_eq!(window.borrow().presend_told, Some((200, now)));
+        assert!(presend_over(&r), "{}", r.word());
+    });
+}
+
+#[test]
+fn only_the_look_a_fate_set_off_says_its_order_waited_for_it() {
+    run(async {
+        // the rule's 50 shares all on five pre-sent orders, an offer in sight that nothing is left for
+        async fn held() -> (Rig, Vec<String>) {
+            let r = presend_rig(2_000, &[]).await;
+            for _ in 0..5 {
+                presend_turn(&r).await;
+                r.advance(50);
+            }
+            r.push(MID, book(&[("0.55", "100")], &[]));
+            r.sends().await;
+            let hashes = (0..5).map(|i| r.order(i).s("hash")).collect();
+            (r, hashes)
+        }
+        let own = |r: &Rig| -> Vec<Obj> {
+            let t = r.me.borrow();
+            let rec = t.record(&slug_of(start()), Some("on")).expect("a record");
+            crate::rules::orders(rec).filter(|o| !o.t("presend")).cloned().collect()
+        };
+        let key = crate::rules::rid(&slug_of(start()), "on");
+        // one of them dropped — 10 shares free — and, before the look that sets off, a new book: its order left on that
+        // book's coming, and says nothing of a wait
+        let (r, hashes) = held().await;
+        assert_eq!(own(&r).len(), 0, "{}", r.word());
+        r.me.borrow_mut().drop_presend(&key, &hashes[0]);
+        crate::sync::sleep(0.005).await;
+        r.push(MID, book(&[("0.55", "90")], &[]));
+        r.sends().await;
+        let orders = own(&r);
+        assert_eq!((orders.len(), orders[0].f("shares"), orders[0].has("freed_wall")), (1, 10.0, false), "{orders:?}");
+        // the same with no new book: the look the dropping set off — its order waited for it
+        let (r, hashes) = held().await;
+        r.me.borrow_mut().drop_presend(&key, &hashes[0]);
+        presend_turn(&r).await;
+        r.sends().await;
+        let orders = own(&r);
+        assert_eq!((orders.len(), orders[0].f("shares"), orders[0].has("freed_wall")), (1, 10.0, true), "{orders:?}");
+        // a fate long before the look (2 s and more: no look of its setting off) says nothing of that look's order
+        let (r, hashes) = held().await;
+        let window = r.me.borrow().track.get(&slug_of(start())).cloned().unwrap();
+        window.borrow_mut().freed = crate::util::now_ms();
+        crate::sync::sleep(2.02).await;
+        r.me.borrow_mut().drop_presend(&key, &hashes[0]);
+        presend_turn(&r).await;
+        r.sends().await;
+        let orders = own(&r);
+        assert_eq!((orders.len(), orders[0].f("shares"), orders[0].has("freed_wall")), (1, 10.0, false), "{orders:?}");
+    });
+}
+
+/// What a turn of the pre-sent orders' clock costs while three are on their way and the next waits — with 90 days of windows
+/// on record and both of the day's caps set —: as ever (Predict's word on time), with a late word and the next not yet due
+/// by its pace, and with a late word and the next due but without room:
+/// `cargo test --release bench_the_pre_send_turn -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_the_pre_send_turn() {
+    run(async {
+        for (name, told, late) in [("word on time           ", None, 60), ("late word, not yet due ", Some(1_500), 60), ("late word, due, no room", Some(1_500), 600)] {
+            let mut pairs = THREE.to_vec();
+            pairs.extend([("RULE_MAX_DAY_USD", "5000"), ("RULE_MAX_DAILY_LOSS_USD", "50000")]);
+            let r = presend_rig(2_000, &pairs).await;
+            history(&r, 90 * 24, 3_600_000);
+            word_after(&r, 60_000);
+            assert_eq!(left_at(&r, 100).await, [0, 50, 100]);
+            r.advance(late);
+            let window = r.me.borrow().track.get(&slug_of(start())).cloned().unwrap();
+            window.borrow_mut().presend_told = told.map(|took| (took, r.clock.get()));
+            let n = 20_000;
+            let began = std::time::Instant::now();
+            for _ in 0..n {
+                taker::presend::presend_tick(&r.me);
+            }
+            let took = began.elapsed().as_secs_f64() / n as f64 * 1e6;
+            assert_eq!(r.created().len(), 3, "none more left");
+            eprintln!("{name}: {took:.2} µs a turn ({} records) — {}", r.me.borrow().recs.len(), r.word());
+        }
+    });
+}

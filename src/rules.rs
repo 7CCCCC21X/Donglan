@@ -1130,6 +1130,14 @@ pub fn races_first(recs: &impl Rows, mode: &str, since_ms: i64, most: usize) -> 
         // (RULE_PRESEND_MS: the orders sent before the offer showed, and those of them that bought nothing — dropped)
         row.insert("presend_sent".into(), json!(r.i("presend_sent")));
         row.insert("presend_gone".into(), json!(r.i("presend_gone")));
+        // (how long Predict's word of those took from each one's leaving, ms: their count, median and longest)
+        if let Some(told) = r.get("presend_told").filter(|t| t.is_array()) {
+            row.insert("presend_told".into(), told.clone());
+            // (slow by the median: said so in the line, and on the page)
+            if told.get(1).and_then(Value::as_i64).is_some_and(|middle| middle >= crate::taker::PRESEND_SLOW_MS) {
+                row.insert("presend_slow".into(), json!(true));
+            }
+        }
         let mut out_orders = vec![];
         for o in &ords {
             let mut x = Obj::new();
@@ -1165,13 +1173,16 @@ pub fn races_first(recs: &impl Rows, mode: &str, since_ms: i64, most: usize) -> 
                 "own".into(),
                 opt_i(if both("sent_wall", "seen_wall") { Some(o.i("sent_wall") - o.i("seen_wall")) } else { None }),
             );
+            // (held back with its book in hand: the window's shares were on pre-sent orders, and it left when Predict's word of
+            // one freed them — that wait is Predict's, not the taker's; the look that word set off is timed from it)
+            let freed = Some(o.i("freed_wall")).filter(|f| both("freed_wall", "seen_wall") && *f >= o.i("seen_wall"));
+            if let Some(f) = freed {
+                x.insert("held".into(), json!(f - o.i("seen_wall")));
+            }
+            let woken = freed.unwrap_or(o.i("seen_wall"));
             x.insert(
                 "wake".into(),
-                opt_i(if both("look_wall", "seen_wall") && o.i("look_wall") >= o.i("seen_wall") {
-                    Some(o.i("look_wall") - o.i("seen_wall"))
-                } else {
-                    None
-                }),
+                opt_i(if both("look_wall", "seen_wall") && o.i("look_wall") >= woken { Some(o.i("look_wall") - woken) } else { None }),
             );
             x.insert(
                 "prep".into(),
@@ -1245,6 +1256,26 @@ pub fn closed_by_predict(o: &Obj) -> Value {
     json!(if o.t("closed_as") { o.s("closed_as") } else { "?".to_string() })
 }
 
+/// An order held back with its book in hand until Predict's word of a pre-sent order left it shares: what that wait is called.
+pub const HELD_FOR: &str = "等预发单的结果";
+
+/// The pre-sent orders' words in a race's line: how long Predict's word that one met nothing took from its leaving, by the
+/// median — and, PRESEND_SLOW_MS or more, that it was slow and what that does ("" for a record that has none).
+fn told_text(row: &Obj) -> String {
+    let told: Vec<i64> = row.arr("presend_told").iter().filter_map(Value::as_i64).collect();
+    let [n, middle, longest] = told[..] else { return String::new() };
+    if n <= 0 {
+        return String::new();
+    }
+    if !row.t("presend_slow") {
+        return format!("，撤单消息中位 {middle} ms");
+    }
+    format!(
+        "，撤单消息中位 {middle} ms、最长 {longest} ms ⚠️ 慢（平时约 {} ms）：消息到之前每张预发单都占着份数和额度，发得稀",
+        crate::taker::PRESEND_FLIGHT_MS
+    )
+}
+
 /// A race's line (races()): race_body(), and the morning's pre-break premium where the row has it (the break's first window).
 pub fn race_text(row: &Obj) -> String {
     let mut text = race_body(row);
@@ -1305,7 +1336,11 @@ fn race_body(row: &Obj) -> String {
     let ords: Vec<&Obj> = row.arr("orders").iter().filter_map(Value::as_object).collect();
     let (sent, gone) = (row.i("presend_sent"), row.i("presend_gone"));
     let presend = if sent > 0 {
-        format!("；预发 {sent} 张{}", if gone > 0 { format!("，{gone} 张没碰到卖单（Predict 撤了，没花钱）") } else { String::new() })
+        format!(
+            "；预发 {sent} 张{}{}",
+            if gone > 0 { format!("，{gone} 张没碰到卖单（Predict 撤了，没花钱）") } else { String::new() },
+            told_text(row)
+        )
     } else {
         String::new()
     };
@@ -1376,7 +1411,9 @@ fn race_body(row: &Obj) -> String {
             parts.push(if o.t("rest") { format!("REST 读到 {l} ms") } else { format!("推送 {l} ms") });
         }
         if let (Some(own), true) = (num("own"), by_book) {
-            let mut split: Vec<String> = [("到达→开始处理", "wake"), ("处理→签好", "prep"), ("签好→发出", "out")]
+            // (held back for a pre-sent order's fate: said as that — the taker began at once when the word came)
+            let wake = if num("held").is_some() { "消息到→开始处理" } else { "到达→开始处理" };
+            let mut split: Vec<String> = [(HELD_FOR, "held"), (wake, "wake"), ("处理→签好", "prep"), ("签好→发出", "out")]
                 .iter()
                 .filter_map(|(name, key)| num(key).map(|v| format!("{name} {v} ms")))
                 .collect();
@@ -1681,7 +1718,12 @@ pub fn speed_stats(recs: &impl Rows, since_ms: i64) -> Option<Obj> {
         return None;
     }
     let marked = rows.iter().any(|o| o.has("fresh"));
-    let quick: Vec<&Obj> = if marked { rows.iter().copied().filter(|o| o.t("fresh")).collect() } else { rows.clone() };
+    // (one held back until a pre-sent order's fate left it shares — freed_wall — left on that word, not on its book's coming)
+    let quick: Vec<&Obj> = if marked {
+        rows.iter().copied().filter(|o| o.t("fresh") && !o.t("freed_wall")).collect()
+    } else {
+        rows.clone()
+    };
     let seen = |rest: bool| -> Vec<i64> {
         rows.iter()
             .filter(|o| o.t("book_ts") && o.t("seen_wall") && (o.sv("via") == "rest") == rest)

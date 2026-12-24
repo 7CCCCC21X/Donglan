@@ -22,6 +22,7 @@ mod opening;
 mod review;
 mod second;
 mod service;
+mod spread;
 mod timing;
 
 pub const KEY: &str = "0x4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c";
