@@ -13,30 +13,49 @@ pub const STREAM_IDLE: &str = "待命（现在没有要盯的市场，下一场�
 /// The quiet an update wants ahead of it: its build and its tests on the machine, and the restart at their end (ms).
 pub const RESTART_QUIET_MS: i64 = 20 * 60_000;
 
+/// How a pre-sent order's wait broken down reads (rules::split_text): which of its parts being long says what. Predict's
+/// own time is its speed bump at the least — how long it holds every order that takes before deciding (the market's
+/// speedBump.delayMs: 250 ms on the gold markets, written beside it where the market states it) — and a millisecond or two
+/// (the trials, by Predict's stamps: 151 ms on a market with 150); the stamps are Predict's clock, this side's beside them —
+/// the two apart, the wait is not broken into its way there and its way back (rules::word_parts), and the line says how
+/// much of it was neither Predict's own time (rules::rest_of).
+pub const SPLIT_HOW: &str = "方括号里是这段等待拆开的各段（按 Predict 消息上的时间戳）：“收下→出结果”正常和减速带差不多长，\
+                             长出很多是 Predict 自己出结果慢；“出结果→送到”长是消息送过来慢；两边的钟对不上时不分去和回，\
+                             只写其余多少在路上";
+
 impl Taker {
     /// The real windows of the last day, and those to come, for whose pre-sent orders Predict's word came late — by its
     /// median PRESEND_SLOW_MS or more (their records' presend_told) —, the latest first (three named, the rest counted):
-    /// what that did, for the status ("" with none).
+    /// what that did, for the status ("" with none). Each with where its wait went, where Predict's stamps of its words
+    /// were kept (rules::record_split) — and then how to read that; with none of them broken down, where else to look.
     pub fn presend_slow_text(&self, now: i64) -> String {
-        let mut slow: Vec<(i64, String)> = self
+        let mut slow: Vec<(i64, String, bool)> = self
             .recs
             .values()
             .filter(|r| r.sv("mode") == "on" && r.i("start_ms") >= now - DAY_MS)
             .filter_map(|r| {
                 let middle = r.arr("presend_told").get(1).and_then(Value::as_i64).filter(|ms| *ms >= PRESEND_SLOW_MS)?;
                 let name = crate::rules::rule_of(&r.s("rule")).map(|x| x.name.to_string()).unwrap_or_else(|| r.s("rule"));
-                Some((r.i("start_ms"), format!("{} {name} 中位 {middle} ms", bj(r.i("start_ms"), true))))
+                let split = crate::rules::record_split(r);
+                let parts = if split.is_empty() { String::new() } else { format!("［{}{split}］", crate::rules::EACH_MIDDLE) };
+                Some((r.i("start_ms"), format!("{} {name} 中位 {middle} ms{parts}", bj(r.i("start_ms"), true)), !split.is_empty()))
             })
             .collect();
         if slow.is_empty() {
             return String::new();
         }
-        slow.sort_by_key(|(start, _)| std::cmp::Reverse(*start));
+        slow.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
         let all = slow.len();
-        let said: Vec<String> = slow.into_iter().take(3).map(|(_, text)| text).collect();
+        slow.truncate(3);
+        let said: Vec<&str> = slow.iter().map(|(_, text, _)| text.as_str()).collect();
+        let how = if slow.iter().any(|(.., split)| *split) {
+            SPLIT_HOW
+        } else {
+            "那一场回放里“往返”正常就是 Predict 慢，往返也慢就是网络慢"
+        };
         format!(
             "预发单：撤单消息来得慢（从发出到收到，平时约 {PRESEND_FLIGHT_MS} ms）——{}{}。消息到之前每张预发单都占着份数和额度，所以发得稀；\
-             这种时候程序把它们匀开发，不再连发几张再干等。那一场回放里“往返”正常就是 Predict 慢，往返也慢就是网络慢",
+             这种时候程序把它们匀开发，不再连发几张再干等。{how}",
             said.join("、"),
             if all > said.len() { format!(" 等 {all} 场") } else { String::new() }
         )

@@ -1474,6 +1474,16 @@ pub fn delay_fields(market: &Obj) -> Vec<String> {
     out
 }
 
+/// A market's speed bump: how long Predict holds an order that takes before it decides on it (its speedBump.delayMs, ms) —
+/// None where the market states none, or states it off.
+pub fn speed_bump(market: &Obj) -> Option<i64> {
+    let bump = market.get("speedBump")?;
+    if bump.get("enabled") == Some(&Value::Bool(false)) {
+        return None;
+    }
+    bump.get("delayMs").filter(|v| v.is_number() || v.is_string()).map(crate::util::as_i64).filter(|ms| *ms > 0)
+}
+
 /// The indexSet of the outcome a market settled on, numbered as parse_market numbers its outcomes; None for a split.
 pub fn won_index_set(market: &Obj, res: &Resolution) -> Option<i64> {
     let i = res.index?;

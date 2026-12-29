@@ -14,7 +14,7 @@
 //! The same for a chat (Telegram's /replay: run_chat): the listing names each recording by a command to tap
 //! (/replay_1209_0630_gold), neither --all nor --raw is sent, a recording past CHAT_MAX_BYTES is left to the command line, and
 //! the text is cut at CHAT_CHARS.
-use crate::rules::{Level, offered};
+use crate::rules::{EACH_MIDDLE, Level, offered, rest_of, split_text, word_parts};
 use crate::util::{BEIJING_MS, bj, bj_clock, g, median, wall};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -53,6 +53,19 @@ fn num(v: &Value, key: &str) -> f64 {
 
 fn text(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// A fate's line's stamp of Predict's own (``key`` "taken", "decided": its clock's ms); None where the line has none.
+fn stamp_at(v: &Value, key: &str) -> Option<i64> {
+    Some(int(v, key)).filter(|at| *at > 0)
+}
+
+/// A wait broken down (rules::word_parts, and the ``rest`` of it beside Predict's own time: rules::rest_of), as a line says
+/// it after the wait itself: in the line's own brackets, ``head`` before it ("" with nothing to say) — the market's speed
+/// bump (``set``: the window's line's, 0 with none) beside Predict's own time.
+fn split_note(head: &str, pair: Option<(f64, f64)>, bump: Option<f64>, rest: Option<f64>, set: i64) -> String {
+    let split = split_text(pair, bump, rest, Some(set));
+    if split.is_empty() { split } else { format!("［{head}{split}］") }
 }
 
 fn side_of(v: &Value, key: &str) -> Vec<Level> {
@@ -142,6 +155,13 @@ struct Pre {
     trip: Option<i64>,
     /// "nothing on offer" told this long after it left (ms; a recording of a version before this line was kept has none)
     told: Option<i64>,
+    /// where that wait went, by Predict's own stamps of the order (rules::word_parts): up to its deciding and from there to
+    /// the word's coming; and from its taking the order to its deciding, by its clock alone (a recording of a version
+    /// before the stamps were kept, or events that stated no time: neither)
+    pair: Option<(i64, i64)>,
+    bump: Option<i64>,
+    /// the rest of the wait beside that time of Predict's own: the two ways together (rules::rest_of)
+    rest: Option<i64>,
     /// known to have bought nothing, and nothing else said of it: a run of such is one line
     plain: bool,
 }
@@ -153,7 +173,8 @@ fn presends(lines: &[Value]) -> HashMap<String, Pre> {
     let mut out: HashMap<String, Pre> = HashMap::new();
     for l in lines {
         if text(l, "e") == "order" && int(l, "presend") > 0 && !text(l, "hash").is_empty() {
-            out.insert(text(l, "hash"), Pre { n: int(l, "presend"), sent: int(l, "t"), trip: None, told: None, plain: true });
+            let (n, sent) = (int(l, "presend"), int(l, "t"));
+            out.insert(text(l, "hash"), Pre { n, sent, trip: None, told: None, pair: None, bump: None, rest: None, plain: true });
         }
     }
     let fated = lines.iter().any(|l| matches!(text(l, "e").as_str(), "matched" | "gone"));
@@ -169,7 +190,11 @@ fn presends(lines: &[Value]) -> HashMap<String, Pre> {
                 }
                 taken.insert(hash);
             }
-            "gone" if matches!(text(l, "reason").as_str(), "" | "noMarketMatch") => p.told = Some(int(l, "t") - p.sent),
+            "gone" if matches!(text(l, "reason").as_str(), "" | "noMarketMatch") => {
+                p.told = Some(int(l, "t") - p.sent);
+                (p.pair, p.bump) = word_parts(p.sent, int(l, "t"), stamp_at(l, "taken"), stamp_at(l, "decided"));
+                p.rest = rest_of(int(l, "t") - p.sent, p.bump);
+            }
             _ => p.plain = false,
         }
     }
@@ -179,21 +204,32 @@ fn presends(lines: &[Value]) -> HashMap<String, Pre> {
     out
 }
 
-/// A run of pre-sent orders that bought nothing (their "order" lines, in the order they left), as one line.
-fn folded(run: &[&Value], pre: &HashMap<String, Pre>, zero: i64) -> String {
+/// A run of pre-sent orders that bought nothing (their "order" lines, in the order they left), as one line (``set``: the
+/// market's speed bump, 0 with none).
+fn folded(run: &[&Value], pre: &HashMap<String, Pre>, zero: i64, set: i64) -> String {
     let at = format!("{:>9}", ms_of(int(run[0], "t") - zero));
     let what = |l: &Value| format!("{} 份 ≤{}¢", g(num(l, "shares")), g(num(l, "limit") * 100.0));
     let of = |pick: fn(&Pre) -> Option<i64>| -> Vec<f64> {
         run.iter().filter_map(|l| pre.get(&text(l, "hash")).and_then(pick)).map(|x| x as f64).collect()
     };
     let (mut trips, mut tolds) = (of(|p| p.trip), of(|p| p.told));
+    // (where the waits went: each part's own median — a run of one: its own)
+    let (mut up_to, mut ways) = (of(|p| p.pair.map(|x| x.0)), of(|p| p.pair.map(|x| x.1)));
+    let (mut bumps, mut rests) = (of(|p| p.bump), of(|p| p.rest));
+    let split = split_note(
+        if run.len() == 1 { "" } else { EACH_MIDDLE },
+        median(&mut up_to).zip(median(&mut ways)),
+        median(&mut bumps),
+        median(&mut rests),
+        set,
+    );
     if run.len() == 1 {
         let mut notes: Vec<String> = vec![];
         if let Some(t) = trips.first() {
             notes.push(format!("往返 {} ms", g(*t)));
         }
         if let Some(t) = tolds.first() {
-            notes.push(format!("Predict 撤单的消息 {} ms 后到", g(*t)));
+            notes.push(format!("Predict 撤单的消息 {} ms 后到{split}", g(*t)));
         }
         let notes = if notes.is_empty() { String::new() } else { format!("（{}）", notes.join("，")) };
         return format!("{at}  我们  预发第 {} 张（{}）：没碰到卖单{notes}", int(run[0], "presend"), what(run[0]));
@@ -215,7 +251,7 @@ fn folded(run: &[&Value], pre: &HashMap<String, Pre>, zero: i64) -> String {
         out += &format!("｜往返中位 {} ms", g(m));
     }
     if let Some(m) = median(&mut tolds) {
-        out += &format!("｜Predict 撤单的消息中位 {} ms 后到", g(m));
+        out += &format!("｜Predict 撤单的消息中位 {} ms 后到{split}", g(m));
     }
     out
 }
@@ -231,6 +267,8 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
     let side = if text(&head, "side") == "down" { "down" } else { "up" };
     let limit_cents = int(&head, "limit");
     let limit = Decimal::from(limit_cents) / Decimal::from(100);
+    // (the market's speed bump, where its line states one: beside Predict's own time on a pre-sent order)
+    let set = int(&head, "bump");
     let mut within: Vec<&Value> = lines.iter().filter(|l| from <= int(l, "t") && int(l, "t") <= to).collect();
     // (told in the order of this side's clock; within a millisecond: the book, who else had it, then what we did on it)
     let rank = |l: &Value| RANKS.iter().position(|e| text(l, "e") == *e).unwrap_or(RANKS.len());
@@ -296,8 +334,12 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
             n if n > 0 => format!("预发第 {n} 张"),
             _ => "预发单".to_string(),
         };
+        // (and where that wait went, by Predict's own stamps on the line)
         let since = if int(l, "sent_wall") > 0 {
-            format!("（发出后 {} ms 得知）", t - int(l, "sent_wall"))
+            let (pair, bump) = word_parts(int(l, "sent_wall"), t, stamp_at(l, "taken"), stamp_at(l, "decided"));
+            let (pair, rest) = (pair.map(|(up_to, way)| (up_to as f64, way as f64)), rest_of(t - int(l, "sent_wall"), bump));
+            let split = split_note("", pair, bump.map(|ms| ms as f64), rest.map(|ms| ms as f64), set);
+            format!("（发出后 {} ms 得知{split}）", t - int(l, "sent_wall"))
         } else {
             String::new()
         };
@@ -447,14 +489,14 @@ pub fn timeline(lines: &[Value], opts: &Opts) -> String {
         };
         if let Some(said) = said {
             if !run.is_empty() {
-                body.push(folded(&run, &pre, zero));
+                body.push(folded(&run, &pre, zero, set));
                 run.clear();
             }
             body.push(said);
         }
     }
     if !run.is_empty() {
-        body.push(folded(&run, &pre, zero));
+        body.push(folded(&run, &pre, zero, set));
     }
     out.push_str(&format!(
         "这一段 {}–{}（北京时间）：盘口变化 {books} 次（推送 {pushes}、REST {reads}），其中 ≤{limit_cents}¢ 的卖单变了 {moved} 次；我们的订单事件 {ours} 条\n",

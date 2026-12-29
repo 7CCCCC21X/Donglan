@@ -7186,7 +7186,187 @@ fn a_pre_sent_order_is_recorded_as_one_and_its_fate_when_the_wallet_s_event_came
         // with recording off nothing is kept, and nothing asks for it
         r.me.borrow_mut().recorder = None;
         let key = crate::rules::rid(&slug_of(start()), "on");
-        r.me.borrow().record_fate(&key, &third, "matched", left3 + 150, crate::obj! {"planned" => json!(4.0)});
+        r.me.borrow().record_fate(&key, &third, "matched", left3 + 150, crate::obj! {"planned" => json!(4.0)}, [None, None]);
+    });
+}
+
+#[test]
+fn a_fate_s_line_keeps_predict_s_own_stamps_and_the_replay_says_where_the_wait_went() {
+    run(async {
+        let (r, dir) = recording_rig("record-stamps", &[]);
+        // (found, as Rig::found() has it — the market stating its speed bump: the window's line keeps it, for the replay to
+        // set Predict's own time beside)
+        {
+            let mut t = r.me.borrow_mut();
+            let now = t.now();
+            t.plan(now);
+            t.planned_ms = now;
+        }
+        r.api.list(MID, &slug_of(start()), "OPEN");
+        r.api.markets.borrow_mut().get_mut(MID).expect("the market listed").insert("speedBump".into(), json!({"delayMs": 150}));
+        flow::turn(&r.me).await;
+        {
+            let t = r.me.borrow();
+            t.track.get(&slug_of(start())).unwrap().borrow_mut().open_ms = t.now();
+        }
+        let r = with_feed(presend_quiet(r).await);
+        *r.api.feed.borrow_mut() = None; // (the stand-in tells nothing of its own: the events here are handed over by hand)
+        let file = dir.join("books").join(format!("{}.jsonl", slug_of(start())));
+        let written = || {
+            assert!(r.me.borrow().recorder.as_ref().unwrap().flush(5.0));
+            crate::replay::read(&file)
+        };
+        let fates = |lines: &[Value]| -> Vec<Value> {
+            lines.iter().filter(|l| l["e"] == "matched" || l["e"] == "gone").cloned().collect()
+        };
+        let whole = crate::replay::Opts { all: true, ..Default::default() };
+        let feed = r.me.borrow().presend_feed.clone();
+        let hand = |events: Vec<(i64, Value)>| {
+            let feed = feed.clone().or_else(|| r.me.borrow().presend_feed.clone()).expect("the wallet's events open");
+            feed.events.borrow_mut().extend(events);
+        };
+        // the first: taken 25 ms after it left and decided 151 ms on, by Predict's stamps — its word here 420 ms after it left
+        presend_turn(&r).await;
+        let (first, left) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        hand(vec![
+            (left + 60, json!({"type": "orderAccepted", "orderHash": first, "timestamp": left + 25})),
+            (left + 420, json!({"type": "orderNotAccepted", "orderHash": first, "reason": "noMarketMatch", "timestamp": left + 176})),
+        ]);
+        r.advance(50);
+        presend_turn(&r).await;
+        let lines = written();
+        assert_eq!(
+            fates(&lines),
+            [json!({"e": "gone", "t": left + 420, "hash": first, "reason": "noMarketMatch", "presend": 1, "sent_wall": left,
+                    "taken": left + 25, "decided": left + 176})]
+        );
+        let heads: Vec<&Value> = lines.iter().filter(|l| l["e"] == "window").collect();
+        assert!(!heads.is_empty() && heads.iter().all(|h| h["bump"] == json!(150)), "{heads:?}");
+        // (alone in its run — the second has no fate yet —: its own numbers, no median named)
+        let text = crate::replay::timeline(&lines, &whole);
+        let said = "ms，Predict 撤单的消息 420 ms 后到［发出→Predict 出结果 176 ms（收下→出结果 151 ms，减速带 150 ms）、出结果→送到 244 ms］）\n";
+        assert!(text.contains("  我们  预发第 1 张（10 份 ≤58¢）：没碰到卖单（往返 ") && text.contains(said), "{text}");
+        assert!(!text.contains("各段中位"), "{text}");
+        // the second (the turn above sent it): no event of its taking — the line keeps the stamp it has
+        let (second, left2) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        let word = json!({"type": "orderNotAccepted", "orderHash": second, "reason": "noMarketMatch", "timestamp": left2 + 190});
+        hand(vec![(left2 + 440, word)]);
+        r.advance(50);
+        presend_turn(&r).await;
+        // the third: taken, by an event that states when — its fate by one that states no time
+        let (third, left3) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        hand(vec![
+            (left3 + 50, json!({"type": "orderAccepted", "orderHash": third, "timestamp": left3 + 20})),
+            (left3 + 300, json!({"type": "orderNotAccepted", "orderHash": third, "reason": "noMarketMatch"})),
+        ]);
+        r.advance(50);
+        presend_turn(&r).await;
+        // the fourth matched: Predict's plan 880 ms after it took the order, its word 20 ms on the way
+        let (fourth, left4) = (r.order(0).s("hash"), r.order(0).i("sent_wall"));
+        hand(vec![
+            (left4 + 45, json!({"type": "orderAccepted", "orderHash": fourth, "timestamp": left4 + 20})),
+            (left4 + 920, json!({"type": "orderMarketMatchPlan", "orderHash": fourth, "plannedFill": "4000000000000000000",
+                                 "timestamp": left4 + 900})),
+        ]);
+        r.advance(50);
+        presend_turn(&r).await;
+        let lines = written();
+        assert_eq!(
+            fates(&lines)[1..],
+            [
+                json!({"e": "gone", "t": left2 + 440, "hash": second, "reason": "noMarketMatch", "presend": 2, "sent_wall": left2,
+                       "decided": left2 + 190}),
+                json!({"e": "gone", "t": left3 + 300, "hash": third, "reason": "noMarketMatch", "presend": 3, "sent_wall": left3,
+                       "taken": left3 + 20}),
+                json!({"e": "matched", "t": left4 + 920, "hash": fourth, "planned": 4.0, "presend": 4, "sent_wall": left4,
+                       "taken": left4 + 20, "decided": left4 + 900}),
+            ]
+        );
+        assert!(r.me.borrow().presend_taken.is_empty());
+        // the replay: the three that met nothing as one line — each part's own median, over those that have it (the waits'
+        // 300, 420, 440: 420; up to the deciding 176, 190: 183; from there 244, 250: 247; Predict's own time: the first's)
+        let text = crate::replay::timeline(&lines, &whole);
+        for part in [
+            "  我们  预发第 1–3 张（3 张，每张 10 份 ≤58¢）：都没碰到卖单｜最后一张 ",
+            "｜Predict 撤单的消息中位 420 ms 后到［各段中位：发出→Predict 出结果 183 ms（收下→出结果 151 ms，减速带 150 ms）、出结果→送到 247 ms］\n",
+            "  我们  预发第 4 张碰到卖单：Predict 计划成交 4 份（发出后 920 ms \
+             得知［发出→Predict 出结果 900 ms（收下→出结果 880 ms，减速带 150 ms）、出结果→送到 20 ms］）\n",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        // (the record: the counts and medians of the two that met nothing with a stamp of their fate, the one of them with
+        // one of its taking — Predict's own 151 ms of its 420, and the rest of them: 269 — and the market's speed bump
+        // beside; the race's line says them so)
+        {
+            let t = r.me.borrow();
+            let rec = t.record(&slug_of(start()), Some("on")).expect("the record");
+            assert_eq!(
+                [rec.get("presend_told"), rec.get("presend_parts"), rec.get("presend_bump"), rec.get("speed_bump")],
+                [Some(&json!([3, 420, 440])), Some(&json!([2, 183, 247])), Some(&json!([1, 151, 269])), Some(&json!(150))]
+            );
+            let line = crate::rules::race_text(&crate::rules::races(&t.recs, "on", 0)[0]);
+            let said = "，撤单消息中位 420 ms［各段中位：发出→Predict 出结果 183 ms（收下→出结果 151 ms，减速带 150 ms）、出结果→送到 247 ms］";
+            assert!(line.contains(said), "{line}");
+        }
+        // one Predict would not take, and stamps that fit no wait: each line says what its own stamps give — a line with
+        // none, as ever
+        let (m, s) = (moment(), start());
+        let head = json!({"e": "window", "t": m - 5_000, "name": "黄金 15分涨跌 06:00–06:15", "rule": "gold_shut",
+                          "rule_name": "黄金休市 4 档", "side": "up", "start": s, "moment": m, "limit": 58, "shares": 50});
+        let order = |n: i64, at: i64| {
+            json!({"e": "order", "t": at, "hash": format!("0x{n}"), "shares": 10.0, "limit": 0.58, "presend": n})
+        };
+        let fate = |n: i64, e: &str, at: i64, sent: i64, more: Value| {
+            let mut l = json!({"e": e, "t": at, "hash": format!("0x{n}"), "presend": n, "sent_wall": sent});
+            for (k, v) in more.as_object().unwrap() {
+                l[k] = v.clone();
+            }
+            l
+        };
+        let lines = vec![
+            head,
+            order(1, m + 2_000),
+            fate(1, "gone", m + 2_400, m + 2_000, json!({"reason": "insufficientCollateral", "taken": m + 2_030,
+                                                         "decided": m + 2_100})),
+            order(2, m + 2_050),
+            fate(2, "matched", m + 2_500, m + 2_050, json!({"planned": 10.0, "decided": m + 2_300})),
+            order(3, m + 2_100),
+            fate(3, "matched", m + 2_600, m + 2_100, json!({"planned": 10.0, "taken": m + 2_700, "decided": m + 2_900})),
+            order(4, m + 2_150),
+            fate(4, "matched", m + 2_700, m + 2_150, json!({"planned": 10.0, "taken": m + 2_180})),
+            order(5, m + 2_200),
+            fate(5, "gone", m + 2_650, m + 2_200, json!({"reason": "noMarketMatch", "taken": m + 2_700, "decided": m + 2_900})),
+            // (Predict's clock behind this side's: taken, by its stamp, 10 ms before the order left — its deciding within the wait)
+            order(6, m + 2_250),
+            fate(6, "matched", m + 2_550, m + 2_250, json!({"planned": 10.0, "taken": m + 2_240, "decided": m + 2_490})),
+            // (… and well ahead of it, for two that met nothing one after the other: one line, each part's own median)
+            order(7, m + 2_300),
+            fate(7, "gone", m + 2_700, m + 2_300, json!({"reason": "noMarketMatch", "taken": m + 2_800, "decided": m + 3_050})),
+            order(8, m + 2_350),
+            fate(8, "gone", m + 2_810, m + 2_350, json!({"reason": "noMarketMatch", "taken": m + 2_850, "decided": m + 3_110})),
+        ];
+        // (this window's line states no speed bump: none said)
+        let text = crate::replay::timeline(&lines, &whole);
+        assert!(!text.contains("减速带"), "{text}");
+        for part in [
+            "  我们  预发第 1 张没买到：Predict 没接（insufficientCollateral）（发出后 400 ms \
+             得知［发出→Predict 出结果 100 ms（收下→出结果 70 ms）、出结果→送到 300 ms］）\n",
+            "  我们  预发第 2 张碰到卖单：Predict 计划成交 10 份（发出后 450 ms 得知［发出→Predict 出结果 250 ms、出结果→送到 200 ms］）\n",
+            // (the two clocks apart — a stamp past the word's coming, or before the order's leaving —: the wait is not broken
+            // into its two ways; Predict's own time, and the rest of the wait beside it)
+            "  我们  预发第 3 张碰到卖单：Predict 计划成交 10 份（发出后 500 ms \
+             得知［Predict 收下→出结果 200 ms、其余 300 ms 在去和回的路上］）\n",
+            "  我们  预发第 4 张碰到卖单：Predict 计划成交 10 份（发出后 550 ms 得知）\n",
+            "  我们  预发第 5 张（10 份 ≤58¢）：没碰到卖单（Predict 撤单的消息 450 ms \
+             后到［Predict 收下→出结果 200 ms、其余 250 ms 在去和回的路上］）\n",
+            "  我们  预发第 6 张碰到卖单：Predict 计划成交 10 份（发出后 300 ms \
+             得知［Predict 收下→出结果 250 ms、其余 50 ms 在去和回的路上］）\n",
+            // (the waits' 400 and 460: 430; Predict's own 250 and 260: 255; the rests' 150 and 200: 175)
+            "  我们  预发第 7–8 张（2 张，每张 10 份 ≤58¢）：都没碰到卖单｜",
+            "｜Predict 撤单的消息中位 430 ms 后到［各段中位：Predict 收下→出结果 255 ms、其余 175 ms 在去和回的路上］\n",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
     });
 }
 

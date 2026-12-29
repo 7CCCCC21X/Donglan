@@ -1137,6 +1137,11 @@ pub fn races_first(recs: &impl Rows, mode: &str, since_ms: i64, most: usize) -> 
             if told.get(1).and_then(Value::as_i64).is_some_and(|middle| middle >= crate::taker::PRESEND_SLOW_MS) {
                 row.insert("presend_slow".into(), json!(true));
             }
+            // (where that wait went, by Predict's own stamps: in words, for the line and the page alike)
+            let split = record_split(r);
+            if !split.is_empty() {
+                row.insert("presend_split".into(), json!(split));
+            }
         }
         let mut out_orders = vec![];
         for o in &ords {
@@ -1259,20 +1264,86 @@ pub fn closed_by_predict(o: &Obj) -> Value {
 /// An order held back with its book in hand until Predict's word of a pre-sent order left it shares: what that wait is called.
 pub const HELD_FOR: &str = "等预发单的结果";
 
+/// Where a pre-sent order's wait for Predict's word went, by Predict's own stamps of the order — when it took it
+/// (``taken``) and when it decided (``decided``; its clock's ms, either not stated: None) —, the order having left at
+/// ``left`` and the word come at ``arrived`` (this side's clock's ms): from the leaving to the deciding and from there to the
+/// coming — the two only when the stamps lie within the wait, the taking's not before the leaving either (two clocks that
+/// go together: Predict's a few tens of ms off this side's, and the parts would say what no order did — taken before it
+/// left, told before it was decided; a wait past PRESEND_TOLD_MOST_MS is no measure at all) —, and from the taking to the
+/// deciding, by Predict's clock alone.
+pub fn word_parts(left: i64, arrived: i64, taken: Option<i64>, decided: Option<i64>) -> (Option<(i64, i64)>, Option<i64>) {
+    let most = crate::taker::PRESEND_TOLD_MOST_MS;
+    let Some(decided) = decided else { return (None, None) };
+    let together = left <= decided && decided <= arrived && arrived - left <= most && taken.is_none_or(|at| left <= at);
+    (together.then(|| (decided - left, arrived - decided)), taken.map(|at| decided - at).filter(|ms| (0..=most).contains(ms)))
+}
+
+/// The rest of a wait of ``took`` (this side's clock) beside Predict's own time on the order (``bump``, its clock: word_parts):
+/// the order's way there and the word's way back together — each a difference on one clock, so that how far the two clocks
+/// are apart is not in it. None without that time, or with one longer than the wait itself (no measure of it).
+pub fn rest_of(took: i64, bump: Option<i64>) -> Option<i64> {
+    bump.map(|own| took - own).filter(|ms| (0..=crate::taker::PRESEND_TOLD_MOST_MS).contains(ms))
+}
+
+/// word_parts() in words, as a line's own breakdown reads ("" with neither): the two waits that make up the whole, the
+/// one by Predict's clock alone inside the first — or by itself, the clocks not going together: then with the ``rest`` of
+/// the wait (rest_of(): both ways together), where there is one. Beside Predict's own time the market's speed bump
+/// (``set``, ms: predict::speed_bump), where it states one: what that time is at the least.
+pub fn split_text(pair: Option<(f64, f64)>, bump: Option<f64>, rest: Option<f64>, set: Option<i64>) -> String {
+    let own = bump.map(|ms| format!("收下→出结果 {} ms", g(ms)));
+    let beside = |before: &str, after: &str| match set.filter(|ms| *ms > 0 && bump.is_some()) {
+        Some(ms) => format!("{before}减速带 {ms} ms{after}"),
+        None => String::new(),
+    };
+    match (pair, own) {
+        (Some((up_to, way)), Some(own)) => {
+            format!("发出→Predict 出结果 {} ms（{own}{}）、出结果→送到 {} ms", g(up_to), beside("，", ""), g(way))
+        }
+        (Some((up_to, way)), None) => format!("发出→Predict 出结果 {} ms、出结果→送到 {} ms", g(up_to), g(way)),
+        (None, Some(own)) => {
+            let rest = rest.map(|ms| format!("、其余 {} ms 在去和回的路上", g(ms))).unwrap_or_default();
+            format!("Predict {own}{}{rest}", beside("（", "）"))
+        }
+        (None, None) => String::new(),
+    }
+}
+
+/// What the medians are called before a breakdown of several orders' waits: each wait's own, so they do not add up.
+pub const EACH_MIDDLE: &str = "各段中位：";
+
+/// A record's pre-sent orders' waits broken down (its presend_parts and presend_bump: counts and medians — the latter's
+/// third figure the rest of the wait's, where any was a measure — and its market's speed_bump), as split_text() says it —
+/// "" for a record that has neither (one from before they were kept, or whose events stated no time).
+pub fn record_split(rec: &Obj) -> String {
+    let nums = |name: &str| -> Vec<i64> { rec.arr(name).iter().filter_map(Value::as_i64).collect() };
+    let pair = match nums("presend_parts")[..] {
+        [n, up_to, way] if n > 0 && up_to >= 0 && way >= 0 => Some((up_to as f64, way as f64)),
+        _ => None,
+    };
+    let (bump, rest) = match nums("presend_bump")[..] {
+        [n, bump] if n > 0 && bump >= 0 => (Some(bump as f64), None),
+        [n, bump, rest] if n > 0 && bump >= 0 => (Some(bump as f64), Some(rest as f64).filter(|ms| *ms >= 0.0)),
+        _ => (None, None),
+    };
+    split_text(pair, bump, rest, Some(rec.i("speed_bump")))
+}
+
 /// The pre-sent orders' words in a race's line: how long Predict's word that one met nothing took from its leaving, by the
 /// median — and, PRESEND_SLOW_MS or more, that it was slow and what that does ("" for a record that has none). From the
-/// leaving to the coming: Predict's speed bump and the way there and back are both in it, and the line says which it counts.
+/// leaving to the coming: Predict's speed bump and the way there and back are both in it, and the line says which it counts
+/// — and, where Predict's stamps of its words were kept, where that wait went (the row's presend_split).
 fn told_text(row: &Obj) -> String {
     let told: Vec<i64> = row.arr("presend_told").iter().filter_map(Value::as_i64).collect();
     let [n, middle, longest] = told[..] else { return String::new() };
     if n <= 0 {
         return String::new();
     }
+    let split = if row.t("presend_split") { format!("［{EACH_MIDDLE}{}］", row.s("presend_split")) } else { String::new() };
     if !row.t("presend_slow") {
-        return format!("，撤单消息中位 {middle} ms");
+        return format!("，撤单消息中位 {middle} ms{split}");
     }
     format!(
-        "，撤单消息中位 {middle} ms、最长 {longest} ms ⚠️ 慢（从发出到收到，平时约 {} ms）：消息到之前每张预发单都占着份数和额度，发得稀",
+        "，撤单消息中位 {middle} ms、最长 {longest} ms{split} ⚠️ 慢（从发出到收到，平时约 {} ms）：消息到之前每张预发单都占着份数和额度，发得稀",
         crate::taker::PRESEND_FLIGHT_MS
     )
 }

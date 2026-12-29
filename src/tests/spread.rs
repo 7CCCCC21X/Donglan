@@ -30,7 +30,12 @@ fn word_after(r: &Rig, ms: i64) {
 const THREE: [(&str, &str); 3] = [("RULE_PRESEND_SHARES", "50"), ("RULE_PRESEND_PART", "3"), ("RULE_PRESEND_OVER_SHARES", "100")];
 
 fn told(r: &Rig) -> Value {
-    r.me.borrow().record(&slug_of(start()), Some("on")).and_then(|rec| rec.get("presend_told").cloned()).unwrap_or(Value::Null)
+    part(r, "presend_told")
+}
+
+/// One of the window's real record's counts of its pre-sent orders' waits (null without it).
+fn part(r: &Rig, name: &str) -> Value {
+    r.me.borrow().record(&slug_of(start()), Some("on")).and_then(|rec| rec.get(name).cloned()).unwrap_or(Value::Null)
 }
 
 fn race(r: &Rig) -> String {
@@ -47,8 +52,12 @@ fn with_predict_s_word_on_time_the_pre_sent_orders_go_at_the_interval_set_as_eve
         assert_eq!(left_at(&r, 640).await, [0, 50, 100, 260, 310, 360, 520, 570, 620], "{}", r.word());
         assert!(!r.word().contains("匀开发"), "{}", r.word());
         assert_eq!(told(&r), json!([6, 259, 259]));
+        // (where each wait went, by the stand-in's stamps: the order taken 1 ms after it left, decided 250 ms on — its
+        // speed bump —, the word 8 ms on its way; the rest of the 259 beside those 250: the 9 ms of the two ways)
+        assert_eq!((part(&r, "presend_parts"), part(&r, "presend_bump")), (json!([6, 251, 8]), json!([6, 250, 9])));
         let text = race(&r);
-        assert!(text.contains("没碰到卖单（Predict 撤了，没花钱），撤单消息中位 259 ms"), "{text}");
+        let said = "没碰到卖单（Predict 撤了，没花钱），撤单消息中位 259 ms［各段中位：发出→Predict 出结果 251 ms（收下→出结果 250 ms）、出结果→送到 8 ms］｜";
+        assert!(text.contains(said), "{text}");
         assert!(!text.contains("⚠️"), "{text}");
         let t = r.me.borrow();
         assert_eq!(t.presend_slow_text(t.now()), "");
@@ -70,21 +79,30 @@ fn pre_sent_orders_leave_evenly_once_predict_s_word_of_them_comes_late() {
         assert_eq!(r.me.borrow().record(&slug_of(start()), Some("on")).map(held), Some(150.0), "three on their way, never more");
         // the record: how many were told, the median and the longest wait — on the race's line, and in the status for a day
         assert_eq!(told(&r), json!([6, 1_500, 1_500]));
+        // (and where each wait went, by the stand-in's own stamps: it took each order 1 ms after it left, decided 1 491 ms
+        // later, and its word was 8 ms on the way — the 9 ms of the two ways the rest of each wait)
+        assert_eq!((part(&r, "presend_parts"), part(&r, "presend_bump")), (json!([6, 1_492, 8]), json!([6, 1_491, 9])));
+        let split = "［各段中位：发出→Predict 出结果 1492 ms（收下→出结果 1491 ms）、出结果→送到 8 ms］";
         let text = race(&r);
         assert!(
-            text.contains(
-                "，撤单消息中位 1500 ms、最长 1500 ms ⚠️ 慢（从发出到收到，平时约 280 ms）：消息到之前每张预发单都占着份数和额度，发得稀"
-            ),
+            text.contains(&format!(
+                "，撤单消息中位 1500 ms、最长 1500 ms{split} ⚠️ 慢（从发出到收到，平时约 280 ms）：消息到之前每张预发单都占着份数和额度，发得稀"
+            )),
             "{text}"
         );
         {
             let t = r.me.borrow();
             let now = t.now();
             let slow = t.presend_slow_text(now);
-            assert!(slow.starts_with("预发单：撤单消息来得慢（从发出到收到，平时约 280 ms）——11-19 06:00 黄金休市 4 档 中位 1500 ms。"), "{slow}");
-            // (from the order's leaving to the word's coming — the way there and back is in it: which of the two it was is
-            // for the round trips to say, and the line says where to look, naming neither)
-            assert!(slow.ends_with("那一场回放里“往返”正常就是 Predict 慢，往返也慢就是网络慢") && !slow.contains("Predict 的撤单消息"), "{slow}");
+            let head = format!("预发单：撤单消息来得慢（从发出到收到，平时约 280 ms）——11-19 06:00 黄金休市 4 档 中位 1500 ms{split}。");
+            assert!(slow.starts_with(&head), "{slow}");
+            // (from the order's leaving to the word's coming — the way there and back is in it: which part it was the
+            // breakdown says, and the line how to read it — naming nobody before the numbers do)
+            let how = "方括号里是这段等待拆开的各段（按 Predict 消息上的时间戳）：“收下→出结果”正常和减速带差不多长，\
+                       长出很多是 Predict 自己出结果慢；“出结果→送到”长是消息送过来慢；两边的钟对不上时不分去和回，\
+                       只写其余多少在路上";
+            assert!(slow.ends_with(&format!("不再连发几张再干等。{how}")) && !slow.contains("Predict 的撤单消息"), "{slow}");
+            assert!(!slow.contains("往返"), "{slow}");
             assert!(t.status().contains(&format!("⚠️ {slow}")), "{}", t.status());
             // (a day past the window's start: no longer today's news)
             assert_eq!(t.presend_slow_text(start() + crate::util::DAY_MS), slow);
@@ -105,6 +123,22 @@ fn pre_sent_orders_leave_evenly_once_predict_s_word_of_them_comes_late() {
                 slow.contains("——11-19 07:15 黄金休市 4 档 中位 560 ms、11-19 06:30 黄金休市 4 档 中位 2000 ms、11-19 06:15 黄金休市 4 档 中位 900 ms 等 4 场。"),
                 "{slow}"
             );
+            // (none of the three named is broken down — records from before the stamps were kept —: where else to look,
+            // as ever, and nothing of brackets that are not there)
+            assert!(slow.ends_with("不再连发几张再干等。那一场回放里“往返”正常就是 Predict 慢，往返也慢就是网络慢"), "{slow}");
+            assert!(!slow.contains("方括号") && !slow.contains('［'), "{slow}");
+            // one of them broken down: said with it, and how to read it
+            let at = start() + 2 * 900_000;
+            let key = crate::rules::rid(&slug_of(at), "on");
+            t.recs.get_mut(&key).unwrap().insert("presend_bump".into(), json!([9, 1_840]));
+            let slow = t.presend_slow_text(t.now());
+            assert!(slow.contains("、11-19 06:30 黄金休市 4 档 中位 2000 ms［各段中位：Predict 收下→出结果 1840 ms］、11-19 06:15 "), "{slow}");
+            assert!(slow.ends_with("两边的钟对不上时不分去和回，只写其余多少在路上") && slow.contains("方括号里是这段等待拆开的各段"), "{slow}");
+            // (… with the rest of the wait beside Predict's own time, where the record has it: the two ways together)
+            t.recs.get_mut(&key).unwrap().insert("presend_bump".into(), json!([9, 1_840, 160]));
+            let slow = t.presend_slow_text(t.now());
+            let said = "中位 2000 ms［各段中位：Predict 收下→出结果 1840 ms、其余 160 ms 在去和回的路上］、11-19 06:15 ";
+            assert!(slow.contains(said), "{slow}");
         }
         // the word back to its usual 259 ms: the orders told late are still waited for at that pace, and once the last of them
         // is told the interval set is kept again — three within 100 ms as each comes free
@@ -333,6 +367,69 @@ fn the_race_s_line_says_how_long_predict_s_word_of_the_pre_sent_orders_took() {
     let row = &races(&rec(json!([39, 1_529, 1_702])), "on", 0)[0];
     assert_eq!((row["presend_told"].clone(), row["presend_slow"].clone()), (json!([39, 1_529, 1_702]), json!(true)));
     assert!(races(&rec(json!([39, 296, 341])), "on", 0)[0].get("presend_slow").is_none());
+    assert!(row.get("presend_split").is_none(), "a record from before the stamps were kept: no breakdown, none named");
+    // where the wait went, by Predict's own stamps (the record's presend_parts and presend_bump): after the wait itself, in
+    // the line's own brackets — each part's own median, said so
+    let with = |told: Value, parts: Value, bump: Value| -> crate::rules::Recs {
+        let mut recs = rec(told);
+        let one = recs.values_mut().next().unwrap();
+        for (name, v) in [("presend_parts", parts), ("presend_bump", bump)] {
+            if !v.is_null() {
+                one.insert(name.into(), v);
+            }
+        }
+        recs
+    };
+    let split = |told: Value, parts: Value, bump: Value| race_text(&races(&with(told, parts, bump), "on", 0)[0]);
+    let both = "发出→Predict 出结果 176 ms（收下→出结果 152 ms）、出结果→送到 251 ms";
+    let said = split(json!([42, 427, 1_098]), json!([42, 176, 251]), json!([42, 152]));
+    assert!(said.ends_with(&format!("{plain}，撤单消息中位 427 ms［各段中位：{both}］")), "{said}");
+    let said = split(json!([42, 427, 1_098]), json!([42, 176, 251]), Value::Null);
+    assert!(said.ends_with("，撤单消息中位 427 ms［各段中位：发出→Predict 出结果 176 ms、出结果→送到 251 ms］"), "{said}");
+    let said = split(json!([42, 427, 1_098]), Value::Null, json!([40, 152]));
+    assert!(said.ends_with("，撤单消息中位 427 ms［各段中位：Predict 收下→出结果 152 ms］"), "{said}");
+    // (the clocks apart, the wait itself not broken down: Predict's own time and the rest of the wait — the record's third
+    // figure, the two ways together —; not said beside the two parts, which say it themselves)
+    let said = split(json!([42, 427, 1_098]), Value::Null, json!([40, 152, 275]));
+    assert!(said.ends_with("，撤单消息中位 427 ms［各段中位：Predict 收下→出结果 152 ms、其余 275 ms 在去和回的路上］"), "{said}");
+    let said = split(json!([42, 427, 1_098]), Value::Null, json!([40, 152, 0]));
+    assert!(said.ends_with("［各段中位：Predict 收下→出结果 152 ms、其余 0 ms 在去和回的路上］"), "{said}");
+    let said = split(json!([42, 427, 1_098]), json!([42, 176, 251]), json!([42, 152, 275]));
+    assert!(said.ends_with(&format!("{plain}，撤单消息中位 427 ms［各段中位：{both}］")), "{said}");
+    // (a rest below nothing is none: Predict's own time alone)
+    let said = split(json!([42, 427, 1_098]), Value::Null, json!([40, 152, -1]));
+    assert!(said.ends_with("，撤单消息中位 427 ms［各段中位：Predict 收下→出结果 152 ms］"), "{said}");
+    // (slow: the breakdown before the warning — the numbers first, then what they did)
+    let said = split(json!([39, 560, 1_702]), json!([39, 176, 384]), json!([39, 152]));
+    assert!(
+        said.ends_with(&format!(
+            "{plain}，撤单消息中位 560 ms、最长 1702 ms［各段中位：发出→Predict 出结果 176 ms（收下→出结果 152 ms）、出结果→送到 384 ms］ ⚠️ \
+             慢（从发出到收到，平时约 280 ms）：消息到之前每张预发单都占着份数和额度，发得稀"
+        )),
+        "{said}"
+    );
+    // (the row: the words themselves, for the page to put in the same brackets under the same head)
+    let row = &races(&with(json!([42, 427, 1_098]), json!([42, 176, 251]), json!([42, 152])), "on", 0)[0];
+    assert_eq!(row["presend_split"], json!(both));
+    let page = format!(r#"" ms"+(x.presend_split?"［{}"+x.presend_split+"］":"")+(x.presend_slow?"#, crate::rules::EACH_MIDDLE);
+    assert!(crate::server::PAGE.contains(&page), "the page says it as the line does: {page}");
+    // (counts that are none, of none, or below nothing: no breakdown — and none without the wait itself)
+    for (parts, bump) in [
+        (json!([0, 176, 251]), json!([0, 152])),
+        (json!([42, 176]), json!([42])),
+        (json!([42, 176, 251, 9]), json!([42, 152, 9, 9])),
+        (json!([42, 176, 251, 9]), json!([0, 152, 9])),
+        (json!([42, 176, 251, 9]), json!([42, -152, 9])),
+        (json!([42, -1, 251]), json!([42, -152])),
+        (json!([42, 176, -1]), json!("x")),
+        (json!({"n": 42}), json!(152)),
+    ] {
+        let said = split(json!([42, 427, 1_098]), parts.clone(), bump.clone());
+        assert!(said.ends_with(&format!("{plain}，撤单消息中位 427 ms")), "{parts} {bump}: {said}");
+        assert!(races(&with(json!([42, 427, 1_098]), parts, bump), "on", 0)[0].get("presend_split").is_none());
+    }
+    let said = split(Value::Null, json!([42, 176, 251]), json!([42, 152]));
+    assert!(said.ends_with(plain), "{said}");
     // an order's wait for a fate: from its book's coming to the fate, and its look timed from the fate — a fate stamped
     // before the book came (no such order is written; a record from elsewhere) is no wait: timed from the book as ever
     let timed = |freed: Value| -> (Value, Value) {
@@ -390,6 +487,237 @@ fn the_median_of_the_words_is_kept_as_they_come_and_a_wait_no_clock_gives_is_lef
         assert_eq!((told(&r), rec_i(&r, "presend_gone")), (json!([3, 300, 900]), 6));
         assert_eq!(window.borrow().presend_told, Some((200, now)));
         assert!(presend_over(&r), "{}", r.word());
+    });
+}
+
+#[test]
+fn a_wait_is_broken_down_only_by_stamps_that_fit_it() {
+    use crate::rules::{rest_of, split_text, word_parts};
+    // an order that left at 1 000, its word come at 1 420: taken at 1 025 and decided at 1 176 by Predict's stamps
+    assert_eq!(word_parts(1_000, 1_420, Some(1_025), Some(1_176)), (Some((176, 244)), Some(151)));
+    // (no stamp of its taking: the wait's two parts all the same; none of its deciding: nothing to break it by)
+    assert_eq!(word_parts(1_000, 1_420, None, Some(1_176)), (Some((176, 244)), None));
+    assert_eq!(word_parts(1_000, 1_420, Some(1_025), None), (None, None));
+    assert_eq!(word_parts(1_000, 1_420, None, None), (None, None));
+    // (a part of no time at all is one: the stamp at either end)
+    assert_eq!(word_parts(1_000, 1_420, Some(1_000), Some(1_000)), (Some((0, 420)), Some(0)));
+    assert_eq!(word_parts(1_000, 1_420, Some(1_420), Some(1_420)), (Some((420, 0)), Some(0)));
+    // decided, by its stamp, before the order left or after the word came — two clocks that do not go together —: no
+    // wait is broken by it; Predict's own two stamps tell its own time all the same
+    assert_eq!(word_parts(1_000, 1_420, Some(1_300), Some(1_421)), (None, Some(121)));
+    assert_eq!(word_parts(1_000, 1_420, Some(900), Some(999)), (None, Some(99)));
+    assert_eq!(word_parts(1_000, 1_420, None, Some(999)), (None, None));
+    // (taken, by the stamps, after it was decided — or a minute and more before —: no time of Predict's)
+    assert_eq!(word_parts(1_000, 1_420, Some(1_177), Some(1_176)), (Some((176, 244)), None));
+    let most = taker::PRESEND_TOLD_MOST_MS;
+    assert_eq!(word_parts(1_000, 1_420, Some(1_176 - most - 1), Some(1_176)), (None, None));
+    assert_eq!(word_parts(1_000, 1_420, Some(1_176 - most), Some(1_176)), (None, Some(most)));
+    // taken, by its stamp, before the order left — Predict's clock behind this side's by more than the order's way there,
+    // though its deciding still falls within the wait —: the parts would say what no order did (its way to Predict and
+    // the speed bump together shorter than the speed bump); no wait broken, Predict's own time all the same
+    assert_eq!(word_parts(1_000, 1_420, Some(999), Some(1_249)), (None, Some(250)));
+    assert_eq!(word_parts(1_000, 1_420, Some(1_000), Some(1_250)), (Some((250, 170)), Some(250)));
+    // (a wait longer than any is one: no measure, as the wait itself is none)
+    assert_eq!(word_parts(1_000, 1_000 + most, None, Some(1_176)), (Some((176, most - 176)), None));
+    assert_eq!(word_parts(1_000, 1_001 + most, Some(1_025), Some(1_176)), (None, Some(151)));
+    // (the word come before the order left: nothing)
+    assert_eq!(word_parts(1_420, 1_000, None, Some(1_176)), (None, None));
+    // in words: the two parts that make up the wait, Predict's own inside the first — or by itself
+    assert_eq!(split_text(Some((176.0, 244.0)), Some(151.0), None, None), "发出→Predict 出结果 176 ms（收下→出结果 151 ms）、出结果→送到 244 ms");
+    assert_eq!(split_text(Some((176.0, 244.0)), None, None, None), "发出→Predict 出结果 176 ms、出结果→送到 244 ms");
+    assert_eq!(split_text(None, Some(151.0), None, None), "Predict 收下→出结果 151 ms");
+    assert_eq!(split_text(None, None, None, None), "");
+    // (a median of two: said to the half)
+    assert_eq!(
+        split_text(Some((176.5, 0.0)), Some(150.5), None, None),
+        "发出→Predict 出结果 176.5 ms（收下→出结果 150.5 ms）、出结果→送到 0 ms"
+    );
+    // the market's speed bump, where it states one, beside Predict's own time: what that time is at the least — said
+    // only where that time is
+    assert_eq!(
+        split_text(Some((276.0, 151.0)), Some(251.0), None, Some(250)),
+        "发出→Predict 出结果 276 ms（收下→出结果 251 ms，减速带 250 ms）、出结果→送到 151 ms"
+    );
+    assert_eq!(split_text(None, Some(251.0), None, Some(250)), "Predict 收下→出结果 251 ms（减速带 250 ms）");
+    assert_eq!(split_text(Some((276.0, 151.0)), None, None, Some(250)), "发出→Predict 出结果 276 ms、出结果→送到 151 ms");
+    assert_eq!(split_text(None, None, None, Some(250)), "");
+    for none in [0, -250] {
+        assert_eq!(split_text(None, Some(251.0), None, Some(none)), "Predict 收下→出结果 251 ms");
+    }
+    // the rest of a wait beside Predict's own time on the order — its way there and the word's way back together, which
+    // no difference of the two clocks touches —: said where the wait itself is not broken down (the clocks apart)
+    assert_eq!((rest_of(427, Some(251)), rest_of(427, Some(427)), rest_of(427, Some(0))), (Some(176), Some(0), Some(427)));
+    // (none without that time; nor with one longer than the wait itself, nor of a wait that is no measure)
+    assert_eq!((rest_of(427, None), rest_of(427, Some(428)), rest_of(most + 252, Some(251))), (None, None, None));
+    assert_eq!(rest_of(most + 251, Some(251)), Some(most));
+    assert_eq!(
+        split_text(None, Some(251.0), Some(176.0), Some(250)),
+        "Predict 收下→出结果 251 ms（减速带 250 ms）、其余 176 ms 在去和回的路上"
+    );
+    assert_eq!(split_text(None, Some(251.0), Some(176.5), None), "Predict 收下→出结果 251 ms、其余 176.5 ms 在去和回的路上");
+    assert_eq!(split_text(None, Some(251.0), Some(0.0), Some(250)), "Predict 收下→出结果 251 ms（减速带 250 ms）、其余 0 ms 在去和回的路上");
+    // (not beside the two parts, which say it themselves; nor without Predict's own time)
+    assert_eq!(
+        split_text(Some((276.0, 151.0)), Some(251.0), Some(176.0), Some(250)),
+        "发出→Predict 出结果 276 ms（收下→出结果 251 ms，减速带 250 ms）、出结果→送到 151 ms"
+    );
+    assert_eq!(split_text(Some((276.0, 151.0)), None, Some(176.0), Some(250)), "发出→Predict 出结果 276 ms、出结果→送到 151 ms");
+    assert_eq!(split_text(None, None, Some(176.0), Some(250)), "");
+    // (the market's own: its speedBump.delayMs — none where it states none, or states it off)
+    let bump = |v: Value| crate::predict::speed_bump(json!({"id": "1", "speedBump": v}).as_object().unwrap());
+    assert_eq!(bump(json!({"delayMs": 250, "isRemovalLocked": true})), Some(250));
+    assert_eq!(bump(json!({"delayMs": "150", "enabled": true})), Some(150));
+    for none in [json!({"delayMs": 250, "enabled": false}), json!({"delayMs": 0}), json!({"delayMs": -5}), json!({"delayMs": true}),
+                 json!({"delayMs": null}), json!({}), json!(250), json!(null)] {
+        assert_eq!(bump(none.clone()), None, "{none}");
+    }
+    assert_eq!(crate::predict::speed_bump(json!({"id": "1"}).as_object().unwrap()), None);
+}
+
+#[test]
+fn where_each_wait_went_is_kept_by_predict_s_own_stamps_and_nothing_goes_by_them() {
+    run(async {
+        let set = [("RULE_PRESEND_SHARES", "5"), ("RULE_PRESEND_PART", "10"), ("RULE_PRESEND_OVER_SHARES", "0")];
+        let r = presend_rig(2_000, &set).await;
+        *r.api.feed.borrow_mut() = None; // (the stand-in tells nothing of its own: the events here are handed over by hand)
+        for _ in 0..10 {
+            presend_turn(&r).await;
+            r.advance(50);
+        }
+        assert_eq!(r.created().len(), 10, "{}", r.word());
+        let left: Vec<(String, i64)> = (0..10).map(|i| (r.order(i).s("hash"), r.order(i).i("sent_wall"))).collect();
+        let now = r.clock.get();
+        let event = |kind: &str, i: usize, stamp: Option<i64>| {
+            let mut data = json!({"type": kind, "orderHash": left[i].0, "reason": "noMarketMatch"});
+            if let Some(after) = stamp {
+                data["timestamp"] = json!(left[i].1 + after);
+            }
+            data
+        };
+        let hear = |data: Value, i: usize, after: i64| r.me.borrow_mut().presend_fate(&data, left[i].1 + after, now);
+        let kept = || (told(&r), part(&r, "presend_parts"), part(&r, "presend_bump"));
+        let taken = || -> Vec<i64> {
+            let t = r.me.borrow();
+            let mut all: Vec<i64> = t.presend_taken.values().copied().collect();
+            all.sort();
+            all
+        };
+        // taken 20 ms after it left and decided 150 ms on, by Predict's stamps; the word here 300 ms after it left
+        hear(event("orderAccepted", 0, Some(20)), 0, 45);
+        assert_eq!(taken(), [left[0].1 + 20]);
+        assert_eq!(kept(), (Value::Null, Value::Null, Value::Null), "its taking alone is no word of its fate");
+        hear(event("orderNotAccepted", 0, Some(170)), 0, 300);
+        // (Predict's own 150 ms, and the rest of the 300: the 150 of the order's way there and the word's way back)
+        assert_eq!(kept(), (json!([1, 300, 300]), json!([1, 170, 130]), json!([1, 150, 150])));
+        assert!(taken().is_empty(), "forgotten with the order");
+        // no event of its taking: the wait's two parts all the same, each list's own median (of two: their mean, a half
+        // rounded up — 300 and 901: 601; 170 and 401: 286)
+        hear(event("orderNotAccepted", 1, Some(401)), 1, 901);
+        assert_eq!(kept(), (json!([2, 601, 901]), json!([2, 286, 315]), json!([1, 150, 150])));
+        // a fate that states no time: the wait counted as ever, nothing broken down — and its taking forgotten too
+        hear(event("orderAccepted", 2, Some(30)), 2, 50);
+        hear(event("orderNotAccepted", 2, None), 2, 200);
+        assert_eq!((kept(), taken()), ((json!([3, 300, 901]), json!([2, 286, 315]), json!([1, 150, 150])), vec![]));
+        // Predict's clock 100 ms ahead of this side's: taken 20 ms after it left and decided 251 ms on, the word here 350 ms
+        // after it left — decided, by its stamp, after the word came. No part of the wait; Predict's own time all the same
+        // (150 and 251: 201), and the rest of that wait beside it (99, with the first one's 150: 125)
+        hear(event("orderAccepted", 3, Some(120)), 3, 140);
+        hear(event("orderNotAccepted", 3, Some(371)), 3, 350);
+        assert_eq!(kept(), (json!([4, 325, 901]), json!([2, 286, 315]), json!([2, 201, 125])));
+        // … and 30 ms behind: taken, by its stamp, 10 ms before it left — its deciding still within the wait (240 of 300),
+        // which would make its way to Predict and the 250 ms there 240 together. No part of the wait either; Predict's
+        // own 250 and the rest's 50 as ever
+        hear(event("orderAccepted", 4, Some(-10)), 4, 15);
+        hear(event("orderNotAccepted", 4, Some(240)), 4, 300);
+        assert_eq!(kept(), (json!([5, 300, 901]), json!([2, 286, 315]), json!([3, 250, 99])));
+        // taken, by the stamps, after it was decided: no time of Predict's (nor a rest beside it) — the wait's parts as ever
+        hear(event("orderAccepted", 5, Some(300)), 5, 310);
+        hear(event("orderNotAccepted", 5, Some(200)), 5, 400);
+        assert_eq!(kept(), (json!([6, 325, 901]), json!([3, 200, 200]), json!([3, 250, 99])));
+        // an event of its taking that states no time (or none that is one) is none kept
+        for stamp in [json!(null), json!(0), json!(""), json!(-7)] {
+            let mut data = event("orderAccepted", 6, None);
+            data["timestamp"] = stamp;
+            hear(data, 6, 30);
+        }
+        assert!(taken().is_empty());
+        hear(event("orderNotAccepted", 6, Some(180)), 6, 280);
+        assert_eq!(kept(), (json!([7, 300, 901]), json!([4, 190, 165]), json!([3, 250, 99])));
+        // (the pace goes by the wait alone, as ever: the last one heard)
+        let window = r.me.borrow().track.get(&slug_of(start())).cloned().unwrap();
+        assert_eq!(window.borrow().presend_told, Some((280, now)));
+        assert_eq!(window.borrow().presend_tolds, vec![200, 280, 300, 300, 350, 400, 901]);
+        assert_eq!(
+            (window.borrow().presend_decided.clone(), window.borrow().presend_way.clone()),
+            (vec![170, 180, 200, 401], vec![100, 130, 200, 500])
+        );
+        let (own, rest) = (window.borrow().presend_bump.clone(), window.borrow().presend_rest.clone());
+        assert_eq!((own, rest), (vec![150, 250, 251], vec![50, 99, 150]));
+        // another order's taking is none of these; one of these let go by a read (no word of it came) takes its taking along
+        r.me.borrow_mut().presend_fate(&json!({"type": "orderAccepted", "orderHash": "0xother", "timestamp": now}), now, now);
+        assert!(taken().is_empty());
+        hear(event("orderAccepted", 7, Some(20)), 7, 40);
+        assert_eq!(taken().len(), 1);
+        let key = crate::rules::rid(&slug_of(start()), "on");
+        r.me.borrow_mut().drop_presend(&key, &left[7].0);
+        assert!(taken().is_empty());
+        // one matched: its taking forgotten — and no word that it met nothing: counted in none of the medians
+        hear(event("orderAccepted", 8, Some(20)), 8, 40);
+        let mut plan = event("orderMarketMatchPlan", 8, Some(170));
+        plan["plannedFill"] = json!("5000000000000000000");
+        hear(plan, 8, 300);
+        assert!(taken().is_empty());
+        assert_eq!(kept(), (json!([7, 300, 901]), json!([4, 190, 165]), json!([3, 250, 99])));
+        assert!(presend_over(&r), "{}", r.word());
+        // (one whose order is off its record with no word: swept with it at the next turn)
+        hear(event("orderAccepted", 9, Some(20)), 9, 40);
+        {
+            let mut t = r.me.borrow_mut();
+            let rec = t.recs.get_mut(&key).unwrap();
+            let Some(Value::Array(list)) = rec.get_mut("orders") else { panic!("orders") };
+            list.retain(|o| o["hash"] != json!(left[9].0));
+        }
+        assert_eq!((taken().len(), r.me.borrow().presend_live.contains_key(&left[9].0)), (1, true));
+        presend_turn(&r).await;
+        assert_eq!((taken().len(), r.me.borrow().presend_live.contains_key(&left[9].0)), (0, false));
+    });
+}
+
+#[test]
+fn predict_s_own_time_is_counted_with_or_without_a_rest_of_the_wait_beside_it() {
+    run(async {
+        let set = [("RULE_PRESEND_SHARES", "5"), ("RULE_PRESEND_PART", "10"), ("RULE_PRESEND_OVER_SHARES", "0")];
+        let r = presend_rig(2_000, &set).await;
+        *r.api.feed.borrow_mut() = None; // (the stand-in tells nothing of its own: the events here are handed over by hand)
+        for _ in 0..3 {
+            presend_turn(&r).await;
+            r.advance(50);
+        }
+        let left: Vec<(String, i64)> = (0..3).map(|i| (r.order(i).s("hash"), r.order(i).i("sent_wall"))).collect();
+        let now = r.clock.get();
+        let hear = |kind: &str, i: usize, stamp: i64, after: i64| {
+            let data = json!({"type": kind, "orderHash": left[i].0, "reason": "noMarketMatch", "timestamp": left[i].1 + stamp});
+            r.me.borrow_mut().presend_fate(&data, left[i].1 + after, now)
+        };
+        let kept = || (told(&r), part(&r, "presend_parts"), part(&r, "presend_bump"));
+        // by Predict's stamps 251 ms from its taking to its deciding — of an order whose word came 250 ms after it left (the
+        // two clocks not running alike): Predict's own time kept, and no rest of the wait beside it — two figures, no third
+        hear("orderAccepted", 0, 10, 40);
+        hear("orderNotAccepted", 0, 261, 250);
+        assert_eq!(kept(), (json!([1, 250, 250]), Value::Null, json!([1, 251])));
+        assert!(race(&r).contains("，撤单消息中位 250 ms［各段中位：Predict 收下→出结果 251 ms］"), "{}", race(&r));
+        // the next with a rest (150 of its 300): the count is of Predict's own times — two, 150 and 251: 201 —, the rests'
+        // median their own (of the one there is)
+        hear("orderAccepted", 1, 20, 45);
+        hear("orderNotAccepted", 1, 170, 300);
+        assert_eq!(kept(), (json!([2, 275, 300]), json!([1, 170, 130]), json!([2, 201, 150])));
+        // one taken, by its stamp, the millisecond it left, and its word here the millisecond it was decided: a wait broken
+        // down all the same (200 and nothing) — and a rest of nothing is one (0 and 150: 75)
+        hear("orderAccepted", 2, 0, 30);
+        hear("orderNotAccepted", 2, 200, 200);
+        assert_eq!(kept(), (json!([3, 250, 300]), json!([2, 185, 65]), json!([3, 200, 75])));
+        let window = r.me.borrow().track.get(&slug_of(start())).cloned().unwrap();
+        assert_eq!((window.borrow().presend_bump.clone(), window.borrow().presend_rest.clone()), (vec![150, 200, 251], vec![0, 150]));
     });
 }
 
@@ -696,5 +1024,39 @@ fn bench_the_pre_send_turn() {
             assert_eq!(r.created().len(), 3, "none more left");
             eprintln!("{name}: {took:.2} µs a turn ({} records) — {}", r.me.borrow().recs.len(), r.word());
         }
+    });
+}
+
+/// What Predict's words of twenty pre-sent orders cost to take in — each one's taking, then that it met nothing —, a word:
+/// `cargo test --release bench_the_words_taken_in -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_the_words_taken_in() {
+    run(async {
+        let (mut spent, mut words) = (0.0, 0);
+        for _ in 0..300 {
+            let set = [("RULE_PRESEND_SHARES", "10"), ("RULE_PRESEND_PART", "20"), ("RULE_PRESEND_OVER_SHARES", "150")];
+            let r = presend_rig(2_000, &set).await;
+            word_after(&r, 60_000); // (the stand-in's own words: none in time — those timed here are handed over by hand)
+            for _ in 0..20 {
+                presend_turn(&r).await;
+                r.advance(50);
+            }
+            assert_eq!(r.created().len(), 20, "{}", r.word());
+            let left: Vec<(String, i64)> = (0..20).map(|i| (r.order(i).s("hash"), r.order(i).i("sent_wall"))).collect();
+            let now = r.clock.get();
+            let began = std::time::Instant::now();
+            for (hash, sent) in &left {
+                let taken = json!({"type": "orderAccepted", "orderHash": hash, "timestamp": sent + 25});
+                let gone = json!({"type": "orderNotAccepted", "orderHash": hash, "reason": "noMarketMatch", "timestamp": sent + 176});
+                let mut t = r.me.borrow_mut();
+                t.presend_fate(&taken, sent + 60, now);
+                t.presend_fate(&gone, sent + 420, now);
+            }
+            spent += began.elapsed().as_secs_f64();
+            words += 2 * left.len();
+            assert_eq!(rec_i(&r, "presend_gone"), 20);
+        }
+        eprintln!("{:.2} µs a word ({words} words)", spent / words as f64 * 1e6);
     });
 }

@@ -372,6 +372,14 @@ pub struct Win {
     /// shortest first (their count, median and longest on the record: presend_told)
     pub presend_told: Option<(i64, i64)>,
     pub presend_tolds: Vec<i64>,
+    /// where those waits went, by Predict's own stamps of its words (rules::word_parts; the shortest first each): from the
+    /// order's leaving to Predict's deciding, from that to the word's coming here — and from Predict's taking the order to
+    /// its deciding, by its clock alone, with the rest of each such wait (rules::rest_of: both ways together; their counts
+    /// and medians on the record: presend_parts, presend_bump)
+    pub presend_decided: Vec<i64>,
+    pub presend_way: Vec<i64>,
+    pub presend_bump: Vec<i64>,
+    pub presend_rest: Vec<i64>,
     /// when a pre-sent order's fate left shares of the window free with an offer in its last sight (the wall's ms — the word's
     /// arrival, not the taker's getting round to it: what lies between is the taker's own time; 0: none since its last look,
     /// or since a look not run let it go), and the one the look under way was set off by: its order waited for that word,
@@ -483,6 +491,9 @@ pub struct Taker {
     pub presend_feed_ms: i64,
     /// the pre-sent orders whose fate the events have yet to tell: their hash -> their record's key
     pub presend_live: HashMap<String, String>,
+    /// of those, the ones Predict's event says it took: their hash -> its own stamp of that (its clock's ms) — for the
+    /// order's fate, which says how long Predict took from there; forgotten with the order
+    pub presend_taken: HashMap<String, i64>,
     /// the markets whose windows had shares come free (a pre-sent order let go) with an offer at the rule's price last seen:
     /// looked at as soon as the taker is free (presend_tick)
     pub presend_freed: Vec<String>,
@@ -768,6 +779,7 @@ impl Taker {
             presend_feed: None,
             presend_feed_ms: 0,
             presend_live: HashMap::new(),
+            presend_taken: HashMap::new(),
             presend_freed: vec![],
             presends: 0,
             presend_matched: 0,
@@ -1208,6 +1220,10 @@ impl Taker {
         head.insert("limit".into(), json!(self.settings.price_at(rule.key, w.start)));
         head.insert("live".into(), json!(self.live_cents(rule)));
         head.insert("shares".into(), json!(self.settings.shares_for(rule)));
+        // (the market's speed bump, where it states one: what the replay sets Predict's own time on an order beside)
+        if let Some(ms) = w.market.as_ref().and_then(crate::predict::speed_bump) {
+            head.insert("bump".into(), json!(ms));
+        }
         recorder.window(&mid, slug, head);
     }
 

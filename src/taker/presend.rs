@@ -400,14 +400,21 @@ impl Taker {
     }
 
     /// A pre-sent order's fate as the wallet's events told it, for its window's recording (the order still on its record):
-    /// ``event`` "matched" or "gone" at ``at`` (the event's arrival, wall ms), with the order's number and when it left.
-    pub fn record_fate(&self, key: &str, hash: &str, event: &str, at: i64, mut fields: Obj) {
+    /// ``event`` "matched" or "gone" at ``at`` (the event's arrival, wall ms), with the order's number and when it left —
+    /// and Predict's own ``stamps`` of it, where its events state them (its clock's ms): when it took the order ("taken")
+    /// and when it decided ("decided"), for the replay to say where the wait went (rules::word_parts).
+    pub fn record_fate(&self, key: &str, hash: &str, event: &str, at: i64, mut fields: Obj, stamps: [Option<i64>; 2]) {
         let Some(recorder) = &self.recorder else { return };
         let Some(rec) = self.recs.get(key) else { return };
         let Some(o) = self.order_of(key, hash) else { return };
         for name in ["presend", "sent_wall"] {
             if let Some(v) = o.get(name).filter(|v| crate::util::truthy(v)) {
                 fields.insert(name.to_string(), v.clone());
+            }
+        }
+        for (name, stamp) in ["taken", "decided"].into_iter().zip(stamps) {
+            if let Some(stamp) = stamp {
+                fields.insert(name.to_string(), json!(stamp));
             }
         }
         recorder.order(&rec.s("market_id"), event, at, hash, Value::Object(fields));
@@ -417,22 +424,55 @@ impl Taker {
     /// order's leaving — on the window (the last one's: the pace follows it while it is slow, presend_spread()) and, by all
     /// of the window's, on its record: their count, median and longest (``presend_told``, the race's line; counted over this
     /// run's — a restart in the middle of a race starts the count again).
-    fn note_told(&mut self, key: &str, hash: &str, slug: &str, arrived: i64, now: i64) {
+    ///
+    /// And where that wait went, by Predict's own ``stamps`` of the order (when it took it, when it decided; either not
+    /// stated: None — rules::word_parts): up to its deciding and from there to the word's coming (``presend_parts``: their
+    /// count and the median of each), and from its taking the order to its deciding, by its clock alone (``presend_bump``:
+    /// count and median, then the median of the rest of those waits — the two ways together, rules::rest_of —; with the
+    /// market's speed bump, where it states one, for the line to set beside it: ``speed_bump``).
+    /// Kept beside the wait itself: nothing of the orders goes by them.
+    fn note_told(&mut self, key: &str, hash: &str, slug: &str, arrived: i64, now: i64, [taken, decided]: [Option<i64>; 2]) {
         // (from its request's start, as the replay counts it — the wall's ms both; an event stamped on the taker's own clock:
         // from that clock's moment the order was made at. A wait neither gives is none of Predict's: left out)
         let Some(left) = self.order_of(key, hash).map(|o| [o.i("sent_wall"), o.i("at")]) else { return };
-        let Some(took) = left.into_iter().map(|at| arrived - at).find(|ms| (0..=PRESEND_TOLD_MOST_MS).contains(ms)) else { return };
+        let mut waits = left.into_iter().map(|at| (at, arrived - at));
+        let Some((left, took)) = waits.find(|(_, ms)| (0..=PRESEND_TOLD_MOST_MS).contains(ms)) else { return };
         let Some(w) = self.track.get(slug) else { return };
         let Ok(mut b) = w.try_borrow_mut() else { return };
         b.presend_told = Some((took, now));
-        let at = b.presend_tolds.partition_point(|x| *x <= took);
-        b.presend_tolds.insert(at, took);
-        let (all, n) = (&b.presend_tolds, b.presend_tolds.len());
-        let middle = if n % 2 == 1 { all[n / 2] } else { (all[n / 2 - 1] + all[n / 2] + 1) / 2 };
-        let told = json!([n, middle, all[n - 1]]);
+        put_in(&mut b.presend_tolds, took);
+        let told = json!([b.presend_tolds.len(), middle_of(&b.presend_tolds), b.presend_tolds[b.presend_tolds.len() - 1]]);
+        let (pair, bump) = crate::rules::word_parts(left, arrived, taken, decided);
+        let mut parts: [Option<Value>; 2] = [None, None];
+        if let Some((up_to, way)) = pair {
+            put_in(&mut b.presend_decided, up_to);
+            put_in(&mut b.presend_way, way);
+            parts[0] = Some(json!([b.presend_way.len(), middle_of(&b.presend_decided), middle_of(&b.presend_way)]));
+        }
+        let mut set = None;
+        if let Some(bump) = bump {
+            put_in(&mut b.presend_bump, bump);
+            if let Some(rest) = crate::rules::rest_of(took, Some(bump)) {
+                put_in(&mut b.presend_rest, rest);
+            }
+            let mut kept = vec![b.presend_bump.len() as i64, middle_of(&b.presend_bump)];
+            if !b.presend_rest.is_empty() {
+                kept.push(middle_of(&b.presend_rest));
+            }
+            parts[1] = Some(json!(kept));
+            set = b.market.as_ref().and_then(crate::predict::speed_bump);
+        }
         drop(b);
         if let Some(rec) = self.recs.get_mut(key) {
             rec.insert("presend_told".into(), told);
+            for (name, part) in ["presend_parts", "presend_bump"].into_iter().zip(parts) {
+                if let Some(part) = part {
+                    rec.insert(name.into(), part);
+                }
+            }
+            if let Some(set) = set {
+                rec.insert("speed_bump".into(), json!(set));
+            }
         }
     }
 
@@ -446,6 +486,7 @@ impl Taker {
     /// drop_presend(), its shares free since ``freed`` (the wall's ms): Predict's word of it, come then and taken up now.
     pub fn drop_presend_at(&mut self, key: &str, hash: &str, freed: i64) {
         self.presend_live.remove(hash);
+        self.presend_taken.remove(hash);
         let Some(rec) = self.recs.get_mut(key) else { return };
         let Some(Value::Array(list)) = rec.get_mut("orders") else { return };
         let Some(at) = list.iter().position(|o| o.sv("hash") == hash) else { return };
@@ -494,6 +535,7 @@ impl Taker {
             .collect();
         for hash in stale {
             self.presend_live.remove(&hash);
+            self.presend_taken.remove(&hash);
         }
     }
 
@@ -504,7 +546,9 @@ impl Taker {
     /// reads.
     ///
     /// The event came at ``arrived`` (wall ms): its window's recording keeps the fate at that moment — "matched" (the shares
-    /// Predict plans to fill), "gone" (not taken: why) —, for the replay to say how long each took.
+    /// Predict plans to fill), "gone" (not taken: why) —, for the replay to say how long each took. Predict stamps its
+    /// events itself: the one that says it took the order is kept for that stamp alone (presend_taken), the fate's goes with
+    /// it into the recording and the window's measure — where the wait went (note_told). Nothing is done on a stamp.
     pub fn presend_fate(&mut self, data: &Value, arrived: i64, now: i64) {
         let hash = data.s("orderHash").to_lowercase();
         let planned =
@@ -516,12 +560,19 @@ impl Taker {
             return;
         };
         let slug = self.recs.get(&key).map(|r| r.s("slug")).unwrap_or_default();
+        let stamp = super::trial::stamp_of(data);
         match data.sv("type") {
+            "orderAccepted" => {
+                if let Some(stamp) = stamp {
+                    self.presend_taken.insert(hash, stamp);
+                }
+            }
             "orderMarketMatchPlan" => {
                 if planned <= DUST {
                     return;
                 }
                 self.presend_live.remove(&hash);
+                let stamps = [self.presend_taken.remove(&hash), stamp];
                 self.presend_matched += 1;
                 if let Some(o) = self.order_mut(&key, &hash) {
                     o.insert("matched".into(), jf(planned));
@@ -529,7 +580,7 @@ impl Taker {
                         o.insert("next_ms".into(), json!(now + FILL_READ_MS));
                     }
                 }
-                self.record_fate(&key, &hash, "matched", arrived, crate::obj! {"planned" => jf(planned)});
+                self.record_fate(&key, &hash, "matched", arrived, crate::obj! {"planned" => jf(planned)}, stamps);
                 self.presend_stop(&slug, "");
                 self.save_key(&key);
             }
@@ -542,12 +593,13 @@ impl Taker {
             }
             "orderNotAccepted" => {
                 let reason = super::trial::plain(&data.s("reason"));
+                let stamps = [self.presend_taken.remove(&hash), stamp];
                 if reason != "noMarketMatch" {
                     self.presend_stop(&slug, &format!("Predict 没接预发单（{reason}）"));
                 } else {
-                    self.note_told(&key, &hash, &slug, arrived, now);
+                    self.note_told(&key, &hash, &slug, arrived, now, stamps);
                 }
-                self.record_fate(&key, &hash, "gone", arrived, crate::obj! {"reason" => reason});
+                self.record_fate(&key, &hash, "gone", arrived, crate::obj! {"reason" => reason}, stamps);
                 // (its shares free since the word came, not since this turn got round to it — up to a tick later, the
                 // taker's own time: an order that then leaves says so. An arrival no wall's clock gave — ahead of it, or
                 // further back than a look goes by —: this moment, as for a fate the taker finds out itself)
@@ -767,6 +819,21 @@ impl Taker {
             b.word += &format!("｜撤单消息慢（发出后 {took} ms 才收到），预发单匀开发：约每 {pace} ms 一张");
         }
         Some((key, hash, slug.to_string(), body))
+    }
+}
+
+/// ``x`` put into ``sorted`` (the smallest first) where it belongs.
+fn put_in(sorted: &mut Vec<i64>, x: i64) {
+    let at = sorted.partition_point(|y| *y <= x);
+    sorted.insert(at, x);
+}
+
+/// The middle one of ``sorted`` (the smallest first; of an even count the two middle ones' mean, a half rounded up); 0 of none.
+fn middle_of(sorted: &[i64]) -> i64 {
+    match sorted.len() {
+        0 => 0,
+        n if n % 2 == 1 => sorted[n / 2],
+        n => (sorted[n / 2 - 1] + sorted[n / 2] + 1) / 2,
     }
 }
 

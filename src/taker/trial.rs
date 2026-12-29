@@ -186,11 +186,15 @@ pub fn events_of(events: &[(i64, Value)], hash: &str, id: &str, sent_wall: i64) 
         if !same {
             continue;
         }
-        let stamp = data.get("timestamp").filter(|v| truthy(v)).map(crate::util::as_i64).filter(|t| *t > 0);
         out.push(json!({"type": plain(data.sv("type")), "note": event_note(data), "at": arrived - sent_wall,
-                        "ts": stamp.map(|t| t - sent_wall)}));
+                        "ts": stamp_of(data).map(|t| t - sent_wall)}));
     }
     out
+}
+
+/// Predict's own stamp on one of the wallet's events (its clock's ms); None when it states none.
+pub fn stamp_of(data: &Value) -> Option<i64> {
+    data.get("timestamp").filter(|v| truthy(v)).map(crate::util::as_i64).filter(|t| *t > 0)
 }
 
 /// From Predict taking an order to its saying what became of it, by its own stamps (ms): None without both.
