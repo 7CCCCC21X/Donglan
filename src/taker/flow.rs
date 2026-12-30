@@ -998,6 +998,7 @@ impl Taker {
             if w.borrow().rule().stock() && start - now > super::stock::STOCK_STOP_MS {
                 self.stock_left(&slug, "看盘口前设置改了（股票、时段或开关），不再跟这一场");
             }
+            self.stock_out(&slug, &w); // (a US stock window: its speed record, on its signal's record)
             if start - now <= STOP_MS && !kept {
                 self.keep_watch(&slug, &w);
             }

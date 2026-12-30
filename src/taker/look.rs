@@ -584,6 +584,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 if let Some(mid) = mid {
                     t.let_go_market(&mid);
                 }
+                t.stock_out(slug, w); // (a US stock window: its speed record, on its signal's record)
             } else {
                 w.borrow_mut().word = "开场前后这几秒不下单（等这一场的起点价）".into();
             }
@@ -838,7 +839,11 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.look_ms = now;
         let stock = &t.settings.stock;
         let st = b.stock.clone().unwrap_or_default();
+        // (its speed record: what the book in hand holds at the rule's price, noted at each look that buys nothing — without
+        // a side to buy, before its moment, after its one look: Taker::stock_watch. The look that buys notes the book it
+        // takes: stock_found)
         if b.chosen.is_empty() {
+            t.stock_watch(&mut b, stock.cents, now);
             b.word = super::stock::stock_word(&st, b.start, now, stock);
             return Ok(());
         }
@@ -846,6 +851,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         // changed since it was set)
         let off = super::stock::stock_changed(&st, b.chosen, stock);
         if now < b.start - stock.at_ms {
+            t.stock_watch(&mut b, stock.cents, now);
             b.word = if off.is_empty() {
                 format!(
                     "信号买{}（{}），开场前 {} 秒看盘口买",
@@ -859,10 +865,12 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             return Ok(());
         }
         if st.t("looked") {
+            t.stock_watch(&mut b, stock.cents, now);
             b.word = "这一场已经看过一次盘口了（只看一次，不追）".into();
             return Ok(());
         }
         b.stock.get_or_insert_with(Obj::new).insert("looked".into(), json!(true));
+        b.speed.look = now;
         t.stock_record_now(slug, &b);
         if !off.is_empty() {
             drop(b);
@@ -936,15 +944,20 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         (mid, pushed, asked)
     };
     let stream = me.borrow().stream.clone();
+    // (a US stock window's speed record: how long its look's own read of the book took, read or not — None: the book was in
+    // hand already)
+    let mut book_ms = None;
     let (bids, asks, from_push, read_stamp) = match pushed {
         Some((b, a)) => (b, a, true, 0),
         None => {
             let (b, a, stamp) = if rule.stock() {
                 let start = w.borrow().start;
                 let read = stock_book(me, &api, &mid, start).await;
+                book_ms = Some(((mono() - asked) * 1000.0).round() as i64);
                 match read {
                     Ok(book) => book,
                     Err(why) => {
+                        me.borrow().stock_unread(&mut w.borrow_mut(), book_ms);
                         stock_missed(me, slug, w, format!("盘口没读到（{why}），这一场不买"), None);
                         return Ok(());
                     }
@@ -1002,7 +1015,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             t.note_choice(slug, &b, best.first().map(|l| l.0), limit, course, now);
         }
         if rule.stock() {
-            t.stock_found(slug, &mut b, best.first().map(|l| l.0), total(&levels));
+            t.stock_found(slug, &mut b, best.first().map(|l| l.0), total(&levels), now, book_ms);
         }
         if rule.opening() {
             t.note_opening_book(slug, best.first().map(|l| l.0), total(&levels), now - b.start);

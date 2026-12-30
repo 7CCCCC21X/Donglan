@@ -49,6 +49,133 @@ pub const STOCK_GAP_SPANS: usize = 2;
 /// control:stock 留多少批（一天）。
 pub const STOCK_LOG_KEPT: usize = 96;
 
+/// What a US stock window's book has held for one side at the rule's price, look by look (StockSpeed.offers): whether a whole
+/// lot was on offer, when one first was, when that last changed. Plain numbers — however often it comes and goes. Told only:
+/// nothing that orders reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StockOffers {
+    /// when its book was first looked at (ms, the taker's clock; 0: never)
+    pub from: i64,
+    /// the shares at the rule's price at the last look, the most at any
+    pub there: f64,
+    pub most: f64,
+    /// when a whole lot was first on offer, and when it last came or went (0: never)
+    pub first: i64,
+    pub turned: i64,
+    /// how often it came or went
+    pub turns: u32,
+}
+
+impl StockOffers {
+    /// Whether ``shares`` are a whole order of ``lot``.
+    pub fn whole(shares: f64, lot: f64) -> bool {
+        lot > 0.0 && shares + DUST >= lot
+    }
+
+    /// The book looked at at ``now``: ``depth`` shares at the rule's price, ``lot`` of them a whole order.
+    pub fn note(&mut self, now: i64, depth: f64, lot: f64) {
+        if self.from == 0 {
+            self.from = now;
+        }
+        if Self::whole(depth, lot) != Self::whole(self.there, lot) {
+            if self.first == 0 {
+                self.first = now;
+            }
+            self.turned = now;
+            self.turns += 1;
+        }
+        self.there = depth;
+        self.most = self.most.max(depth);
+    }
+}
+
+/// A US stock window's speed record while it is followed (Win.speed): how long Binance took, when its signal was set and its
+/// one look made, what its book held meanwhile. Plain numbers here — set in passing, the look that buys among them — and
+/// written to the window's record when it is let go (Taker::stock_out). Told only: nothing that orders reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StockSpeed {
+    /// how long Binance's minutes took to read (ms), and its last trade and index 8 s before the start; None: not read
+    pub d_ms: Option<i64>,
+    pub s_ms: Option<i64>,
+    /// when the signal was set, when the one look began, when that look had its book in hand (ms, the taker's clock; 0: not yet)
+    pub s_at: i64,
+    pub look: i64,
+    pub seen: i64,
+    /// how long that look's own read of the book took (ms) — read or not; None: its book was in hand already, or it never
+    /// came to its book
+    pub book_ms: Option<i64>,
+    /// what the book held at the rule's price: for Up, for Down — to the one look's own book (``seen``), which is the last noted
+    pub offers: [StockOffers; 2],
+    /// after that look: when a whole lot was first on offer for its side (0: none seen)
+    pub after: i64,
+}
+
+impl StockSpeed {
+    /// As the record keeps it for the signal's ``side`` (``start``: the window's; ``lot`` shares at ``cents`` or under a whole
+    /// order): every moment in ms before the start.
+    pub fn json(&self, side: &str, start: i64, lot: i64, cents: i64) -> Obj {
+        let mut out = Obj::new();
+        for (k, v) in [("d_ms", self.d_ms), ("s_ms", self.s_ms), ("book_ms", self.book_ms)] {
+            if let Some(ms) = v {
+                out.insert(k.into(), json!(ms));
+            }
+        }
+        let offers = &self.offers[usize::from(side == "down")];
+        let moments = [
+            ("s_at", self.s_at),
+            ("look_at", self.look),
+            ("seen_at", self.seen),
+            ("from", offers.from),
+            ("first", offers.first),
+            ("turned", offers.turned),
+            ("after", self.after),
+        ];
+        for (k, at) in moments {
+            if at != 0 {
+                out.insert(k.into(), json!(start - at));
+            }
+        }
+        if offers.from != 0 {
+            out.insert("lot".into(), json!(lot));
+            out.insert("cents".into(), json!(cents));
+            out.insert("there".into(), jf(offers.there));
+            out.insert("most".into(), jf(offers.most));
+            out.insert("turns".into(), json!(offers.turns));
+        }
+        out
+    }
+}
+
+/// Where the whole lot a US stock signal wanted was, by its window's speed record (stock_lot). Moments in ms before the start.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StockLot {
+    /// on offer at its look — since ``came`` (its book's first sight, when it was there already)
+    There { came: i64 },
+    /// not on offer at its look, nor at any look before it: its book watched from ``from`` on, ``most`` shares there at the most
+    Never { from: i64, most: f64 },
+    /// on offer before its look and gone by it: when it went, and whether its signal was set by then
+    Gone { at: i64, late: bool },
+}
+
+/// Where the whole lot was for the signal of a record's stock numbers ``st`` — at its one look and before it —, and when one
+/// came after that look, if it had none (ms before the start); None: no look that got its book, a book never watched, or a
+/// record made before the speed record.
+pub fn stock_lot(st: &Obj) -> Option<(StockLot, Option<i64>)> {
+    let speed = st.obj("speed")?;
+    let (_, lot) = (speed.of("seen_at")?, speed.of("lot")?);
+    let from = speed.of("from")? as i64;
+    let lot = if StockOffers::whole(speed.f("there"), lot) {
+        StockLot::There { came: speed.of("turned")? as i64 }
+    } else if speed.i("turns") == 0 {
+        StockLot::Never { from, most: speed.f("most") }
+    } else {
+        let at = speed.of("turned")? as i64;
+        StockLot::Gone { at, late: speed.of("s_at").is_some_and(|set| (at as f64) < set) }
+    };
+    let after = speed.of("after").map(|at| at as i64).filter(|_| !matches!(lot, StockLot::There { .. }));
+    Some((lot, after))
+}
+
 /// The stock rule's window state's number ``k`` (Win.stock).
 fn num(st: &Obj, k: &str) -> Option<f64> {
     st.get(k).and_then(Value::as_f64)
@@ -185,19 +312,90 @@ impl Taker {
         if why.is_empty() { self.stock_over(start, 0.0) } else { why }
     }
 
+    /// A US stock window's book as it stands in hand, noted for both sides at the rule's price of ``cents`` — the window's
+    /// speed record —: at each look that buys nothing (before its signal, before its moment, after its one look). The look
+    /// that buys notes its own book (stock_found).
+    pub fn stock_watch(&self, w: &mut Win, cents: i64, now: i64) {
+        let Some((bids, asks, _)) = w.mid().and_then(|mid| self.stream.held(&mid)) else { return };
+        // (a stock rule's shares are RULE_STOCK_SHARES: Settings::shares_for)
+        let (limit, lot) = (Decimal::new(cents, 2), self.settings.stock.shares as f64);
+        let depth = |side: &str| dec_f64(crate::rules::depth_at(&bids, &asks, side, limit));
+        if w.speed.seen != 0 {
+            // (after its one look, whose own book is the last noted: when a whole lot is first there for its side)
+            if w.speed.after == 0 && StockOffers::whole(depth(w.chosen), lot) {
+                w.speed.after = now;
+            }
+            return;
+        }
+        for (i, side) in ["up", "down"].into_iter().enumerate() {
+            w.speed.offers[i].note(now, depth(side), lot);
+        }
+    }
+
+    /// A US stock window let go (its last moment come, or the settings following it no more): its speed record — how long
+    /// Binance took, when its signal was set and its one look made, what its book held for the signal's side meanwhile — on its
+    /// signal's records, beside what they say already. A window without a signal has no record: nothing kept of it.
+    pub fn stock_out(&mut self, slug: &str, w: &W) {
+        let speed = {
+            let Ok(mut b) = w.try_borrow_mut() else { return };
+            // (the signal's side: a window of another rule has none, nor a stock window without a signal)
+            let side = b.stock.as_ref().map(|st| st.s("side")).unwrap_or_default();
+            if side.is_empty() {
+                return;
+            }
+            let speed = b.speed.json(&side, b.start, self.settings.stock.shares, self.settings.stock.cents);
+            if speed.is_empty() {
+                return;
+            }
+            // (on the window too: a look of its still under way writes the window's numbers over the record's)
+            b.stock.get_or_insert_with(Obj::new).insert("speed".into(), Value::Object(speed.clone()));
+            speed
+        };
+        for mode in ["on", "paper"] {
+            let key = rid(slug, mode);
+            let Some(st) = self.recs.get_mut(&key).and_then(|r| r.get_mut("stock")).and_then(Value::as_object_mut) else { continue };
+            st.insert("speed".into(), Value::Object(speed.clone()));
+            self.save_key(&key);
+        }
+    }
+
     /// What a stock window's one look found on its side — the cheapest offer, the shares at the rule's price —, bought or not: on
-    /// its record, saved with what comes of the look.
-    pub fn stock_found(&mut self, slug: &str, w: &mut Win, best: Option<Decimal>, there: Decimal) {
+    /// its record, saved with what comes of the look. (For its speed record: when it had that book in hand, ``now``, and how
+    /// long its own read of it took — ``read_ms``, None when the book was in hand already.)
+    pub fn stock_found(&mut self, slug: &str, w: &mut Win, best: Option<Decimal>, there: Decimal, now: i64, read_ms: Option<i64>) {
+        // (its speed record, in passing: a few numbers set — nothing made, nothing waited for; its side is its signal's, its
+        // shares RULE_STOCK_SHARES)
+        let (side, depth) = (usize::from(w.chosen == "down"), dec_f64(there));
+        w.speed.seen = now;
+        w.speed.after = 0; // (what comes after this look: counted from it — a look made again counts afresh)
+        w.speed.book_ms = read_ms;
+        w.speed.offers[side].note(now, depth, self.settings.stock.shares as f64);
         let st = w.stock.get_or_insert_with(Obj::new);
         if let Some(best) = best {
             st.insert("ask".into(), jf(round_to(dec_f64(best) * 100.0, 2)));
         }
-        st.insert("depth".into(), jf(dec_f64(there)));
-        let st = st.clone();
+        st.insert("depth".into(), jf(depth));
+        self.stock_speed_again(w);
+        let st = w.stock.clone().unwrap_or_default();
         let key = self.key_of(slug, None);
         if let Some(rec) = self.recs.get_mut(&key) {
             rec.insert("stock".into(), Value::Object(st));
         }
+    }
+
+    /// A US stock look's own read of its book that failed to the last: how long it took, for the window's speed record. (The
+    /// look's end writes the record: look::stock_missed.)
+    pub fn stock_unread(&self, w: &mut Win, read_ms: Option<i64>) {
+        w.speed.book_ms = read_ms;
+        self.stock_speed_again(w);
+    }
+
+    /// A window let go while a look of its was under way — its own read of the book still out —: the speed record written
+    /// then (stock_out), made again on the window with what the look has set since. The look writes it to its record.
+    fn stock_speed_again(&self, w: &mut Win) {
+        let Some(st) = w.stock.as_mut().filter(|st| st.contains_key("speed")) else { return };
+        let speed = w.speed.json(&st.s("side"), w.start, self.settings.stock.shares, self.settings.stock.cents);
+        st.insert("speed".into(), Value::Object(speed));
     }
 
     /// Once each trading day, in the hour New York has no windows (from 20:10): what the US stock rule's last day came to. (Its
@@ -348,8 +546,11 @@ async fn stock_d_read(me: Me, jobs: Vec<(String, W, &'static str, i64)>) {
                     vol => Ok((basis, vol.ok())),
                 }
             };
+            let began = mono();
             let res = read.await;
             let mut b = w.borrow_mut();
+            // (the speed record: how long Binance took to answer, read or not)
+            b.speed.d_ms = Some(((mono() - began) * 1000.0).round() as i64);
             let st = b.stock.get_or_insert_with(Obj::new);
             match res {
                 Ok((StockBasis { d, mean, close }, vol)) => {
@@ -399,8 +600,11 @@ async fn stock_s_read(me: Me, start: i64, jobs: Vec<(String, W, &'static str, bo
                 let index = index?;
                 Ok(last.map(|(at, price)| Tick { at, price, index }))
             };
+            let began = mono();
             let tick = tick.await;
-            let row = stock_signal(&mut me.borrow_mut(), &slug, &w, symbol, cut, read, tick);
+            // (the speed record: how long Binance took for the reads the signal waits on; none asked for, none timed)
+            let took = read.then(|| ((mono() - began) * 1000.0).round() as i64);
+            let row = stock_signal(&mut me.borrow_mut(), &slug, &w, symbol, cut, took, tick);
             // (S come after the buy's moment — a slow read —: its look now, not at the clock's next tick)
             let due = {
                 let t = me.borrow();
@@ -470,11 +674,22 @@ pub fn stock_changed(st: &Obj, chosen: &str, stock: &crate::config::Stock) -> St
     }
 }
 
-/// A window's side from its minutes and its ``tick`` (what was read 8 s before the start, ``cut``; ``read``: whether anything was
-/// asked for), or why it has none; the side's record (stock_record). Its row for the batch's log.
-fn stock_signal(t: &mut Taker, slug: &str, w: &W, symbol: &str, cut: i64, read: bool, tick: Result<Option<Tick>, String>) -> Obj {
+/// A window's side from its minutes and its ``tick`` (what was read 8 s before the start, ``cut``; ``took``: how long that read
+/// took, ms — None: nothing was asked for), or why it has none; the side's record (stock_record). Its row for the batch's log.
+fn stock_signal(
+    t: &mut Taker,
+    slug: &str,
+    w: &W,
+    symbol: &str,
+    cut: i64,
+    took: Option<i64>,
+    tick: Result<Option<Tick>, String>,
+) -> Obj {
     let stock = t.settings.stock.clone();
+    let (read, now) = (took.is_some(), t.now());
     let mut b = w.borrow_mut();
+    b.speed.s_ms = took;
+    b.speed.s_at = now;
     let mut st = b.stock.clone().unwrap_or_default();
     let unread = match (num(&st, "d"), read, tick) {
         (None, _, _) => stock_judge(&st, &stock).1,
@@ -519,6 +734,12 @@ fn stock_signal(t: &mut Taker, slug: &str, w: &W, symbol: &str, cut: i64, read: 
     }
     row.insert("side".into(), json!(side));
     row.insert("why".into(), json!(why));
+    // (how long Binance took for this one: its minutes, its last trade and index — the status's last batch says the batch's)
+    for (k, ms) in [("d_ms", b.speed.d_ms), ("ms", took)] {
+        if let Some(ms) = ms {
+            row.insert(k.into(), json!(ms));
+        }
+    }
     if !side.is_empty() {
         t.stock_record(slug, &b);
     }
@@ -598,8 +819,11 @@ impl Taker {
                 .map(|r| format!("{} 买{}（{}）", r.s("sym"), word_of(&r.s("side")), stock_numbers(r)))
                 .collect();
             let failed = rows.iter().filter(|r| !stock_read(r)).count();
+            // (how long Binance took for it: its minutes, and the reads of 8 s before the start its signals wait on)
+            let took = |k: &str| -> Vec<f64> { rows.iter().filter_map(|r| r.of(k)).collect() };
+            let binance = binance_took(spread(took("d_ms")), spread(took("ms"))).map(|said| format!("｜{said}")).unwrap_or_default();
             lines.push(format!(
-                "· 上一批 {}：{} 只，{}{}",
+                "· 上一批 {}：{} 只，{}{}{binance}",
                 bj(last.i("start"), false),
                 rows.len(),
                 if signals.is_empty() { "都没到门槛".to_string() } else { format!("信号 {}", signals.join("；")) },
@@ -620,8 +844,158 @@ impl Taker {
                 lines.push(format!("· {label}（{mode}）：{}", stock_tally(&recs)));
             }
         }
+        // (how fast its steps were, and where the whole lots were: the signals of the last 7 days that hold a speed record)
+        let week: Vec<&Obj> = month.iter().copied().filter(|r| r.i("start_ms") >= now - 7 * DAY_MS).collect();
+        lines.extend(stock_speed_line(&week, st.at_ms));
+        lines.extend(stock_lots_line(&week));
+        lines.extend(stock_orders_line(&week));
         lines
     }
+}
+
+/// The middle of ``xs`` and the largest; None: none.
+fn spread(mut xs: Vec<f64>) -> Option<(f64, f64)> {
+    let most = xs.iter().copied().fold(f64::NAN, f64::max);
+    crate::util::median(&mut xs).map(|mid| (mid, most))
+}
+
+/// ``ms`` before the start, in seconds as the status says them: 6640 → "6.64"; 20 s and more in whole seconds.
+fn secs(ms: f64) -> String {
+    if ms >= 20_000.0 { format!("{:.0}", ms / 1000.0) } else { format!("{:.2}", ms / 1000.0) }
+}
+
+/// How long Binance took, in words: its minutes' read (``d``: the middle one, the slowest) and the reads of 8 s before the start
+/// the signals wait on (``s``); None: neither timed.
+fn binance_took(d: Option<(f64, f64)>, s: Option<(f64, f64)>) -> Option<String> {
+    let said = |what: &str, took: Option<(f64, f64)>| {
+        took.map(|(mid, slowest)| format!("{what}中位 {} ms（最慢 {} ms）", g(mid), g(slowest)))
+    };
+    let parts: Vec<String> = [said("K 线", d), said("开场前 8 秒那次", s)].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| format!("读币安 {}", parts.join("、")))
+}
+
+/// The status's line on how fast the stock rule's steps were, over the records of ``recs`` that hold a speed record: how long
+/// Binance took, when the signals were set, when the one look was made (``at_ms``: as set now), where it had its book from.
+fn stock_speed_line(recs: &[&Obj], at_ms: i64) -> Option<String> {
+    let speeds: Vec<&Obj> = recs.iter().filter_map(|r| r.obj("stock")?.obj("speed")).collect();
+    if speeds.is_empty() {
+        return None;
+    }
+    let all = |k: &str| -> Vec<f64> { speeds.iter().filter_map(|s| s.of(k)).collect() };
+    let mut parts: Vec<String> = binance_took(spread(all("d_ms")), spread(all("s_ms"))).into_iter().collect();
+    if let Some((set, _)) = spread(all("s_at")) {
+        parts.push(format!("信号中位在开场前 {} 秒定好", secs(set)));
+    }
+    let looks = all("look_at");
+    if let Some((look, _)) = spread(looks.clone()) {
+        // (the latest of them: the fewest ms before the start)
+        let latest = looks.iter().copied().fold(f64::INFINITY, f64::min);
+        parts.push(format!(
+            "看盘口 {} 场：中位在开场前 {} 秒，最晚的一场 {} 秒（现在设的是 {} 秒）",
+            looks.len(),
+            secs(look),
+            secs(latest),
+            secs(at_ms as f64)
+        ));
+        // (where those looks had their book from: in hand already — a push, or a read beside the pushes —; a read of their own;
+        // nowhere — their own read failed to the last —; and those that never came to it: the settings changed under their
+        // signal)
+        let seen: Vec<&&Obj> = speeds.iter().filter(|s| s.has("seen_at")).collect();
+        let own: Vec<f64> = seen.iter().filter_map(|s| s.of("book_ms")).collect();
+        let unread = speeds.iter().filter(|s| !s.has("seen_at") && s.has("book_ms")).count();
+        let mut book = vec![];
+        if seen.len() > own.len() {
+            book.push(format!("看的时候已经在手里的 {} 场", seen.len() - own.len()));
+        }
+        if let Some((read, slowest)) = spread(own.clone()) {
+            book.push(format!("当场去读的 {} 场（中位 {} ms、最慢 {} ms）", own.len(), g(read), g(slowest)));
+        }
+        if unread > 0 {
+            book.push(format!("没读到的 {unread} 场"));
+        }
+        if looks.len() > seen.len() + unread {
+            book.push(format!("设置改了没读的 {} 场", looks.len() - seen.len() - unread));
+        }
+        parts.push(format!("盘口：{}", book.join("，")));
+    }
+    Some(format!("· 速度（近 7 天 {} 场信号有记录）：{}", speeds.len(), parts.join("｜")))
+}
+
+/// The status's line on where the whole lots were for the looks of ``recs`` (stock_lot): there at the look, never there, there
+/// earlier and gone by it — before the signal was set or after —, come only after it. None: no look holds a speed record.
+fn stock_lots_line(recs: &[&Obj]) -> Option<String> {
+    let lots: Vec<(StockLot, Option<i64>)> = recs.iter().filter_map(|r| stock_lot(r.obj("stock")?)).collect();
+    if lots.is_empty() {
+        return None;
+    }
+    let (mut came, mut watched, mut most, mut went) = (vec![], vec![], vec![], vec![]);
+    let (mut late, mut after) = (0, 0);
+    for (lot, later) in &lots {
+        match lot {
+            StockLot::There { came: at } => came.push(*at as f64),
+            StockLot::Never { from, most: shares } => {
+                watched.push(*from as f64);
+                most.push(*shares);
+            }
+            StockLot::Gone { at, late: set } => {
+                went.push(*at as f64);
+                late += usize::from(*set);
+            }
+        }
+        after += usize::from(later.is_some());
+    }
+    let mut parts = vec![];
+    if let Some((at, _)) = spread(came.clone()) {
+        parts.push(format!("看的时候有 {} 场（这些整笔中位在开场前 {} 秒就挂上了）", came.len(), secs(at)));
+    }
+    if let (Some((from, _)), Some((shares, _))) = (spread(watched), spread(most.clone())) {
+        parts.push(format!(
+            "从头到尾没有过 {} 场（中位从开场前 {} 秒看起，最多的时候中位 {} 份）",
+            most.len(),
+            secs(from),
+            g(round_to(shares, 1))
+        ));
+    }
+    if let Some((at, _)) = spread(went.clone()) {
+        parts.push(format!(
+            "之前有、看之前没了 {} 场（中位在开场前 {} 秒没的；其中信号定好之后才没的 {late} 场，定好之前就没了的 {} 场）",
+            went.len(),
+            secs(at),
+            went.len() - late
+        ));
+    }
+    if after > 0 {
+        parts.push(format!("没整笔的里面，看完之后才挂出来的 {after} 场"));
+    }
+    Some(format!("· 整笔卖单在哪（近 7 天看过盘口的 {} 场）：{}", lots.len(), parts.join("；")))
+}
+
+/// The status's line on the stock orders of ``recs`` that left for Predict (real ones: an order only recorded has no moment of
+/// leaving): how long before the start they left, how long after their look began, their round trips, how many bought. None:
+/// none sent.
+fn stock_orders_line(recs: &[&Obj]) -> Option<String> {
+    let sent: Vec<(i64, &Obj)> =
+        recs.iter().flat_map(|r| rec_orders(r).filter(|o| o.t("sent_wall")).map(|o| (r.i("start_ms"), o))).collect();
+    if sent.is_empty() {
+        return None;
+    }
+    let mut parts = vec![];
+    if let Some((left, _)) = spread(sent.iter().map(|(start, o)| (start - o.i("sent_wall")) as f64).collect()) {
+        parts.push(format!("中位在开场前 {} 秒发出", secs(left)));
+    }
+    let own: Vec<f64> =
+        sent.iter().filter(|(_, o)| o.t("look_wall")).map(|(_, o)| (o.i("sent_wall") - o.i("look_wall")) as f64).collect();
+    if let Some((own, _)) = spread(own) {
+        parts.push(format!("从看盘口到发出中位 {} ms", g(own)));
+    }
+    let trip: Vec<f64> =
+        sent.iter().filter(|(_, o)| o.t("answered_wall")).map(|(_, o)| (o.i("answered_wall") - o.i("sent_wall")) as f64).collect();
+    if let Some((trip, slowest)) = spread(trip) {
+        parts.push(format!("往返中位 {} ms、最慢 {} ms", g(trip), g(slowest)));
+    }
+    let bought = sent.iter().filter(|(_, o)| o.f("filled") > DUST).count();
+    parts.push(format!("成交 {bought} 张"));
+    Some(format!("· 下单（近 7 天真实 {} 张）：{}", sent.len(), parts.join("，")))
 }
 
 /// Records parted by their own mode: the real ones, and those recorded only.

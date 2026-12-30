@@ -20,6 +20,7 @@ mod confirm;
 mod ledger;
 mod missed;
 mod opening;
+mod pace;
 mod review;
 mod second;
 mod service;

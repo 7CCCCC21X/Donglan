@@ -661,6 +661,18 @@ pub fn offered(bids: &[Level], asks: &[Level], side: &str, limit: Decimal) -> Ve
     }
 }
 
+/// The shares a buy of ``side`` at ``limit`` or under finds in a book: what offered()'s levels come to, counted without making
+/// them (a book looked at for what it holds, nothing bought from it).
+pub fn depth_at(bids: &[Level], asks: &[Level], side: &str, limit: Decimal) -> Decimal {
+    if side == "up" {
+        asks.iter().filter(|(p, _)| *p <= limit).map(|(_, q)| *q).sum()
+    } else {
+        // (a bid for Up at p is Down for sale at 1 − p: within the limit from p = 1 − limit up — decimals, exact)
+        let least = Decimal::ONE - limit;
+        bids.iter().filter(|(p, _)| *p >= least).map(|(_, q)| *q).sum()
+    }
+}
+
 /// ``levels`` (the cheapest first) less ``shares`` taken from the cheapest.
 pub fn without(levels: &[Level], shares: Decimal) -> Vec<Level> {
     let mut out = vec![];

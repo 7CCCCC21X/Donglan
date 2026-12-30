@@ -471,6 +471,9 @@ pub struct Win {
     /// a US stock window's numbers and steps (stock.rs): D and the close it ended on (or why not), S and M, the side its signal
     /// set and why not, the steps asked for
     pub stock: Option<Obj>,
+    /// a US stock window's speed record while it is followed — how long Binance took, when its look was made, what its book
+    /// held at the rule's price meanwhile —, on its record once it is let go (Taker::stock_out). Told only
+    pub speed: stock::StockSpeed,
 }
 
 impl Win {
