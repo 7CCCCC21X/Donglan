@@ -46,6 +46,20 @@ pub fn orderable(levels: &[Level], limit: Decimal) -> bool {
     take >= Decimal::ONE && dec_f64(take * limit) >= 1.0
 }
 
+/// A price in whole cents, as the looks show the rule's price ("≤58¢").
+fn cents_of(limit: Decimal) -> i64 {
+    dec_f64((limit * Decimal::from(100)).trunc()) as i64
+}
+
+/// What kept the look just run from an order (Win::miss — a follow rule's), onto the window's record: Taker::note_miss. After
+/// the look, never within it: nothing of an order waits for it.
+pub fn note_miss(me: &Me, slug: &str, w: &W) {
+    let Ok(mut b) = w.try_borrow_mut() else { return };
+    let Some(miss) = b.miss.take() else { return };
+    let Ok(mut t) = me.try_borrow_mut() else { return };
+    t.note_miss(slug, &mut b, miss);
+}
+
 /// A follow rule's order: the premium it went out on (the mark price over the index) and the lead it expected, basis points.
 pub fn lean_onto(order: &mut Obj, w: &Win) {
     if let (true, Some((premium, edge))) = (w.rule().follow, w.lean) {
@@ -134,6 +148,115 @@ impl Taker {
             super::flow::lean_of(rec).insert("chose".into(), Value::Object(chose));
         }
         self.save_key(&key);
+    }
+
+    /// A follow rule's window: what kept a look from an order (``miss``), on its record's review ("lean", "missed") — each kind
+    /// once before the start and once in the course, as first met: when (ms from the start), the side then, the kind's own
+    /// numbers; a price too high keeps the cheapest offer met since as well ("low"). The two that are of a side — a price too
+    /// high, an offer under the least order — are told again for the other side, should the premium turn to it with nothing
+    /// ordered. Nothing once the window bought (what it bought is its review then), and a look with no side is told only
+    /// after a side was chosen. A kind already there costs a bit's test; the record is written only for a new one, or a
+    /// cheaper offer.
+    pub fn note_miss(&mut self, slug: &str, w: &mut Win, miss: Miss) {
+        if w.missed & MISS_OVER != 0 {
+            return;
+        }
+        let now = self.now();
+        let live = now >= w.start;
+        let sided = matches!(miss, Miss::Price { .. } | Miss::Crumb { .. });
+        if sided && w.miss_side != w.side() {
+            // (another side than the one these were told for: told anew)
+            for of_side in [Miss::Price { best: None, cents: 0 }, Miss::Crumb { shares: 0.0, cents: 0 }] {
+                w.missed &= !(of_side.bit(false) | of_side.bit(true));
+            }
+            w.miss_low = [0, 0];
+            w.miss_side = w.side();
+        }
+        let (bit, phase) = (miss.bit(live), usize::from(live));
+        // (a price too high: the cheapest offer of the side on this look, tenths of a cent — 0: nobody sold it)
+        let low = match &miss {
+            Miss::Price { best: Some(p), .. } => (p * 1000.0).round() as i64,
+            _ => 0,
+        };
+        if w.missed & bit != 0 && (low == 0 || (w.miss_low[phase] != 0 && low >= w.miss_low[phase])) {
+            return;
+        }
+        let rec = self.record(slug, None);
+        if rec.is_some_and(|r| filled(r) > crate::util::DUST) {
+            w.missed |= MISS_OVER;
+            return;
+        }
+        let chose = rec.and_then(|r| r.obj("lean")).is_some_and(|l| l.contains_key("chose"));
+        if matches!(miss, Miss::NoSide { .. }) && !chose {
+            return; // (no side yet: the premium has not reached the threshold — its marks say so)
+        }
+        let key = self.follow_record(slug, Some(w));
+        let Some(rec) = self.recs.get_mut(&key) else { return };
+        let list = super::flow::lean_of(rec).entry("missed").or_insert_with(|| json!([]));
+        let Value::Array(list) = list else { return };
+        let (kind, side) = (miss.kind(), w.side());
+        let same = |e: &&mut Obj| e.s("kind") == kind && e.t("live") == live && (!sided || e.s("side") == side);
+        let met = list.iter_mut().filter_map(Value::as_object_mut).find(same);
+        let mut changed = false;
+        if let Some(e) = met {
+            // (on the record already — this run's, or the one before a restart: its cheapest offer alone may change)
+            let had = e.of("low").map(|p| (p * 1000.0).round() as i64).unwrap_or(0);
+            if low != 0 && (had == 0 || low < had) {
+                e.insert("low".into(), jf(low as f64 / 1000.0));
+                changed = true;
+            }
+            w.miss_low[phase] = if had == 0 || (low != 0 && low < had) { low } else { had };
+        } else {
+            let mut e = Obj::new();
+            e.insert("at".into(), json!(now - w.start));
+            e.insert("kind".into(), json!(kind));
+            if !w.side().is_empty() && !matches!(miss, Miss::NoSide { .. }) {
+                e.insert("side".into(), json!(w.side()));
+            }
+            if live {
+                e.insert("live".into(), json!(true));
+            }
+            match miss {
+                Miss::Price { best, cents } => {
+                    e.insert("best".into(), best.map(jf).unwrap_or(Value::Null));
+                    if let Some(p) = best {
+                        e.insert("low".into(), jf(p));
+                    }
+                    e.insert("cents".into(), json!(cents));
+                }
+                Miss::Crumb { shares, cents } => {
+                    e.insert("shares".into(), jf(shares));
+                    e.insert("cents".into(), json!(cents));
+                }
+                Miss::Stop { pnl, open, floor, left } => {
+                    for (name, value) in [("pnl", pnl), ("open", open), ("floor", floor), ("left", left)] {
+                        e.insert(name.into(), jf(round_to(value, 2)));
+                    }
+                }
+                Miss::Cap { spent, cap } => {
+                    e.insert("spent".into(), jf(round_to(spent, 2)));
+                    e.insert("cap".into(), jf(cap));
+                }
+                Miss::Money { usd } => {
+                    // (what is at hand less what the orders gone out since the balance was read may take: never under nothing)
+                    e.insert("usd".into(), jf(round_to(usd.max(0.0), 2)));
+                }
+                Miss::Closed { status } => {
+                    e.insert("status".into(), json!(status));
+                }
+                Miss::Other => {}
+                Miss::NoSide { why } | Miss::Blocked { why } => {
+                    e.insert("why".into(), json!(why));
+                }
+            }
+            list.push(Value::Object(e));
+            w.miss_low[phase] = low;
+            changed = true;
+        }
+        w.missed |= bit;
+        if changed {
+            self.save_key(&key);
+        }
     }
 
     pub fn observe(&self, w: &mut Win, rule: &Rule, now: i64) -> bool {
@@ -546,6 +669,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         if t.mode_of(rule) == "on" {
             let why = t.block(0.0, None);
             if !why.is_empty() {
+                if rule.follow && b.market.is_some() && (course || now >= t.follow_from(&b)) {
+                    b.miss = Some(t.block_miss(&why)); // (its seconds: no side is chosen while nothing may be ordered)
+                }
                 b.word = why;
                 return Ok(());
             }
@@ -625,6 +751,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         b.lean = lean.premium.map(|p| (p, lean.edge));
         if lean.side.is_empty() {
             b.word = format!("{}{}", if course { "盘中：" } else { "" }, lean.why);
+            b.miss = Some(Miss::NoSide { why: lean.why });
             b.look_ms = now;
             super::flow::hold_break(&mut b);
             if t.follow_held(slug).is_none() {
@@ -899,6 +1026,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 stock_missed(me, slug, w, format!("{word}，这一场不买"), Some(Decimal::ZERO));
                 return Ok(());
             }
+            if rule.follow {
+                b.miss = Some(Miss::Price { best: best.first().map(|l| dec_f64(l.0)), cents: cents_of(limit) });
+            }
             b.word = word;
             return Ok(());
         }
@@ -948,6 +1078,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 dg(there),
                 if Taker::rushing(&b) { format!("，每 {} 秒读一次状态", g(pace)) } else { String::new() }
             );
+            if rule.follow {
+                b.miss = Some(Miss::Closed { status });
+            }
             return Ok(());
         }
         let size = t.settings.shares_for(rule);
@@ -966,6 +1099,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
             if t.other_side_out(slug) {
                 b.word = OTHER_SIDE_OUT.into();
+                b.miss = rule.follow.then_some(Miss::Other);
                 return Ok(());
             }
             let claimed = f64_dec(rec.map(claims).unwrap_or(0.0));
@@ -975,6 +1109,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 b.word = if claimed > Decimal::ZERO {
                     format!("盘口 ≤{cents_shown}¢ 的{} {} 份，在途的单正在吃", word_of(b.side()), dg(there))
                 } else {
+                    if rule.follow {
+                        b.miss = Some(Miss::Crumb { shares: dec_f64(there), cents: cents_of(limit) });
+                    }
                     format!("盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够一张最小订单", word_of(b.side()), dg(there))
                 };
                 return Ok(());
@@ -988,6 +1125,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 let afford = (f64_dec(usd_left.max(0.0)) / each).floor();
                 if afford < Decimal::ONE || dec_f64(afford * limit) < 1.0 {
                     b.word = format!("USDT 余额 ${} 不够一张最小订单", comma(usd_left, 2));
+                    b.miss = rule.follow.then_some(Miss::Money { usd: usd_left });
                     return Ok(());
                 }
                 take = take.min(afford);
@@ -1003,6 +1141,8 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                     comma(t.settings.max_day_usd - left, 2),
                     g(t.settings.max_day_usd)
                 );
+                let (spent, cap) = (t.settings.max_day_usd - left, t.settings.max_day_usd);
+                b.miss = rule.follow.then_some(Miss::Cap { spent, cap });
                 return Ok(());
             }
         }
@@ -1015,6 +1155,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                         comma(t.open_risk(None), 2),
                         crate::util::money(t.loss_floor().unwrap_or(0.0))
                     );
+                    if rule.follow {
+                        b.miss = t.stop_miss();
+                    }
                     return Ok(());
                 }
             }
@@ -1044,6 +1187,17 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
                 word_of(b.side()),
                 dg(there)
             );
+            if rule.follow {
+                // (the offer itself under the least order — or one worth an order that the money's limits cut to under it)
+                let least = dec_f64((Decimal::ONE / limit).ceil().max(Decimal::ONE) * each);
+                b.miss = if !orderable(&levels, limit) {
+                    Some(Miss::Crumb { shares: dec_f64(there), cents: cents_of(limit) })
+                } else if t.mode_of(rule) == "on" {
+                    t.short_miss(now, least)
+                } else {
+                    None
+                };
+            }
             return Ok(());
         }
         if t.settings != settings {
@@ -1204,16 +1358,21 @@ pub async fn place(
         let usd = info.most(dec_f64(take * limit));
         let why = t.block(usd, None);
         if !why.is_empty() {
+            let miss = rule.follow.then(|| t.block_miss(&why));
             drop(b);
-            w.borrow_mut().word = why;
+            let mut b = w.borrow_mut();
+            b.miss = miss;
+            b.word = why;
             return Ok(());
         }
         let side = b.side();
         let (outcome, assumed) = outcome_for_side(side, &info.outcomes);
         if outcome.is_none() || !assumed.is_empty() {
             drop(b);
-            w.borrow_mut().word =
-                format!("认不出{}的代币：{}", word_of(side), if assumed.is_empty() { "缺字段".to_string() } else { assumed });
+            let word = format!("认不出{}的代币：{}", word_of(side), if assumed.is_empty() { "缺字段".to_string() } else { assumed });
+            let mut b = w.borrow_mut();
+            b.miss = rule.follow.then(|| Miss::Blocked { why: word.clone() });
+            b.word = word;
             return Ok(());
         }
         let cached = t.allowance.get(info.exchange()).copied();
@@ -1235,7 +1394,9 @@ pub async fn place(
     let cached = if read_now { Some(super::flow::read_allowance(me, info.exchange()).await?) } else { cached };
     if let Some((_, amount)) = cached {
         if amount < to_wei(usd) {
-            w.borrow_mut().word = approval_word(info.exchange()).into();
+            let mut b = w.borrow_mut();
+            b.word = approval_word(info.exchange()).into();
+            b.miss = rule.follow.then(|| Miss::Blocked { why: b.word.clone() });
             return Ok(());
         }
     }
@@ -1282,16 +1443,19 @@ pub async fn place(
         }
         if t.other_side_out(slug) {
             b.word = OTHER_SIDE_OUT.into();
+            b.miss = rule.follow.then_some(Miss::Other);
             return Ok(());
         }
         let why = t.block(usd, None);
         if !why.is_empty() {
+            b.miss = rule.follow.then(|| t.block_miss(&why));
             b.word = why;
             return Ok(());
         }
         let exchange = info.exchange();
         let Some((order, amounts, info, outcome, expires)) = t.order_for(&b, rule, take, limit, course, count) else {
             b.word = format!("认不出{}的代币", word_of(b.side()));
+            b.miss = rule.follow.then(|| Miss::Blocked { why: b.word.clone() });
             return Ok(());
         };
         if order.exchange != exchange {

@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 mod confirm;
 mod ledger;
+mod missed;
 mod opening;
 mod review;
 mod second;
@@ -2679,7 +2680,13 @@ fn the_oil_break_rule_reviews_each_window_bought_or_not() {
         // its review: what the premium said, what it chose, why nothing was bought, how it settled
         let line = crate::rules::follow_review(&rec);
         assert!(line.contains("：前 5 分钟 溢价 +3.0→不买、前 2 分钟 溢价 +10.0→买涨、前 15 秒 没记到｜"), "{line}");
-        assert!(line.ends_with("｜开场前 120 秒第一次选涨，涨当时最低 62¢，高于 60¢｜没买到｜结果涨（买了会赢）"), "{line}");
+        assert!(
+            line.ends_with(
+                "｜开场前 120 秒第一次选涨，涨当时最低 62¢，高于 60¢｜没买到：涨高于 60¢（最低到过 62¢）；\
+                 开场前 120 秒时不再选边（溢价 +3.0 基点，预期领先 4.0 基点，不到门槛 5 基点，不买）｜结果涨（买了会赢）"
+            ),
+            "{line}"
+        );
         let status = r.me.borrow().status();
         assert!(status.contains("原油按价差逐场（最近 1 场，北京时间；溢价 = 标记价比指数高多少，基点）：\n  "), "{status}");
     });
@@ -13408,7 +13415,9 @@ fn other_accounts_fills_are_set_beside_this_account_s_own() {
         mine(&gold(0), six, json!({"orders": [bought], "result": "up", "pnl": 130.75}));
         mine(&gold(1), six + quarter, json!({"seen": {"cents": 58, "offer_max": 40.7, "best": 0.55}}));
         mine(&gold(2), six + 2 * quarter, json!({"seen": {"cents": 58, "offer_max": 0.0, "best": 0.61}}));
-        mine(&oil(0), six, json!({"rule": "oil_shut", "result": "up", "lean": {"chose": {"at": -116_400, "side": "up", "best": 0.57, "limit": 0.53}}}));
+        let missed = json!([{"at": -116_400, "kind": "price", "side": "up", "best": 0.57, "low": 0.55, "cents": 53}]);
+        let chose = json!({"at": -116_400, "side": "up", "best": 0.57, "limit": 0.53});
+        mine(&oil(0), six, json!({"rule": "oil_shut", "result": "up", "lean": {"chose": chose, "missed": missed}}));
         let up = |s: f64, c: f64| ("Bid", "Up", s, c);
         *r.api.account_events.borrow_mut() = [
             (
@@ -13441,7 +13450,7 @@ fn other_accounts_fills_are_set_beside_this_account_s_own() {
             "· 0xa3e2…29cb：1 场，赢 1 输 0，花 $22.00，盈亏 +$16.50，第一笔中位在开场前 1 分 37 秒",
             "· Early 还买了规则以外的黄金/原油 1 场：黄金 12-04 02:00",
             "\n06:00 黄金休市 4 档｜结果涨\n· 我们：买涨 300 份 54.9¢，01:00:05.120（开场前 299.9 分钟） → +$130.75\n· Early：买涨 150 份 56.0¢，01:00:05.080（开场前 299.9 分钟） → +$63.00\n",
-            "\n06:00 原油休市 4 档｜结果涨\n· 我们：没买到（开场前 117 秒第一次选涨，涨当时最低 57¢，高于 53¢）\n· Early：买涨 200 份 52.0¢，05:55:11.000（开场前 4 分 49 秒），挂单买的 → +$96.00\n· 0xa3e2…29cb：买涨 40 份 55.0¢，05:58:23.000（开场前 1 分 37 秒） → +$16.50\n",
+            "\n06:00 原油休市 4 档｜结果涨\n· 我们：没买到（开场前 117 秒第一次选涨，涨当时最低 57¢，高于 53¢）：涨高于 53¢（最低到过 55¢）\n· Early：买涨 200 份 52.0¢，05:55:11.000（开场前 4 分 49 秒），挂单买的 → +$96.00\n· 0xa3e2…29cb：买涨 40 份 55.0¢，05:58:23.000（开场前 1 分 37 秒） → +$16.50\n",
             "\n06:15 黄金休市 4 档｜结果跌\n· 我们：没买到（≤58¢ 的卖单最多 40.7 份，被别人先吃了）\n· Early：买跌 80 份 40.0¢、卖出 30 份，06:16:05.000（开场后 1 分 5 秒） → +$36.00\n",
             "\n都没买的场次：",
         ] {

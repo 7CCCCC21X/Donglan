@@ -181,6 +181,71 @@ pub struct Lean {
     pub why: String,
 }
 
+/// How block() begins when the day's loss line refuses an order (the worst case counted: everything not settled lost).
+pub const LOSS_LINE_WORD: &str = "算上没结算的仓位";
+
+/// What kept a look at a follow rule's window from an order — on the window as the look ends (Win::miss), on its record's review
+/// after it (look::note_miss): the review then says why a window that chose a side bought nothing. Told, never read by
+/// anything that orders.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Miss {
+    /// nothing offered at the price in force (``cents``): the cheapest offer of the side (None: nobody sold it)
+    Price { best: Option<f64>, cents: i64 },
+    /// an offer at the price that no order takes — under a share, or under Predict's least order —: its shares
+    Crumb { shares: f64, cents: i64 },
+    /// the day's loss line, all that is not settled counted lost (Taker::risk_left): the day's settled result, the money not
+    /// settled, the line and what is left above it
+    Stop { pnl: f64, open: f64, floor: f64, left: f64 },
+    /// the day's cap (RULE_MAX_DAY_USD): what was spent, the cap
+    Cap { spent: f64, cap: f64 },
+    /// USDT: what could be spent
+    Money { usd: f64 },
+    /// matching not open: the status Predict gave
+    Closed { status: String },
+    /// an order on the market's other side still out
+    Other,
+    /// no side any more, as the look said it (Lean.why) — one only after a side was chosen
+    NoSide { why: String },
+    /// no real order at all (Taker::block), an approval too small, a token not told: as the look said it
+    Blocked { why: String },
+}
+
+impl Miss {
+    /// The kind's name on the record.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Miss::Price { .. } => "price",
+            Miss::Crumb { .. } => "crumb",
+            Miss::Stop { .. } => "stop",
+            Miss::Cap { .. } => "cap",
+            Miss::Money { .. } => "money",
+            Miss::Closed { .. } => "closed",
+            Miss::Other => "other",
+            Miss::NoSide { .. } => "noside",
+            Miss::Blocked { .. } => "blocked",
+        }
+    }
+
+    /// The kind's bit among those a window has on its record (Win::missed): one before the start, one in the course.
+    pub fn bit(&self, live: bool) -> u32 {
+        let at = match self {
+            Miss::Price { .. } => 0,
+            Miss::Crumb { .. } => 1,
+            Miss::Stop { .. } => 2,
+            Miss::Cap { .. } => 3,
+            Miss::Money { .. } => 4,
+            Miss::Closed { .. } => 5,
+            Miss::Other => 6,
+            Miss::NoSide { .. } => 7,
+            Miss::Blocked { .. } => 8,
+        };
+        1 << (at * 2 + u32::from(live))
+    }
+}
+
+/// Win::missed: the window bought — nothing more is told of what kept its looks from an order.
+pub const MISS_OVER: u32 = 1 << 31;
+
 /// Binance's numbers for a window as a rule on its premium judges them (Taker::premium_view): how far the index is expected to
 /// end ahead of the start on each side — (Up, Down), basis points (rules::follow_edges) —, the mark price's premium over the index
 /// as read, and in the course where the index stands against the start line each side is judged by — (above the Up one, below
@@ -390,6 +455,14 @@ pub struct Win {
     pub chosen: &'static str,
     /// that look's premium (the mark price over the index) and the lead it expects on the side chosen, basis points: on the order
     pub lean: Option<(f64, f64)>,
+    /// a follow rule's window: what kept the look just run from an order (set where the look ends without one, taken after it:
+    /// look::note_miss); the kinds its record's review holds so far (Miss::bit; MISS_OVER once it bought) and the cheapest
+    /// offer written there for a price too high (tenths of a cent, 0: none) — before the start, in the course —, and the side
+    /// those of a side were told for
+    pub miss: Option<Miss>,
+    pub missed: u32,
+    pub miss_low: [i64; 2],
+    pub miss_side: &'static str,
     /// RULE_INDEX_HOLD_S: the go Binance's samples have said without a break ("": none — a follow rule's side, or the rule's own
     /// side for a judge's or the hedge's yes), the first sample's own time and the last's (flow::hold_left)
     pub streak: &'static str,
@@ -1383,7 +1456,7 @@ impl Taker {
         if let Some(left) = self.risk_left(excluding) {
             if left < usd - 1e-9 {
                 return format!(
-                    "算上没结算的仓位 ${}，再下这张 ${}，今天最坏亏到 {}，过了 RULE_MAX_DAILY_LOSS_USD 的停机线 {}：不开新单",
+                    "{LOSS_LINE_WORD} ${}，再下这张 ${}，今天最坏亏到 {}，过了 RULE_MAX_DAILY_LOSS_USD 的停机线 {}：不开新单",
                     crate::util::comma(self.open_risk(excluding), 2),
                     crate::util::comma(usd, 2),
                     money(self.today_pnl() - self.open_risk(excluding) - usd),
@@ -1412,6 +1485,42 @@ impl Taker {
             }
         }
         String::new()
+    }
+
+    /// The day's loss line as it stands now, for a follow rule's review (Miss::Stop); None with no line set.
+    pub fn stop_miss(&self) -> Option<Miss> {
+        let (floor, left) = (self.loss_floor()?, self.risk_left(None)?);
+        Some(Miss::Stop { pnl: self.today_pnl(), open: self.open_risk(None), floor, left })
+    }
+
+    /// block()'s refusal ``why`` for a follow rule's review: the day's loss line in numbers when that is what it said (its words
+    /// begin with LOSS_LINE_WORD), else the words as they are.
+    pub fn block_miss(&self, why: &str) -> Miss {
+        let stop = if why.starts_with(LOSS_LINE_WORD) { self.stop_miss() } else { None };
+        stop.unwrap_or_else(|| Miss::Blocked { why: why.to_string() })
+    }
+
+    /// An offer worth an order that the look cut to under Predict's least one: which of the money's limits left the least —
+    /// the day's loss line, the day's cap, the USDT at hand (the look's own order of cutting, the tightest told) —, for a follow
+    /// rule's review; None when none of them is that short (``least``: what the least order costs).
+    pub fn short_miss(&self, now: i64, least: f64) -> Option<Miss> {
+        let mut found: Option<(f64, Miss)> = None;
+        let mut take = |left: f64, miss: Option<Miss>| {
+            if let (true, Some(miss)) = (left < least && found.as_ref().is_none_or(|(l, _)| left < *l), miss) {
+                found = Some((left, miss));
+            }
+        };
+        if let Some(left) = self.risk_left(None) {
+            take(left, self.stop_miss());
+        }
+        if self.settings.max_day_usd != 0.0 {
+            let spent = self.spent_today(now, "on");
+            take(self.settings.max_day_usd - spent, Some(Miss::Cap { spent, cap: self.settings.max_day_usd }));
+        }
+        if let Some(usd) = self.usd(None) {
+            take(usd, Some(Miss::Money { usd }));
+        }
+        found.map(|(_, miss)| miss)
     }
 
     /// Why not even the least order Predict takes could go out now ("" when one could): block() with its cost, and the day's

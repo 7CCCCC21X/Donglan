@@ -1399,6 +1399,7 @@ pub async fn look_now(me: Me, slug: String, w: W) {
             w.borrow_mut().word = word.clone();
             me.borrow_mut().note(&format!("{slug}：{word}"));
         }
+        super::look::note_miss(&me, &slug, &w);
         let again = w.borrow().again;
         let (stopped, same) = {
             let t = me.borrow();

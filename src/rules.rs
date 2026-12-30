@@ -1584,8 +1584,7 @@ pub fn race_summary(rows: &[Obj]) -> String {
 /// pay — "开场前 117 秒第一次选涨，涨当时最低 54¢，高于 53¢". None: it never chose.
 pub fn chose_text(rec: &Obj) -> Option<String> {
     let c = rec.obj("lean")?.obj("chose")?;
-    let at = c.i("at");
-    let when = if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) };
+    let when = around_start(c.i("at"));
     let w = word_of(&c.s("side"));
     let offer = match c.of("best") {
         Some(p) if p <= c.f("limit") + 1e-9 => format!("，{w}当时最低 {}¢", g(round_to(p * 100.0, 1))),
@@ -1593,6 +1592,136 @@ pub fn chose_text(rec: &Obj) -> Option<String> {
         None => format!("，当时没人卖{w}"),
     };
     Some(format!("{when}第一次选{w}{offer}"))
+}
+
+/// A moment by its distance from a window's start (ms, negative before it): "开场前 291 秒", "开场后 83 秒".
+fn around_start(at: i64) -> String {
+    if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) }
+}
+
+/// One thing that kept a follow rule's window from an order, in words: an entry of its review's "missed" (Taker::note_miss) —
+/// its kind and the kind's own numbers, a price too high with the cheapest offer met (``low``: over the entries of its side
+/// and price, missed_text); "" for a kind not known here.
+fn miss_word(e: &Obj, low: Option<f64>) -> String {
+    let side = word_of(&e.s("side"));
+    let cents = e.i("cents");
+    let usd = |k: &str| crate::util::comma(e.f(k), 2);
+    let money = crate::util::money;
+    match e.s("kind").as_str() {
+        "price" => match low {
+            Some(low) => format!("{side}高于 {cents}¢（最低到过 {}¢）", g(round_to(low * 100.0, 1))),
+            None => format!("没人卖{side}"),
+        },
+        "crumb" => format!("≤{cents}¢ 的{side}只有 {} 份，不够一张最小订单", g(round_to(e.f("shares"), 3))),
+        "stop" => {
+            // (the day's loss line by the worst case: the settled result, less all that is not settled, against the line)
+            let settled = if e.f("pnl").abs() >= 0.005 { format!("已结算 {}、", money(e.f("pnl"))) } else { String::new() };
+            let (left, line) = (e.f("left"), money(e.f("floor")));
+            let room = if left >= 0.005 {
+                format!("离 {line} 只剩 ${}", usd("left"))
+            } else if left > -0.005 {
+                format!("已到 {line}")
+            } else {
+                format!("已超过 {line}")
+            };
+            format!("停机线拦住（{settled}没结算的 ${} 按全亏算，{room}）", usd("open"))
+        }
+        "cap" => format!("到了每天上限（今天已花 ${}，上限 ${}）", usd("spent"), g(e.f("cap"))),
+        "money" => format!("USDT 不够（可用 ${}）", usd("usd")),
+        "closed" => format!("撮合还没开启（Predict 状态 {}）", e.s("status")),
+        "other" => "反方向的单还没撤完".into(),
+        "noside" => format!("不再选边（{}）", e.s("why")),
+        "blocked" => e.s("why"),
+        _ => String::new(),
+    }
+}
+
+/// How many of the things that kept a window from buying its review line names (missed_text): the first ones met.
+pub const MISSED_SHOWN: usize = 4;
+
+/// Why a follow rule's window bought nothing, in words: what kept its looks from an order (its review's "missed":
+/// Taker::note_miss) and its orders that came to nothing — in the order they were met, the first as it is, each later one
+/// with the moment it was first met (orders always with theirs); MISSED_SHOWN of them at the most. One kind is said once,
+/// met before the start and in the course both (a price too high: once a side and price, with the cheapest offer of them
+/// all; an offer under the least order: once a side; a refusal or a look with no side: once a wording), and a look with no
+/// side in the course — the premium pointing nowhere there is the usual — only when nothing else is told. None with nothing
+/// told: a window of an earlier version, or one no look of which got that far.
+pub fn missed_text(rec: &Obj) -> Option<String> {
+    let start = rec.i("start_ms");
+    // (when — ms from the start —, the words, an order's — a moment of its own —, a look with no side in the course)
+    let mut items: Vec<(i64, String, bool, bool)> = vec![];
+    let entries: Vec<&Obj> = match rec.obj("lean") {
+        Some(lean) => lean.arr("missed").iter().filter_map(Value::as_object).collect(),
+        None => vec![],
+    };
+    let mut told: Vec<String> = vec![];
+    for e in &entries {
+        let kind = e.s("kind");
+        let same_price = |x: &&&Obj| x.s("kind") == "price" && x.s("side") == e.s("side") && x.i("cents") == e.i("cents");
+        let name = match kind.as_str() {
+            "price" => format!("price {} {}", e.s("side"), e.i("cents")),
+            "crumb" => format!("crumb {}", e.s("side")),
+            "blocked" | "noside" => format!("{kind} {}", e.s("why")),
+            _ => kind.clone(),
+        };
+        if told.contains(&name) {
+            continue;
+        }
+        told.push(name);
+        let low = if kind == "price" {
+            entries.iter().filter(same_price).filter_map(|x| x.of("low").or(x.of("best"))).reduce(f64::min)
+        } else {
+            None
+        };
+        let word = miss_word(e, low);
+        if !word.is_empty() {
+            items.push((e.i("at"), word, false, kind == "noside" && e.t("live")));
+        }
+    }
+    let dead: Vec<&Obj> = orders(rec).filter(|o| !o.t("paper") && o.f("filled") <= DUST).collect();
+    let mut group = |list: Vec<&Obj>, one: &dyn Fn(&str, &Obj) -> String, many: &dyn Fn(usize, &str, &Obj) -> String| {
+        let Some(first) = list.first() else { return };
+        // (an order with no time of its own — a record of an earlier version — is told last, with no moment)
+        let at = list.iter().filter(|o| o.t("at")).map(|o| o.i("at") - start).min();
+        let shares = g(round_to(list.iter().map(|o| o.f("shares")).sum::<f64>(), 3));
+        let (words, since) = if list.len() == 1 { (one(&shares, first), "") } else { (many(list.len(), &shares, first), "起") };
+        let moment = at.map(|at| format!("{}{since}", around_start(at))).unwrap_or_default();
+        items.push((at.unwrap_or(i64::MAX), format!("{moment}{words}"), true, false));
+    };
+    let gone = "卖单已被别人吃掉或撤走";
+    let error = |o: &Obj| if o.t("error") { format!("（{}）", o.s("error")) } else { String::new() };
+    // (over with nothing matched: final — or closed by Predict's word, its late fills still waited for (LATE_FILL_MS))
+    let over = |o: &&Obj| !never_placed(o.state()) && (is_final(o.state()) || o.t("closed_as"));
+    group(
+        dead.iter().copied().filter(over).collect(),
+        &|shares, _| format!("下了 {shares} 份没成交（{gone}）"),
+        &|count, shares, _| format!("下了 {count} 张共 {shares} 份，都没成交（{gone}）"),
+    );
+    group(
+        dead.iter().copied().filter(|o| never_placed(o.state())).collect(),
+        &|shares, o| format!("{shares} 份的单没下成{}", error(o)),
+        &|count, shares, o| format!("{count} 张共 {shares} 份的单没下成{}", error(o)),
+    );
+    group(
+        dead.iter().copied().filter(|o| !never_placed(o.state()) && !over(o)).collect(),
+        &|shares, _| format!("下了 {shares} 份，还没有结果"),
+        &|count, shares, _| format!("下了 {count} 张共 {shares} 份，还没有结果"),
+    );
+    if items.iter().any(|item| !item.3) {
+        items.retain(|item| !item.3);
+    }
+    if items.is_empty() {
+        return None;
+    }
+    items.sort_by_key(|item| item.0); // (stable: two of one moment stay as they were met)
+    let more = items.len().saturating_sub(MISSED_SHOWN);
+    let said: Vec<String> = items
+        .iter()
+        .take(MISSED_SHOWN)
+        .enumerate()
+        .map(|(i, (at, word, order, _))| if *order || i == 0 { word.clone() } else { format!("{}时{word}", around_start(*at)) })
+        .collect();
+    Some(said.join("；") + &if more > 0 { format!("；…（还有 {more} 项）") } else { String::new() })
 }
 
 /// A follow rule's window as its review tells it (Taker::follow_marks, note_choice, the settlement), one line: what Binance's
@@ -1616,13 +1745,17 @@ pub fn follow_review(rec: &Obj) -> String {
         });
     }
     let mut text = format!("{}：{}", bj(rec.i("start_ms"), true), parts.join("、"));
-    let when_of = |at: i64| if at < 0 { format!("开场前 {} 秒", (-at + 999) / 1000) } else { format!("开场后 {} 秒", at / 1000) };
+    let when_of = around_start;
     let chose = lean.obj("chose");
-    match chose_text(rec) {
-        Some(said) => text += &format!("｜{said}"),
-        None => text += "｜一直没到门槛，没选边",
-    }
     let bought = filled(rec);
+    // (nothing bought: what kept it from buying, as its looks and its orders told it)
+    let missed = if bought > DUST { None } else { missed_text(rec) };
+    match (chose_text(rec), &missed) {
+        (Some(said), _) => text += &format!("｜{said}"),
+        // (no side chosen because nothing could be ordered at all — the looks ended before the premium was judged)
+        (None, Some(why)) => text += &format!("｜{}：{why}", if orders(rec).next().is_some() { "没买到" } else { "没下单" }),
+        (None, None) => text += "｜一直没到门槛，没选边",
+    }
     if bought > DUST {
         // (what was bought, order by order: the side the window kept — not always the one it chose first — when each went out,
         // in the course or not, and the lead it expected then)
@@ -1648,7 +1781,10 @@ pub fn follow_review(rec: &Obj) -> String {
             text += &format!("，共 {} 份 均价 {:.1}¢", g(round_to(bought, 3)), avg_price(rec) * 100.0);
         }
     } else if chose.is_some() {
-        text += "｜没买到";
+        text += &match &missed {
+            Some(why) => format!("｜没买到：{why}"),
+            None => "｜没买到".to_string(),
+        };
     }
     let result = rec.s("result");
     if result.is_empty() {

@@ -345,7 +345,7 @@ fn beside<'a>(recs: &'a Recs, slug: &str) -> Vec<(&'static str, &'a Obj)> {
 }
 
 /// This account's line in a window, by its record: bought, or why not.
-fn own_text(rec: Option<&Obj>, row: &Row) -> String {
+pub fn own_text(rec: Option<&Obj>, row: &Row) -> String {
     let Some(rec) = rec else { return "没做（没设价，或那时服务没在看）".into() };
     let got = filled(rec);
     if got > DUST {
@@ -363,9 +363,12 @@ fn own_text(rec: Option<&Obj>, row: &Row) -> String {
         return text;
     }
     if rec.obj("lean").is_some() {
-        return match crate::rules::chose_text(rec) {
-            Some(chose) => format!("没买到（{chose}）"),
-            None => "没买（溢价一直没到门槛，没选边）".into(),
+        // (a follow rule's window: the side it chose, and what kept it from buying — as its review tells it)
+        return match (crate::rules::chose_text(rec), crate::rules::missed_text(rec)) {
+            (Some(chose), Some(why)) => format!("没买到（{chose}）：{why}"),
+            (Some(chose), None) => format!("没买到（{chose}）"),
+            (None, Some(why)) => format!("没下单：{why}"),
+            (None, None) => "没买（溢价一直没到门槛，没选边）".into(),
         };
     }
     let Some(seen) = rec.obj("seen") else { return "没买到".into() };
