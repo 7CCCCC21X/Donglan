@@ -431,7 +431,7 @@ pub const PEER_PAGES: usize = 40;
 pub const PEER_RESULTS: usize = 20;
 /// The most windows whose market it reads to know the second protocol's fills by, and the day the first market was listed there
 /// (2026-12-17 00:00 UTC, ms).
-pub const PEER_MARKETS: usize = 60;
+pub const PEER_MARKETS: usize = 120;
 pub const SECOND_PROTOCOL_MS: i64 = 1_797_465_600_000;
 
 /// /peers [昨天 | 12-22 | 天数]: what the accounts of RULE_PEERS bought in the gold and oil rules' windows — Predict's public
@@ -524,7 +524,16 @@ pub async fn peers_chat(me: &Me, args: &str) -> String {
     }
     after_the_race(me).await;
     let t = me.borrow();
-    crate::peers::text(&title, span, &rows, &t.recs, &accounts, &results, brief)
+    let mut text = crate::peers::text(&title, span, &rows, &t.recs, &accounts, &results, brief);
+    // (the windows before the newest PEER_MARKETS: their markets were not read, and what the accounts bought in them on the
+    // second protocol went with "another market's" — said, not left to be taken for whole)
+    let unread = rows.iter().filter(|r| r.start >= SECOND_PROTOCOL_MS).count().saturating_sub(PEER_MARKETS);
+    if markets.is_some() && unread > 0 {
+        text += &format!(
+            "\n\n注意：新协议上的市场只查了最近 {PEER_MARKETS} 场，更早的 {unread} 场没查——别人在那些场次的新协议成交算进了“别的市场”，那几天他们的数字偏少。要看准就按天发，例如 /peers 12-22"
+        );
+    }
+    text
 }
 
 /// The windows' markets on the second protocol, each found by its category — the newest PEER_MARKETS windows, none from before
@@ -1083,9 +1092,9 @@ pub async fn self_check(me: &Me) -> String {
             r.warn(text);
         }
     }
-    // (the index of the rules that buy in their windows' course, and of the oil break rule on Binance's premium)
-    let by_index = |rule: &&Rule| t.live_cents(rule) > 0 || (rule.follow && crate::rules::live_rule(&t.settings, rule));
-    let by_index: Vec<&Rule> = RULES.iter().filter(by_index).collect();
+    // (the index of the rules that need it — the very rules the feed keeps its connection for: those that buy in their
+    // windows' course, the oil break rule on Binance's premium, the gold rule that buys Down after a Down window)
+    let by_index: Vec<&Rule> = t.index_rules();
     if !by_index.is_empty() {
         match &t.index {
             Some(feed) if feed.connected.get() => {
@@ -1121,7 +1130,7 @@ pub async fn self_check(me: &Me) -> String {
                 let error = if error.is_empty() { String::new() } else { format!("（{error}）") };
                 // (needed by none but rules that record only: no real order waits for it)
                 if by_index.iter().any(|rule| t.mode_of(rule) == s.mode) {
-                    r.no(format!("币安指数没连上：盘中吃单、原油休市按价差、黄金休市开场溢价都不会买{error}"));
+                    r.no(format!("币安指数没连上：盘中吃单、原油休市按价差、黄金休市开场溢价、黄金休市跌后买跌都不会买{error}"));
                 } else {
                     let names: Vec<&str> = by_index.iter().map(|rule| rule.name).collect();
                     r.warn(format!("币安指数没连上：只记录的规则（{}）记不下来，真买的不受影响{error}", names.join("、")));
@@ -1476,6 +1485,9 @@ async fn run_order_test(me: &Me) -> String {
         Ok(Some(found)) => markets.push((btc, found)),
         _ => {}
     }
+    // (one try a market: two windows of one market — a rule and its hedge — are one market to test, not two of the four tries)
+    let mut seen = std::collections::HashSet::new();
+    markets.retain(|(_, market)| seen.insert(market.s("id")));
     for (slug, market) in markets.into_iter().take(4) {
         let mid = market.s("id");
         let mut market = market;
@@ -1497,6 +1509,12 @@ async fn run_order_test(me: &Me) -> String {
         if market.s("tradingStatus").to_uppercase() != "OPEN" {
             let status = if market.t("tradingStatus") { market.s("tradingStatus") } else { "?".into() };
             tried.push(format!("{slug}：撮合没开启（{status}）"));
+            continue;
+        }
+        // (the book read below is quoted for the first outcome: Up's only when Up is listed first — as a look and the small
+        // order trial hold to; the test order's price would be set against the other side's book)
+        if !crate::predict::book_up_first(&market) {
+            tried.push(format!("{slug}：这个市场把“跌”列在第一个结果，盘口方向未确认，不拿它测"));
             continue;
         }
         let info = parse_market(&market, fee);
@@ -2099,7 +2117,7 @@ impl Taker {
                        "shares": p.shares, "over": p.over, "tail_s": jf(p.tail_s), "tail_ms": jf(p.tail_ms), "tail_shares": p.tail_shares,
                        "sent": self.presends,
                        "matched": self.presend_matched, "waits": self.presend_waits, "held": self.presend_held,
-                       "feed": self.presend_feed.as_ref().map(|f| if f.ok() { "ok".to_string() } else { f.state.borrow().clone() })})
+                       "feed": self.presend_feed.as_ref().map(|f| if f.ok() { "ok".to_string() } else { f.why() })})
             } else {
                 Value::Null
             },

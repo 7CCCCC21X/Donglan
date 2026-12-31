@@ -882,7 +882,9 @@ impl PredictApi {
         let path = orders_path(protocol);
         let answer = self.authed_traced("POST", path, Some(body), ORDER_TIMEOUT, true, gate, Some(trace.clone())).await?;
         let shown = || brief_error(&serde_json::to_string(&answer).unwrap_or_default(), 120);
-        let Some(data) = answer.get("data").and_then(Value::as_object) else {
+        // (its fields under "data" — or, as remove_orders() and order() take theirs too, at the top when an order's id is there)
+        let named = |o: &&Obj| ["orderId", "id", "order_id"].iter().any(|k| o.get(*k).is_some_and(truthy));
+        let Some(data) = answer.get("data").and_then(Value::as_object).or_else(|| answer.as_object().filter(named)) else {
             return Err(RemoteError::new(format!("下单应答没有可读的内容（订单可能已被接受，按哈希核对）：{}", shown())));
         };
         let order_id = [data.get("orderId"), data.get("id"), data.get("order_id")]

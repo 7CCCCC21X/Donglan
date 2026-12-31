@@ -107,7 +107,7 @@ impl Taker {
         match &self.presend_feed {
             None => return "钱包事件推送还没连上（预发单买没买到靠它告诉）".into(),
             Some(feed) if !feed.ok() => {
-                let state = feed.state.borrow().clone();
+                let state = feed.why();
                 return if state.is_empty() {
                     "钱包事件推送连接中".into()
                 } else {
@@ -620,7 +620,7 @@ impl Taker {
             }
             return;
         }
-        let failed = self.presend_feed.as_ref().is_some_and(|f| !f.ok() && !f.state.borrow().is_empty());
+        let failed = self.presend_feed.as_ref().is_some_and(|f| !f.ok() && !f.why().is_empty());
         if (self.presend_feed.is_none() || failed) && now - self.presend_feed_ms >= PRESEND_FEED_RETRY_MS {
             let jwt = self.api.jwt.borrow().clone();
             if jwt.is_empty() {

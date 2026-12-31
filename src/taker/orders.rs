@@ -11,10 +11,16 @@ use crate::util::{DUST, Res, bj, comma, g, round_to};
 use crate::wallet::Protocol;
 
 /// Whether an order may have a rest on the book that is to be withdrawn: Predict gave it an id, and its record was open (or its
-/// answer lost) when last looked at — not a pre-sent one's (a MARKET order: Predict ends it itself), nor one whose withdrawal
-/// Predict confirmed.
+/// answer lost) when last looked at — not a pre-sent one's (a MARKET order: Predict ends it itself) but one Predict's own
+/// record showed open long after its wait (``rests``, follow_order), nor one whose withdrawal Predict confirmed.
 fn may_rest(o: &Obj) -> bool {
-    o.t("id") && !o.t("presend") && !o.t("paper") && !o.t("removed") && ["open", "unknown"].contains(&o.state())
+    o.t("id") && !bare_presend(o) && !o.t("paper") && !o.t("removed") && ["open", "unknown"].contains(&o.state())
+}
+
+/// A pre-sent order as Predict treats one — ended by Predict itself, nothing of it ever on the book: every one but those its
+/// record showed open PRESEND_READ_MS after they went out (``rests``).
+fn bare_presend(o: &Obj) -> bool {
+    o.t("presend") && !o.t("rests")
 }
 
 /// How long until an order's withdrawal is asked for again (ms): the follow's pace, then slower (REMOVE_TRIES).
@@ -248,6 +254,11 @@ pub async fn follow_order(me: &Me, key: &str, hash: &str, now: i64) -> crate::ut
                 t.drop_presend(key, hash);
                 break 'read None;
             }
+            if !closed {
+                // (it rests: from here on a rest as any other — withdrawn while the keys cool, unread when a read of it
+                // fails, asked again a second on, waited for at a stop)
+                o.insert("rests".into(), json!(true));
+            }
         }
         if closed && o.i("removes") == 0 && !o.t("removed") && !o.t("closed_as") {
             // closed on Predict's side, never asked of it by us (a rest is withdrawn at a follow, a pause or a stop, each
@@ -350,14 +361,14 @@ pub async fn withdraw_one(me: &Me, key: &str, hash: &str) {
     }
 }
 
-/// The real orders that may still be on the book: (its record's key, its hash) — not a pre-sent one's, nor one whose withdrawal
-/// Predict confirmed.
+/// The real orders that may still be on the book: (its record's key, its hash) — not a pre-sent one's (but one known to rest),
+/// nor one whose withdrawal Predict confirmed.
 fn still_out(t: &Taker) -> Vec<(String, String)> {
     let mut out = vec![];
     for (key, rec) in t.recs.iter().filter(|(_, r)| r.s("mode") == "on") {
         for o in rec_orders(rec) {
             let may = ["open", "unknown", "placing"].contains(&o.state()) && !o.t("removed");
-            if may && !o.t("paper") && !o.t("presend") {
+            if may && !o.t("paper") && !bare_presend(o) {
                 out.push((key.clone(), o.s("hash")));
             }
         }
@@ -656,7 +667,29 @@ pub fn take_fills(t: &mut Taker, key: &str, hash: &str, row: &Obj) {
         o.insert("exec_tries".into(), json!(0));
         t.balance_ms = 0; // (the balance read again at once: the fill spent it)
         t.pricing.insert((key.to_string(), hash.to_string()));
+        late_fill(t, key, shares - before);
     }
+}
+
+/// ``more`` shares taken into a record already settled (Predict's record of the order named them after its window's result
+/// was in): its P&L worked out again with them — at the order's limit until the match events give their price (price_order
+/// corrects it then; should they never, it would have stayed as it was settled, the shares in no result) — and told.
+fn late_fill(t: &mut Taker, key: &str, more: f64) {
+    let Some(rec) = t.recs.get_mut(key) else { return };
+    let Some(pay) = pay_of(rec) else { return };
+    let (old, new) = (rec.f("pnl"), round_to(net(rec) * pay - cost(rec), 6));
+    if new == old {
+        return;
+    }
+    rec.insert("pnl".into(), jf(new));
+    let name = if rec.t("name") { rec.s("name") } else { rec.s("slug") };
+    t.notify(&format!(
+        "🧾 规则吃单记账更正：{name} 结算之后 Predict 又记了 {} 份成交，这一场的盈亏 {} → {}",
+        g(round_to(more, 4)),
+        money(old),
+        money(new)
+    ));
+    t.check_loss_stop("结算后又记到成交，");
 }
 
 /// The fills' real prices. Predict's record of an order states the shares filled, not what they cost: that is in its match

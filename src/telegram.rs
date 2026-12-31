@@ -32,6 +32,12 @@ pub const STRANGERS_KEPT: usize = 16;
 /// The messages waiting at the most, and how long an alarm Telegram did not take waits for its next round (s)
 pub const QUEUE_MOST: usize = 200;
 pub const ALARM_RETRY_S: f64 = 15.0;
+/// How long after one of the bot's two loops ended by a fault it is begun again — twice as long for each fault that came upon
+/// the one before (the loop had not run LOOP_FINE times that long since), LOOP_DOUBLINGS times at most: 3 s … 192 s. A loop
+/// that cannot run at all is tried now and then, not every three seconds for good.
+pub const LOOP_RESTART_S: f64 = 3.0;
+pub const LOOP_FINE: f64 = 20.0;
+pub const LOOP_DOUBLINGS: u32 = 6;
 pub const COMMANDS: [(&str, &str); 13] = [
     ("menu", "菜单：按钮操作（状态、自检、暂停、恢复、切换模式、挂单测试、设置、复盘、回放）"),
     ("settings", "设置：点一项改价格、份数、每天上限、停机线（/set 设置名 数值 改成任意值，一条消息可写几行）"),
@@ -89,6 +95,17 @@ fn preset_values(field: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// How much of a value a button of the settings' list shows.
+pub const BUTTON_VALUE_CHARS: usize = 24;
+
+/// ``text`` within ``most`` characters: "…" for what is past them.
+fn brief(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(most).collect::<String>())
 }
 
 /// A field's value as the control page shows it: a choice by its option's name, 0 as "不做" / "不限", with its unit.
@@ -285,6 +302,10 @@ pub struct Telegram {
     pub strangers: RefCell<std::collections::BTreeSet<i64>>,
     stranger_told: Cell<f64>,
     logged: RefCell<String>,
+    /// How often one of the two loops (sending, taking commands) ended by a fault and was begun again, and how long after a
+    /// fault that is (LOOP_RESTART_S).
+    pub faults: Cell<u64>,
+    pub restart_s: Cell<f64>,
     /// the confirm cards whose ✅ was pressed (chat, message, the card's own time and command): a card's yes runs its command
     /// once, however often it is tapped (the menu's message shows a new card, with its own time, for the next one)
     used_yes: RefCell<VecDeque<(i64, i64, String)>>,
@@ -332,6 +353,8 @@ impl Telegram {
             strangers: RefCell::new(Default::default()),
             stranger_told: Cell::new(f64::NEG_INFINITY),
             logged: RefCell::new(String::new()),
+            faults: Cell::new(0),
+            restart_s: Cell::new(LOOP_RESTART_S),
             used_yes: RefCell::new(VecDeque::new()),
             started_s: Cell::new(crate::util::now_ms() / 1000),
         }
@@ -453,7 +476,9 @@ impl Telegram {
         for group in view.as_array().map(Vec::as_slice).unwrap_or(&[]) {
             for f in group["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 let mark = if f.t("saved") { "• " } else { "" };
-                rows.push(json!([{"text": format!("{mark}{}·{}：{}", group.s("group"), f.s("label"), shown(f, &f.s("value"))),
+                // (a long value — a list of accounts — cut short here: the field's own card shows it whole)
+                let value = brief(&shown(f, &f.s("value")), BUTTON_VALUE_CHARS);
+                rows.push(json!([{"text": format!("{mark}{}·{}：{value}", group.s("group"), f.s("label")),
                                   "callback_data": format!("f:{}", f.s("key"))}]));
             }
         }
@@ -498,7 +523,7 @@ impl Telegram {
             return (false, "Telegram：没设置机器人（不发通知、不收命令；要用的话见 README“Telegram：怎么绑定”）".into());
         }
         let failed = self.failed.get();
-        let notes = if failed > 0 {
+        let mut notes = if failed > 0 {
             let error = self.error.borrow().clone();
             format!("；通知发送失败 {failed} 次（{error}{}）", hint(&error))
         } else if self.sent.get() > 0 {
@@ -506,6 +531,9 @@ impl Telegram {
         } else {
             String::new()
         };
+        if self.faults.get() > 0 {
+            notes += &format!("；收发消息的循环出过 {} 次程序错误（都自动重新开始了，原因见日志）", self.faults.get());
+        }
         let bot = self.bot_name.borrow().clone();
         let bot = if bot.is_empty() { "（还没连上）".to_string() } else { bot };
         if !self.commands {
@@ -562,7 +590,8 @@ impl Telegram {
                 );
             }
         }
-        (failed == 0, format!("Telegram：机器人 {bot} 在收命令（管理员 {}；发 /menu 出按钮菜单）{notes}", self.admin))
+        let fine = failed == 0 && self.faults.get() == 0;
+        (fine, format!("Telegram：机器人 {bot} 在收命令（管理员 {}；发 /menu 出按钮菜单）{notes}", self.admin))
     }
 
     /// Whether someone not the admin may be answered now: STRANGER_GAP_S since the last of them was, whoever they were.
@@ -594,7 +623,17 @@ impl Telegram {
     async fn edit_card(&self, chat: i64, message_id: i64, card: (String, Value)) {
         let token = self.cmd_token.clone();
         let payload = json!({"chat_id": chat, "message_id": message_id, "text": card.0, "reply_markup": card.1});
-        let _ = self.call("editMessageText", payload, 15.0, &token).await; // ("message is not modified": nothing to do)
+        let Err(error) = self.call("editMessageText", payload, 15.0, &token).await else { return };
+        if error.msg.contains("message is not modified") {
+            return; // (the card shows that already: nothing to do)
+        }
+        // not changed for another reason — a message too old to change or deleted, a card Telegram does not take —: the tap
+        // looked as if it did nothing. Said in the log; and a refused one is sent as a message of its own (a refusal of
+        // that is counted and shown by the self-check)
+        crate::warn!("Telegram 卡片没换成：{}", clean_error(&error));
+        if error.msg.contains("Telegram 拒绝") || ((400..500).contains(&error.status()) && ![408, 429].contains(&error.status())) {
+            self.send_card((chat, 0), card);
+        }
     }
 
     pub fn stop(&self) {
@@ -602,13 +641,44 @@ impl Telegram {
     }
 
     pub async fn run(self: Rc<Self>) {
-        let sender = spawn(Self::send_loop(self.clone()));
-        let poller = if self.commands && !self.cmd_token.is_empty() { Some(spawn(Self::poll_loop(self.clone()))) } else { None };
+        let sender = spawn(Self::kept(self.clone(), "发消息", |me| Box::pin(Self::send_loop(me))));
+        let takes = self.commands && !self.cmd_token.is_empty();
+        let poller = takes.then(|| spawn(Self::kept(self.clone(), "收命令", |me| Box::pin(Self::poll_loop(me)))));
         self.stopping.wait().await;
         self.drain(5.0).await;
         sender.abort();
         if let Some(p) = poller {
             p.abort();
+        }
+    }
+
+    /// One of the bot's two loops, kept at work. Nothing ends one before the service stops but a fault in it (a panic) — and
+    /// that took the notices, or the commands, away for as long as the service ran, with nothing said: the loop is begun
+    /// again restart_s on, the fault logged, counted (the self-check says so) and, the first time, told.
+    async fn kept(self: Rc<Self>, name: &'static str, make: fn(Rc<Self>) -> LocalBoxFuture<'static, ()>) {
+        use futures_util::FutureExt;
+        let mut row = 0u32; // (the faults one upon the other before this one)
+        while !self.stopping.is_set() {
+            let began = mono();
+            let ended = std::panic::AssertUnwindSafe(make(self.clone())).catch_unwind().await;
+            if self.stopping.is_set() {
+                return;
+            }
+            if mono() - began > LOOP_FINE * self.restart_s.get() {
+                row = 0;
+            }
+            let wait = self.restart_s.get() * f64::from(1u32 << row.min(LOOP_DOUBLINGS));
+            row += 1;
+            self.faults.set(self.faults.get() + 1);
+            let how = if ended.is_err() { "出错中断了（程序错误，原因在它上面那几行日志里）" } else { "意外结束了" };
+            crate::warn!("Telegram {name}的循环{how}，{wait} 秒后重新开始");
+            if self.faults.get() == 1 {
+                // (once: were every message to end the loop, this one would too)
+                self.alarm(&format!(
+                    "⚠️ 规则吃单：Telegram {name}的循环{how}，已自动重新开始；当时那一条消息或命令可能丢了。吃单不受影响。再出现只写进日志（bash deploy/gcp/rt.sh logs）"
+                ));
+            }
+            let _ = self.stopping.wait_for(wait).await;
         }
     }
 

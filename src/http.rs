@@ -357,6 +357,22 @@ fn window_of(limits: &str, limit: i64) -> Option<i64> {
     })
 }
 
+/// The most of a rate-limit header's value kept (budget_of reads the policies in it: today's two are 34 characters — cut at
+/// 40, a third one named would have left the answer's own policy out, and a second's budget read as the minute's).
+pub const LIMIT_CHARS: usize = 200;
+
+/// An answer's rate-limit headers, as Net::limits keeps them: "name: value" each, the names in lower case.
+pub fn limits_of(headers: &[(String, String)]) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let k = k.to_ascii_lowercase();
+            k.contains("ratelimit") || k.contains("rate-limit")
+        })
+        .map(|(k, v)| format!("{}: {}", k.to_ascii_lowercase(), v.chars().take(LIMIT_CHARS).collect::<String>()))
+        .collect()
+}
+
 /// What became of one request on its way (an order's): from the caller's call to the request handed to the network layer (the
 /// key's budget, a free slot), its new connection's TCP + TLS handshake (none: a warm one reused), when its bytes were all
 /// written (wall ms).
@@ -865,15 +881,7 @@ impl Http {
                 let mut net = self.net.borrow_mut();
                 net.entry(url.host.clone()).or_default().edge = edge.chars().take(40).collect();
             }
-            let limits: Vec<String> = head
-                .headers
-                .iter()
-                .filter(|(k, _)| {
-                    let k = k.to_ascii_lowercase();
-                    k.contains("ratelimit") || k.contains("rate-limit")
-                })
-                .map(|(k, v)| format!("{}: {}", k.to_ascii_lowercase(), v.chars().take(40).collect::<String>()))
-                .collect();
+            let limits = limits_of(&head.headers);
             if !limits.is_empty() {
                 self.net.borrow_mut().entry(url.host.clone()).or_default().limits = limits.join("; ");
                 if let Some(t) = trace {

@@ -712,7 +712,11 @@ impl Taker {
                     )
                 };
                 if during > 0 && !rule.opening() {
-                    let note = if rule.market == "gold" && s.gold_live.by_premium() {
+                    // (a momentum rule's first: the premium judges gold's other rules in their course, never this one — as
+                    // live_guard has it)
+                    let note = if rule.momentum {
+                        format!("开场后 {} 秒内，上一个 15 分钟收跌、指数没比起点高才买", HEDGE_UNTIL_MS / 1000)
+                    } else if rule.market == "gold" && s.gold_live.by_premium() {
                         format!(
                             "按币安价差：已走的加上价差还会拉的，预期领先 ≥{} 基点才买，中性 {} 基点",
                             g(s.gold_live.bps),
@@ -720,8 +724,6 @@ impl Taker {
                         )
                     } else if rule.follow {
                         format!("按已走的和价差算，预期领先 ≥{} 基点才买", g(s.follow.live_bps))
-                    } else if rule.momentum {
-                        format!("开场后 {} 秒内，上一个 15 分钟收跌、指数没比起点高才买", HEDGE_UNTIL_MS / 1000)
                     } else {
                         lead_note(rule)
                     };
@@ -876,16 +878,20 @@ impl Taker {
             }
         }
         if s.mode != "off" {
-            // (the oil break rule on Binance's premium: its windows reviewed — bought or not)
+            // (the oil break rule on Binance's premium: its windows reviewed — bought or not —, in the mode the rule itself
+            // runs in: one that only records beside real ones has its records under "paper")
+            let own = |r: &Obj| crate::rules::rule_of(&r.s("rule")).map(|rule| self.mode_of(rule)).unwrap_or(s.mode.as_str());
             let mut reviewed: Vec<&Obj> = recs
                 .values()
-                .filter(|r| r.s("mode") == s.mode && r.t("follow") && r.obj("lean").is_some() && r.i("start_ms") >= now - 7 * DAY_MS)
+                .filter(|r| r.t("follow") && r.obj("lean").is_some() && r.i("start_ms") >= now - 7 * DAY_MS && r.s("mode") == own(r))
                 .collect();
             reviewed.sort_by_key(|r| -r.i("start_ms"));
             reviewed.truncate(FOLLOW_REVIEW_SHOWN);
             if !reviewed.is_empty() {
+                let recorded = s.mode == "on" && reviewed.iter().all(|r| r.s("mode") == "paper");
                 lines.push(format!(
-                    "原油按价差逐场（最近 {} 场，北京时间；溢价 = 标记价比指数高多少，基点）：",
+                    "原油按价差逐场{}（最近 {} 场，北京时间；溢价 = 标记价比指数高多少，基点）：",
+                    if recorded { "（只记录，没真买）" } else { "" },
                     reviewed.len()
                 ));
                 for r in reviewed {

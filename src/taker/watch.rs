@@ -114,7 +114,7 @@ impl Taker {
         }
         if real && self.presend_feed_wanted(now) {
             if let Some(feed) = self.presend_feed.as_ref().filter(|f| !f.ok()) {
-                let state = feed.state.borrow().clone();
+                let state = feed.why();
                 out.push(("钱包事件推送", format!("钱包事件推送没连上（{}），预发单一张都不发", if state.is_empty() { "连接中" } else { &state })));
             }
         }

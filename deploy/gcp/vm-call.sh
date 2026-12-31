@@ -173,7 +173,11 @@ case "${1:-}" in
       "get /status"|"get /status.json"|"post /pause"|"post /resume"|"post /mode?to=off"|"post /mode?to=paper"|"post /mode?to=on") ;;
       *) echo "❌ 不认识的调用：$*"; exit 2 ;;
     esac
-    call "$method" "$2"
+    # (the status in words waits out a race's seconds in the service — 30 at the most, RACE_WAIT_S —: asked for longer than
+    # that, or every status asked for during a race ran out of time)
+    wait=15
+    [ "$2" != /status ] || wait=40
+    call "$method" "$2" "" "$wait"
     if [ "$CODE" = 200 ]; then printf '%s\n' "$BODY"; else said; exit 1; fi
     ;;
   control)

@@ -26,4 +26,11 @@ for case in "00:39:30 30 00:40-02:05" "01:00 0 00:40-02:05" "02:04:59 0 00:40-02
 done
 page 403; on 01:00; run near
 check "a key it does not take: the usual hours" '[ "$(head -1 <<< "$out")" = 0 ]'
+# the status in words is waited for longer than the service may hold it during a race (30 s); the others as before
+get() { PATH="$T/bin:$PATH" RT_ENV="$T/env" RT_SSTORE="$T/none" bash "$GCP/vm-call.sh" get "$1"; }
+page '{"busy_in_s":null}'
+: > "$T/curl.log"; run get /status
+check "the status in words: 40 s to answer" '[ $code = 0 ] && grep -q -- "-m 40 .*/status$" "$T/curl.log"'
+: > "$T/curl.log"; run get /status.json
+check "the status in numbers: 15 s as before" '[ $code = 0 ] && grep -q -- "-m 15 .*/status.json$" "$T/curl.log"'
 finish

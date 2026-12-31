@@ -568,6 +568,46 @@ fn a_sample_of_the_same_prices_wakes_no_window_that_has_held() {
     });
 }
 
+/// A run that has held is carried on by the samples of the same prices no one looks at: the offer that shows seconds later is
+/// bought in its own turn — not after the whole hold over again (the run was a thing of the past 2.5 s after its last look).
+/// By samples alone: none for longer than the gap, and it begins again as ever; one that comes late carries nothing on.
+#[test]
+fn a_run_that_has_held_is_carried_on_by_samples_of_the_same_prices() {
+    run(async {
+        let nothing = || next_book(&[("0.70", "100")], &[("0.45", "100")]);
+        let offer = || next_book(&[("0.55", "100")], &[("0.45", "100")]);
+        let (r, feed, t0) = hold_rig("3").await;
+        r.push(OIL_MID, nothing());
+        for k in 0..=9 {
+            r.clock.set(t0 + k * 1000 + 40);
+            sample(&feed, "CLUSDT", OIL_UP.0, OIL_UP.1, t0 + k * 1000);
+        }
+        oil_sent(&r, 0);
+        r.clock.set(t0 + 9_500);
+        r.push(OIL_MID, offer());
+        oil_sent(&r, 1);
+        assert_eq!(r.created()[0]["data"]["order"]["tokenId"], TOKEN_UP);
+        // no sample for four seconds: the one after them carries nothing on, the look begins the run again
+        let (r, feed, t0) = hold_rig("3").await;
+        r.push(OIL_MID, nothing());
+        for at in [0, 1_000, 2_000, 3_000, 4_000, 8_000] {
+            r.clock.set(t0 + at + 40);
+            sample(&feed, "CLUSDT", OIL_UP.0, OIL_UP.1, t0 + at);
+        }
+        r.clock.set(t0 + 8_500);
+        r.push(OIL_MID, offer());
+        oil_left(&r, "3.0");
+        // samples that reach this machine two seconds old are no word of now: none of them counts
+        let (r, feed, t0) = hold_rig("3").await;
+        r.push(OIL_MID, nothing());
+        for k in 0..=9 {
+            r.clock.set(t0 + k * 1000 + if k <= 3 { 40 } else { 2_000 });
+            sample(&feed, "CLUSDT", OIL_UP.0, OIL_UP.1, t0 + k * 1000);
+        }
+        assert_eq!(r.me.borrow().track.get(&oil_slug()).unwrap().borrow().streak_seen, t0 + 3_000);
+    });
+}
+
 /// The feed tells a sample of the same prices apart from one that moved either (on_same, on_change) — a newer one alone: one it
 /// has already, or an older one come late, is neither.
 #[test]

@@ -805,6 +805,8 @@ macro_rules! obj {
 
 /// A float as JSON (non-finite -> null).
 pub fn jf(x: f64) -> Value {
+    // (never a negative zero: a sum of nothing is one — the page showed "-0" and "$-0.00" for a rule that bought nothing)
+    let x = if x == 0.0 { 0.0 } else { x };
     serde_json::Number::from_f64(x).map(Value::Number).unwrap_or(Value::Null)
 }
 

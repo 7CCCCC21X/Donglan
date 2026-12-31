@@ -558,6 +558,13 @@ impl Stock {
                     symbols.push(known_sym);
                 }
             }
+            if symbols.is_empty() {
+                // (separators alone: the rule was on with no stock to buy, and said nothing)
+                return Err(format!(
+                    "RULE_STOCK_SYMBOLS 里一个股票代码也没有：写代码（逗号分开，可选：{}），all = 全部；不做美股用 RULE_STOCK=off",
+                    known.join("、")
+                ));
+            }
         }
         let cents = int_of("RULE_STOCK_CENTS", get(e, "RULE_STOCK_CENTS", "53"))?;
         let shares = int_of("RULE_STOCK_SHARES", get(e, "RULE_STOCK_SHARES", "25"))?;
@@ -566,8 +573,10 @@ impl Stock {
         }
         let most_usd = bounded(e, "RULE_STOCK_MOST_USD", 0.0, 0.0, 1_000_000.0, false)?;
         let raw = get(e, "RULE_STOCK_HOURS", "").trim().to_lowercase();
-        let mut hours = if raw.is_empty() { Stock::default().hours } else { [raw == "all"; 4] };
-        for part in raw.split(|c: char| c == ',' || c == '，' || c.is_whitespace()).filter(|s| !s.is_empty() && *s != "all") {
+        // ("all" beside other parts is all of them too: "all,pre" was the hours before the open alone)
+        let parts: Vec<&str> = raw.split(|c: char| c == ',' || c == '，' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+        let mut hours = if raw.is_empty() { Stock::default().hours } else { [parts.contains(&"all"); 4] };
+        for part in parts.into_iter().filter(|part| *part != "all") {
             let Some(i) = STOCK_HOURS.iter().position(|(key, word)| *key == part || *word == part) else {
                 let known: Vec<String> = STOCK_HOURS.iter().map(|(key, word)| format!("{key} {word}")).collect();
                 return Err(format!("RULE_STOCK_HOURS 写时段（逗号分开，all = 全部），可选：{}；“{part}”不是", known.join("、")));

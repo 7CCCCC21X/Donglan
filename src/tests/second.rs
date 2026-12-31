@@ -1252,6 +1252,36 @@ fn windows_of_before_the_second_protocol_are_not_read_for_its_fills() {
     });
 }
 
+/// A span of more windows than are read for the fills there (the newest PEER_MARKETS): what the accounts bought in the older
+/// ones went with "another market's", and nothing said the totals of those days were short. Said, with how many were not read.
+#[test]
+fn a_span_of_more_windows_than_are_read_for_the_fills_there_says_so() {
+    run(async {
+        // thirty days asked for, six weeks after the second protocol began: more windows than are read
+        let six = crate::clock::et_wall_ms(crate::util::Date::ymd(2027, 1, 27), 17, 0);
+        let r = rig(six + 3 * 3_600_000, &[("RULE_PEERS", &format!("Early={A}"))]);
+        r.api.list_second("501", &format!("xau-updown-15m-{}", six / 1000), "CLOSED");
+        r.api.second_events.borrow_mut().insert(A.to_string(), vec![fill_there(501, six - 18_000_000 + 5_080, POSITION_UP, 100, 56)]);
+        let reads = |r: &Rig| r.api.calls.borrow().iter().filter(|c| c.starts_with("GET /categories/")).count();
+        let text = control::command(&r.me, "/peers", "30").await;
+        let note = text.split("\n\n注意：").nth(1).unwrap_or_default();
+        assert!(note.starts_with(&format!("新协议上的市场只查了最近 {} 场，更早的 ", control::PEER_MARKETS)), "{text}");
+        assert!(note.contains(" 场没查") && note.contains("/peers 12-22"), "{note}");
+        assert!(reads(&r) >= control::PEER_MARKETS, "{}", reads(&r));
+        // a span they are all read for — two weeks', a week's —: no such word
+        for days in ["14", "7", "3"] {
+            let text = control::command(&r.me, "/peers", days).await;
+            assert!(text.contains("Early") && !text.contains("只查了最近"), "{days}: {text}");
+        }
+        assert!(control::command(&r.me, "/peers", "3").await.contains("Early：1 场"));
+        // (whatever the weeks: the most windows two of them hold — weeks without a holiday, 60 each — are all read)
+        let monday = crate::clock::et_wall_ms(crate::util::Date::ymd(2027, 2, 1), 0, 0);
+        let week = crate::peers::rows(monday, monday + 7 * 86_400_000).len();
+        assert_eq!(week, 60);
+        assert!(2 * week <= control::PEER_MARKETS);
+    });
+}
+
 /// A maker's part of a fill there is named and counted as a taker's is. A market of the first protocol is not noted for it: its
 /// events name themselves.
 #[test]

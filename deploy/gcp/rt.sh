@@ -290,7 +290,11 @@ upload_env() {
   # deletes those). A VM whose vm-setup.sh is from before looks for the one name it knows.
   ENV_THERE="/tmp/ruletaker.env"
   if vm_has "grep -qs RT_ENV_NEW /opt/ruletaker/deploy/gcp/vm-setup.sh"; then ENV_THERE="/tmp/ruletaker.env.$(date +%s)-$$"; fi
-  ssh_to "$VM" "$ZONE" --command "umask 077; cat > $ENV_THERE" < "$file"
+  # (never under an earlier run still at work there — vm-setup.sh's lock, as the code's upload looks at it: that run would not
+  # take this file in, and it would lie in /tmp until the next one)
+  ssh_to "$VM" "$ZONE" --command "if ! sudo flock -n /run/ruletaker-setup.lock true; then \
+        echo '!! 上一次更新还在虚拟机上跑（断线后它会自己做完）：设置文件没有上传，过几分钟再运行一次' >&2; exit 9; fi; \
+      umask 077; cat > $ENV_THERE" < "$file"
   ENV_UPLOADED="$file"
 }
 

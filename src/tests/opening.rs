@@ -662,7 +662,7 @@ fn the_self_check_tells_a_missing_index_by_who_needs_it() {
         assert!(said.contains("⚠️ 币安指数没连上：只记录的规则（黄金休市开场溢价）记不下来，真买的不受影响"), "{said}");
         assert!(said.contains("结论：✅ 可以真实吃单"), "{said}");
         let said = check(&[("RULE_GOLD_START", "on")]).await;
-        assert!(said.contains("❌ 币安指数没连上：盘中吃单、原油休市按价差、黄金休市开场溢价都不会买"), "{said}");
+        assert!(said.contains("❌ 币安指数没连上：盘中吃单、原油休市按价差、黄金休市开场溢价、黄金休市跌后买跌都不会买"), "{said}");
         assert!(said.contains("结论：❌"), "{said}");
         // everything recorded only: it is what the service is for
         let said = check(&[("RULE_TAKER", "paper"), ("RULE_GOLD_START", "paper")]).await;

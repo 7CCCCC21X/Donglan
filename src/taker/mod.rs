@@ -402,6 +402,9 @@ pub struct Win {
     pub seen: Option<Obj>,
     pub busy: bool,
     pub again: bool,
+    /// its market's book changed and another window of the market took the mark (Taker::take_mark): this one's look is due
+    /// all the same — the change is each window's to see
+    pub changed: bool,
     pub kept: bool,
     pub look_wall: i64,
     pub fresh: bool,
@@ -1249,6 +1252,24 @@ impl Taker {
             }
         }
         self.record_window(slug, w);
+    }
+
+    /// Market ``mid``'s change mark taken by the window that looks now (whether there was one). A market may be two rules' — a
+    /// momentum or an opening rule's window beside the market's own —: the mark is one a market, so the others are told the
+    /// change is theirs to see as well, and the one under way at this moment looks again when it ends. (The window that takes
+    /// it is borrowed by its look: it is none of the others.)
+    pub fn take_mark(&self, mid: &str) -> bool {
+        if !self.stream.changed.borrow_mut().remove(mid) {
+            return false;
+        }
+        for w in self.track.values() {
+            let Ok(mut b) = w.try_borrow_mut() else { continue };
+            if b.mid().as_deref() == Some(mid) {
+                b.changed = true;
+                b.again |= b.busy;
+            }
+        }
+        true
     }
 
     /// A window followed no more had market ``mid``: out of by_market and the recording — kept (under the window still on it)

@@ -257,7 +257,14 @@ pub async fn route(
                 }
                 "pause" | "resume" | "mode" | "check" | "test" | "trial" => {
                     let arg = if arg.is_empty() && action == "pause" { "控制台".to_string() } else { arg };
-                    control::SaveResult::Done(control::control(me, &action, &arg).await)
+                    let said = control::control(me, &action, &arg).await;
+                    // (a mode not changed — above the deploy's RULE_TAKER, not a mode — went back as done, in the green of
+                    // a change made: judged by the mode in force, not by the words)
+                    if action == "mode" && me.borrow().settings.mode != arg.trim().to_lowercase() {
+                        control::SaveResult::Refused(said)
+                    } else {
+                        control::SaveResult::Done(said)
+                    }
                 }
                 _ => return json_reply(400, json!({"ok": false, "message": format!("不认识的操作：{action}")})),
             }

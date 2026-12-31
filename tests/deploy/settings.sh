@@ -122,6 +122,9 @@ printf '#!/bin/bash\n# new\nexec %s "$@"\n' "$PROGRAM" > "$T/ruletaker"; chmod +
 export RT_BOOT_WAIT=5
 : > "$T/log"; run key booted; check "booted: answers" '[ $code = 0 ] && [[ "$out" == *"服务已经重新运行（"*"3."* ]] && ! restarted'
 rm "$T/healthy"; s=$SECONDS; run key booted; took=$((SECONDS - s)); check "booted: silent but active, after RT_WAIT" '[ $code = 0 ] && [ $took -ge 1 ]'
+# (another program on the port, answering with an error: not taken for the service's page — waited out as a silent one is)
+touch "$T/other_page"; s=$SECONDS; run key booted; took=$((SECONDS - s)); rm "$T/other_page"
+check "booted: another program's page on the port is not the service's" '[ $code = 0 ] && [ $took -ge 1 ]'
 touch "$T/healthy"; echo activating > "$T/state"; (sleep 1; echo active > "$T/state") & run key booted; wait $!
 check "booted: the network not there yet: waited for" '[ $code = 0 ]'
 echo activating > "$T/state"; export RT_BOOT_WAIT=1; run key booted; unset RT_BOOT_WAIT

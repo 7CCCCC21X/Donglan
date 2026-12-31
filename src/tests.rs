@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
+mod audit;
 mod confirm;
 mod early;
 mod ledger;
@@ -198,7 +199,8 @@ pub struct FakePredict {
     /// fails)
     pub book_script: RefCell<std::collections::VecDeque<Value>>,
     /// the requests that fail (HTTP 503): "category", "market" (a market's details), "book", "list" (GET /orders?status=…),
-    /// "remove" (a cancel), "remove_hang" (a cancel not answered for half a minute)
+    /// "remove" (a cancel), "remove_hang" (a cancel not answered for half a minute); and "bare_order": an order is answered
+    /// with its fields at the top, no "data" around them; "void_order": with an answer that names no order at all
     pub fail: RefCell<HashSet<&'static str>>,
 }
 
@@ -933,6 +935,17 @@ impl Transport for FakePredict {
             }
             let answer = self.answer(method, &path, req.payload.as_deref().map(Vec::as_slice));
             self.trip(); // (the answer on its way back)
+            if method == "POST" && (path == "/orders" || path == "/v2/orders") && self.fail.borrow().contains("void_order") {
+                // (an order's answer that names no order: no "data", no id at the top)
+                return answer.map(|_| br#"{"success":true}"#.to_vec());
+            }
+            if method == "POST" && (path == "/orders" || path == "/v2/orders") && self.fail.borrow().contains("bare_order") {
+                // (an order's answer with its fields at the top, no "data" around them)
+                return answer.map(|raw| {
+                    let whole: Value = serde_json::from_slice(&raw).unwrap_or_default();
+                    serde_json::to_vec(&whole["data"]).unwrap_or_default()
+                });
+            }
             answer
         })
     }

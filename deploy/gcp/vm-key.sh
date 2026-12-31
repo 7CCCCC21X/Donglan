@@ -474,7 +474,8 @@ is_up() {  # the service just (re)started is really running: its page answers �
   case "$port" in ''|*[!0-9]*) port=8080 ;; esac
   while :; do
     "$SYSTEMCTL" is-active --quiet ruletaker || return 1
-    if "$CURL" -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/healthz" 2>/dev/null; then return 0; fi
+    # (-f: a page that answers with an error — another program on the port — is not the service's)
+    if "$CURL" -s -f -o /dev/null --max-time 2 "http://127.0.0.1:$port/healthz" 2>/dev/null; then return 0; fi
     [ "$left" -gt 0 ] || break
     left=$((left - 1))
     sleep 1

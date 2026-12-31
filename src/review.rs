@@ -33,8 +33,9 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
     let mut rows = vec![];
     // (the US stock rules after the others, the twelve symbols' windows together)
     for rule in RULES.iter().filter(|r| !r.stock()) {
-        // (the mode the rule buys in now: its row is there with nothing bought yet)
-        let paper_now = settings.mode == "on" && settings.paper_rule(rule.key);
+        // (the mode the rule buys in now — as Taker::mode_of has it —: its row is there with nothing bought yet. A service
+        // that only records, or is off, has no "real orders" row of a rule that bought nothing)
+        let mode_now = if settings.mode == "on" && settings.paper_rule(rule.key) { "paper" } else { settings.mode.as_str() };
         // (a follow rule buys either side: a row for each — the page shows a row's side —, the records of the one side in it)
         let sides: &[&str] = if rule.follow { &["up", "down"] } else { &[rule.side] };
         for mode in ["on", "paper"] {
@@ -45,7 +46,7 @@ pub fn review(recs: &Recs, settings: &RuleSettings, now_ms: i64, days: i64) -> V
                 let stats = watch_stats(&own, rule.key, mode, since, settings.top_price(rule.key));
                 if bought.is_empty()
                     && stats.i("watched") == 0
-                    && ((mode == "paper") != paper_now || !(live_rule(settings, rule) || live_price_of(settings, rule) != 0))
+                    && (mode != mode_now || !(live_rule(settings, rule) || live_price_of(settings, rule) != 0))
                 {
                     continue;
                 }

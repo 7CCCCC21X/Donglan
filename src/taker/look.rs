@@ -579,6 +579,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         }
         if phase.is_empty() {
             if t.over(&w.borrow(), now) {
+                if rule.follow {
+                    t.follow_marks(now); // (a review mark of its due at this very moment: taken before it is let go)
+                }
                 t.track.shift_remove(slug);
                 let mid = w.borrow().mid();
                 if let Some(mid) = mid {
@@ -605,8 +608,9 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let by_index = course || rule.follow || rule.momentum || rule.opening();
         b.index_wall = if by_index && (0..2_000).contains(&(b.look_wall - indexed)) { indexed } else { 0 };
         if let Some(mid) = b.mid() {
-            b.fresh = t.stream.changed.borrow().contains(&mid) && indexed == 0;
-            t.stream.changed.borrow_mut().remove(&mid);
+            // (the market's mark, or the one another window of the market took and passed on)
+            let own = std::mem::take(&mut b.changed);
+            b.fresh = (t.take_mark(&mid) || own) && indexed == 0;
             if !course && t.observe(&mut b, rule, now) {
                 watch_due.set(true);
             }
@@ -965,18 +969,23 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             } else {
                 api.orderbook_stamped(&mid).await?
             };
-            match stream.held(&mid) {
+            // (either way the book in hand is the newest there is: the change that came while the read was out — the market's
+            // mark, or this window's own once another window took that — is this look's)
+            let book = match stream.held(&mid) {
                 Some(got) if got.2 > asked => {
-                    stream.changed.borrow_mut().remove(&mid);
                     (got.0, got.1, true, 0) // a book was pushed while this read was out: the push is the newer
                 }
                 _ => {
                     let (b, a) = (Rc::new(b), Rc::new(a));
                     stream.merge(&mid, (*b).clone(), (*a).clone(), asked, stamp);
-                    stream.changed.borrow_mut().remove(&mid);
                     (b, a, false, stamp)
                 }
-            }
+            };
+            let mut seen = w.borrow_mut();
+            me.borrow().take_mark(&mid);
+            seen.changed = false;
+            drop(seen);
+            book
         }
     };
     // -- the offers --
@@ -1117,6 +1126,20 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
             }
             let claimed = f64_dec(rec.map(claims).unwrap_or(0.0));
             let fresh = there - claimed;
+            if fresh < Decimal::ONE && rule.stock() && claimed <= Decimal::ZERO {
+                // (a US stock window's one look, and a crumb there: a book short of its shares, counted with the others — as
+                // the record-only mode counts it — and never left with the signal's "would buy" as its last word)
+                let why = format!(
+                    "盘口 ≤{cents_shown}¢ 的{}只有 {} 份，不够 {} 份整笔，这一场不买",
+                    word_of(b.side()),
+                    dg(there),
+                    room.floor()
+                );
+                drop(b);
+                drop(t);
+                stock_missed(me, slug, w, why, Some(there));
+                return Ok(());
+            }
             if fresh < Decimal::ONE {
                 // (under a share left: what the orders on their way take — or, none out, a crumb no order takes)
                 b.word = if claimed > Decimal::ZERO {
@@ -1762,7 +1785,14 @@ pub async fn send_order(
         if state_now == "not_sent" && order.t("no_connection") {
             b.look_ms = t.now() + CONNECT_RETRY_MS; // (the network: tried again in a moment, never hammered)
         } else if moved {
-            b.look_ms = 0; // (its market found again at once: MAX_REJECTS bounds how often)
+            // (its market found again at once: MAX_REJECTS bounds how often — a US stock window's one look with it: the order
+            // went nowhere, and nothing else looks at such a window again within its last seconds)
+            look_again(&mut b);
+            if std::mem::take(&mut b.again) {
+                drop(b);
+                drop(t);
+                spawn(super::flow::look_now(me.clone(), slug.clone(), w.clone()));
+            }
         } else if !held_back || b.held_back >= HELD_BACK_MAX {
             b.held_back = 0;
             b.look_ms = t.now() + REJECT_PAUSE_MS;

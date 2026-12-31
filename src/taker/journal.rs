@@ -167,15 +167,18 @@ impl Taker {
         let gone: HashSet<String> = entries.iter().filter(|e| e.t("gone")).map(|e| e.s("gone").to_lowercase()).collect();
         self.recover_gone(&gone);
         let unplaced = entries.iter().filter(|entry| !self.recover_order(entry, &gone)).count();
+        // (lines that do not read, kept beside as they were — that copy failing, the journal itself is what is left of them:
+        // never emptied, as one that could not be read)
+        let mut unkept = false;
         if entries.len() < lines.len() || unplaced > 0 {
-            self.tell_unread(&path, lines.len() - entries.len(), unplaced, lines.len(), !text.ends_with('\n'));
+            unkept = !self.tell_unread(&path, lines.len() - entries.len(), unplaced, lines.len(), !text.ends_with('\n'));
         }
         let written = self.store.flush(10.0);
         use std::os::unix::fs::OpenOptionsExt;
         let mut options = std::fs::OpenOptions::new();
         options.append(true).create(true).mode(0o600);
-        self.journal.unread = problem.is_some();
-        if written && problem.is_none() && self.let_go.is_empty() {
+        self.journal.unread = problem.is_some() || unkept;
+        if written && problem.is_none() && !unkept && self.let_go.is_empty() {
             // (append and truncate cannot be asked together: the file is emptied first)
             let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
         } else {
@@ -202,8 +205,8 @@ impl Taker {
 
     /// ``bad`` of the journal's ``all`` lines could not be read (``torn``: it ends in the middle of one, as a power cut leaves
     /// it), or the orders of ``unplaced`` belong to no window there is: the file kept beside as it was, and told — an order may
-    /// be among them.
-    fn tell_unread(&self, path: &str, bad: usize, unplaced: usize, all: usize, torn: bool) {
+    /// be among them. False: the copy beside could not be made (the journal itself is then all there is of those lines).
+    fn tell_unread(&self, path: &str, bad: usize, unplaced: usize, all: usize, torn: bool) -> bool {
         let (day, h, m, s, _) = crate::util::wall(self.now(), crate::util::BEIJING_MS);
         let kept = format!("{path}.bad-{day}-{h:02}{m:02}{s:02}");
         let copied = std::fs::copy(path, &kept);
@@ -217,11 +220,12 @@ impl Taker {
         self.alarm(&format!(
             "🚨 规则吃单：订单日志 {all} 行里{}：里面的单可能没找回来，请到 Predict 网站核对持仓和挂单（{}）",
             why.join("、"),
-            match copied {
+            match &copied {
                 Ok(_) => format!("原样存了一份：{kept}"),
-                Err(e) => format!("另存一份也没成：{}", e.kind()),
+                Err(e) => format!("另存一份也没成：{}，日志原样留着不清空，下次启动再试", e.kind()),
             }
         ));
+        copied.is_ok()
     }
 
     /// The pre-sent orders let go (they bought nothing) whose record was written with them and not again before the restart:

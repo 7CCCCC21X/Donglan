@@ -399,6 +399,10 @@ impl BookStream {
     /// in hand, with Predict's own ``stamp`` on it (0: none stated). True when it differed from a book held — a change no push
     /// brought.
     pub fn merge(&self, mid: &str, bids: Vec<Level>, asks: Vec<Level>, asked: f64, stamp: i64) -> bool {
+        if !self.wanted.borrow().contains(mid) {
+            // (let go while the read was out: not held, as a push of it is not — nothing would take it away again)
+            return false;
+        }
         // (when this read came back, on both clocks — read once: the recording says when it was asked for and when it came)
         let (now, seen) = (mono(), now_ms());
         let sight = Sight { src: "rest", seen, stamp, version: None, asked: Some(seen - ((now - asked) * 1000.0).round() as i64) };
@@ -1095,7 +1099,30 @@ impl WalletFeed {
     }
 
     pub fn ok(&self) -> bool {
-        *self.state.borrow() == "ok"
+        *self.state.borrow() == "ok" && !self.ended()
+    }
+
+    /// Its session is over without a word of why (it panicked: every other end says so in ``state``): "ok" would be believed
+    /// for good — every pre-sent order's fate waited for —, "still opening" waited on for good.
+    pub fn ended(&self) -> bool {
+        self.task.borrow().as_ref().is_some_and(|task| task.is_finished()) && ["", "ok"].contains(&self.state.borrow().as_str())
+    }
+
+    /// Why there are no events ("" while it opens, "ok" subscribed), for the operator.
+    pub fn why(&self) -> String {
+        if self.ended() { "连接意外结束了".into() } else { self.state.borrow().clone() }
+    }
+
+    /// A feed whose session is over, ``state`` as it left it (a test's).
+    #[cfg(test)]
+    pub async fn over(state: &str) -> Rc<WalletFeed> {
+        let feed = WalletFeed::detached(state);
+        let task = tokio::task::spawn_local(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        *feed.task.borrow_mut() = Some(task);
+        feed
     }
 
     /// Subscribed within ``seconds``? (A feed that could not be opened says so in ``state`` at once.)

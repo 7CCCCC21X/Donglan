@@ -746,7 +746,8 @@ pub fn file_report(file: &Env, saved: &Saved, saved_mode: &str, only: Option<&st
     let asked = |name: &str| only.is_none_or(|o| o == name);
     let mut lines = vec![];
     // (the names of this service's settings alone: whatever else a file holds is not its business)
-    let ours = ["RULE_", "PREDICT_", "TELEGRAM_", "STATUS_", "BINANCE_", "CME_", "BSC_", "LIVE_", "STATE_", "LOG_"];
+    // (ADMIN_ too: ADMIN_USER_ID misspelt left the bot answering nobody, with not a word of it here)
+    let ours = ["RULE_", "PREDICT_", "TELEGRAM_", "ADMIN_", "STATUS_", "BINANCE_", "CME_", "BSC_", "LIVE_", "STATE_", "LOG_"];
     let mut names: Vec<&String> = file.keys().filter(|n| ours.iter().any(|p| n.starts_with(p))).collect();
     names.sort();
     for name in names {

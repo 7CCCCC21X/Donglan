@@ -47,14 +47,15 @@ th{color:var(--mut);font-weight:600;font-size:12px}
 td.wrap{white-space:normal;min-width:220px}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .line{margin:4px 0;word-break:break-word}
-.fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}
+.fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:10px}
 .field{border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 .field .fh{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
-.field .cur{font-weight:650}
+.field .cur{font-weight:650;overflow-wrap:anywhere}
 .field .presets{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 6px}
 .field .presets button{font:inherit;font-size:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:99px;padding:2px 10px;cursor:pointer}
 .field .presets button.sel{border-color:var(--acc);background:var(--chip);font-weight:600}
 .field input{font:inherit;width:120px;padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+.field input.wide{flex:1 1 220px;min-width:0;width:auto}
 .field details{margin-top:6px;font-size:12px;color:var(--mut)}
 .field summary{cursor:pointer}
 details.more>summary{cursor:pointer;color:var(--acc);margin:6px 0}
@@ -139,8 +140,10 @@ const pad=n=>String(n).padStart(2,"0");
 function bj(ms,day=true){if(!ms)return"—";const d=new Date(ms+8*3600e3);const s=d.toISOString();return day?s.slice(5,10)+" "+s.slice(11,16):s.slice(11,16)}
 const bjs=ms=>ms?new Date(ms+8*3600e3).toISOString().slice(11,23):"—";
 const money=x=>x==null?"—":(x>=0?"+$":"−$")+Math.abs(x).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
-const usd=x=>x==null?"—":"$"+Number(x).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
-const num=x=>x==null?"—":Number(x).toLocaleString("en-US",{maximumFractionDigits:2});
+// (a zero is never negative: "-0" and "$-0.00" are what a sum of nothing, or of a hair under nothing, rounds to)
+const unz=s=>/[1-9]/.test(s)?s:s.replace("-","");
+const usd=x=>x==null?"—":"$"+unz(Number(x).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}));
+const num=x=>x==null?"—":unz(Number(x).toLocaleString("en-US",{maximumFractionDigits:2}));
 const cent=x=>x==null?"—":(x*100).toFixed(1)+"¢";
 const ms=x=>x==null?"—":Math.round(x)+" ms";
 const pn=x=>h("span",{class:x==null?"mut":x>0?"ok":x<0?"bad":"mut"},money(x));
@@ -175,7 +178,7 @@ function renderState(s){
     card("模式",MODE[s.mode]||s.mode,s.mode==="on"?(blocked?"warn":"ok"):"mut",(s.env_mode!==s.mode?"部署设置 RULE_TAKER="+s.env_mode+"，运行中调成 "+s.mode:"RULE_TAKER="+s.env_mode)+(s.paused?"｜已暂停："+s.paused:"")),
     card("现在下不下单",s.mode!=="on"?(s.mode==="paper"?"只记录，不下单":"关"):(blocked?"不下单":"会下单"),s.mode==="on"?(blocked?"bad":"ok"):"mut",blocked||(s.mode==="on"?"盘口一出现规则价以内的卖单就买":"")),
     card("账户 USDT",a.usdt==null?"—":usd(a.usdt),"",a.usdt==null?(a.balance_error||"还没读到"):("可用 "+usd(a.spendable)+(a.bnb!=null?"｜BNB "+a.bnb.toFixed(4):"")+(a.signed_in?"｜已登录":"｜未登录"))),
-    card("今天（北京时间）",money(t.pnl),t.pnl>0?"ok":t.pnl<0?"bad":"","已结算盈亏｜已花 "+usd(t.spent)+(t.max_day_usd?" / 上限 $"+t.max_day_usd:"")+(t.loss_floor!=null?"｜停机线 "+money(t.loss_floor):"")+(t.open_cost?"｜在途和未结算 "+usd(t.open_cost):"")),
+    card("今天（北京时间）",money(t.pnl),t.pnl>0?"ok":t.pnl<0?"bad":"","已结算盈亏"+(s.mode==="paper"?"（真买的）｜只记录的成本 ":"｜已花 ")+usd(t.spent)+(s.mode==="paper"?"（没真花）":"")+(t.max_day_usd?" / 上限 $"+t.max_day_usd:"")+(t.loss_floor!=null?"｜停机线 "+money(t.loss_floor):"")+(t.open_cost?"｜在途和未结算 "+usd(t.open_cost):"")),
     // (the push connects only while a market is watched: outside that, standing by — not a fault)
     card("推送",st.connected?(st.alive?"已连接":"连接无心跳"):idle?"待命":"未连接",st.connected&&st.alive?"ok":idle?"mut":"bad",(idle?["现在没有要盯的市场，下一场的市场出来后自动连上"]:[st.lag_ms!=null?"推送延迟中位 "+ms(st.lag_ms):"",st.error&&!st.connected?st.error:""]).concat(s.index?["币安指数 "+(s.index.connected?"已连接":"未连接")]:[]).filter(Boolean).join("｜")),
     card("每秒检查",f.active?"进行中":"没在进行",f.active?"ok":"mut","时段 "+f.hours+(f.next_ms&&!f.active?"｜下一次 "+bj(f.next_ms,false):"")+(s.lead_minutes?"｜对手提前 "+s.lead_minutes+" 分钟的时刻前后也每秒查":""))
@@ -193,7 +196,7 @@ function renderState(s){
   // the rules' next windows
   $("next").replaceChildren(h("thead",{},h("tr",{},["规则","买","价格","下一场（北京）","对手挂单时刻","现在"].map(x=>h("th",{},x)))),
     h("tbody",{},(s.rules||[]).map(r=>{const off=!r.cents&&!r.live_cents;return h("tr",{class:off?"mut":null},
-      h("td",{},r.name),h("td",{},h("span",{class:r.side==="up"?"ok":"bad"},r.word)),
+      h("td",{},r.name),h("td",{},h("span",{class:r.side==="up"?"ok":r.side==="down"?"bad":null},r.word)),
       h("td",{},off?"不做":(r.cents?"≤"+r.cents+"¢":"盘前不买")+(r.live_cents?"｜盘中 ≤"+r.live_cents+"¢":"")),
       h("td",{},off?"—":bj(r.next_ms)),h("td",{},off||!r.moment_ms?"—":bj(r.moment_ms)),
       h("td",{class:"wrap"},off?r.when:(r.state||(r.listed?"已找到市场":"等发布"))))})));
@@ -208,14 +211,14 @@ function renderState(s){
   $("speed").replaceChildren(...lines.map(x=>h("div",{class:"line"},x)));
   $("errors").replaceChildren(...((s.errors||[]).length?s.errors.map(e=>h("div",{class:"line"},h("span",{class:"tiny"},bj(e.at)+" "),e.text)):[h("div",{class:"empty"},"没有")]));
 }
-async function act(body){try{const r=await post("api/control",body);toast(r.message||"好了",!r.ok)}catch(e){toast(e.message,true)}await loadState()}
+async function act(body){try{const r=await post("api/control",body),m=r.message||"好了";toast(m,!r.ok);const box=$("report");box.classList.remove("hide");box.textContent=m}catch(e){toast(e.message,true)}await loadState()}
 async function report(action,busy){const box=$("report");box.classList.remove("hide");box.textContent=busy;
   for(const id of["check","test"])$(id).disabled=true;
   try{const r=await post("api/control",{action});box.textContent=r.message||"（没有结果）"}catch(e){box.textContent="出错："+e.message}
   for(const id of["check","test"])$(id).disabled=false;await loadState()}
 $("check").onclick=()=>report("check","🔎 自检中，几秒后出结果…");
 $("test").onclick=()=>{if(confirm("挂单测试：在一个撮合已开启的市场挂一张约 $1、远低于市价的买单（不会成交），查到后马上撤掉。继续？"))report("test","🧪 挂单测试中…")};
-function fmtv(f,v){if(f.kind==="choice")return(f.presets.find(o=>o[0]===v)||[v,v])[1];if(v==="0"&&f.zero)return"0（"+f.zero+"）";if(f.unit==="$")return"$"+v;return v+(f.unit?" "+f.unit:"")}
+function fmtv(f,v){if(f.kind==="choice")return(f.presets.find(o=>o[0]===v)||[v,v])[1];if(v==="")return"（空）";if(v==="0"&&f.zero)return"0（"+f.zero+"）";if(f.unit==="$")return"$"+v;return v+(f.unit?" "+f.unit:"")}
 // what is typed and not saved yet, by field: kept when the fields are drawn again (another one saved)
 const drafts={};
 async function saveField(body){try{let r=await post("api/settings",body);
@@ -230,7 +233,7 @@ function renderSettings(groups,dropped){
   for(const g of groups){
     const grid=h("div",{class:"fields"});
     for(const f of g.fields){
-      const input=f.kind==="choice"?null:h("input",{value:f.value,inputmode:f.kind==="number"?"decimal":null,"aria-label":f.label});
+      const input=f.kind==="choice"?null:h("input",{value:f.value,inputmode:f.kind==="number"?"decimal":null,class:f.kind==="number"?null:"wide","aria-label":f.label});
       const mark=h("span",{class:"unsaved hide"},"改了还没保存");
       const marked=()=>mark.classList.toggle("hide",!(f.key in drafts));
       if(input){if(f.key in drafts){if(drafts[f.key]===f.value)delete drafts[f.key];else input.value=drafts[f.key]}

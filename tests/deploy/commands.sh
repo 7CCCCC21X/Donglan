@@ -39,7 +39,7 @@ cmd="${cmd//\/tmp\/ruletaker.env/$T/up/ruletaker.env}"; cmd="${cmd//\/run\/rulet
 # machine, its packages, its measurement — is only written down)
 case "$cmd" in
   "sudo bash $T/vm/vm-setup.sh"|"sudo "*=*" bash $T/vm/vm-setup.sh") bash -c "$cmd"; code=$?; [ ! -e "$T/cut" ] || exit 255; exit "$code" ;;
-  "if grep -qs "*|"if grep -q "*|"if test -f "*|"umask 077; cat > $T/up/"*|*"tar xzf - "*|"sudo bash $T/vm/"*|"sudo "*=*" bash $T/vm/"*) exec bash -c "$cmd" ;;
+  "if grep -qs "*|"if grep -q "*|"if test -f "*|*"umask 077; cat > $T/up/"*|*"tar xzf - "*|"sudo bash $T/vm/"*|"sudo "*=*" bash $T/vm/"*) exec bash -c "$cmd" ;;
   "if sudo grep -q "*|*"systemctl "*) bash -c "$cmd"; code=$?; [ ! -e "$T/cut" ] || exit 255; exit "$code" ;;
   *) echo "not run: $cmd" >> "$T/log"; cat > /dev/null ;;
 esac'
@@ -123,6 +123,11 @@ check "... and the one left here is told of" '[[ "$out" == *"shred -u"* && "$out
 vm_scripts old; run rt env "$T/ruletaker.env"
 check "a VM from before: by the name it knows" '[ $code = 0 ] && did "^up ruletaker.env$"'
 rm -f "$T/up/"*; vm_scripts
+# (an earlier run still at work there would not take the file in: it is not sent at all — none left lying in /tmp)
+( flock 9; /usr/bin/sleep 3 ) 9> "$T/run/ruletaker-setup.lock" & holder=$!; /usr/bin/sleep 0.3; run rt env "$T/ruletaker.env"
+check "a settings file is not sent under an update still at work there" \
+  '[ $code != 0 ] && [[ "$out" == *"设置文件没有上传"* ]] && [ -z "$(ls "$T/up")" ] && ! did setup'
+kill "$holder" 2>/dev/null; wait 2>/dev/null
 
 # -- one setting --
 run rt set RULE_API_KEY_2 abcdef1234567890

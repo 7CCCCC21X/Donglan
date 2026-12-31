@@ -740,8 +740,16 @@ fn stock_signal(
             row.insert(k.into(), json!(ms));
         }
     }
-    if !side.is_empty() {
+    // (the rule switched off while the read was out: no record of a signal no settings ask for)
+    if !side.is_empty() && t.settings.mode != "off" && stock.mode != "off" {
         t.stock_record(slug, &b);
+    }
+    // (the window let go while the read was out — a slow one, back after its last moment —: its speed record now, on the
+    // record just made; nothing else writes it any more)
+    let gone = !t.track.get(slug).is_some_and(|x| Rc::ptr_eq(x, w));
+    drop(b);
+    if gone {
+        t.stock_out(slug, w);
     }
     row
 }

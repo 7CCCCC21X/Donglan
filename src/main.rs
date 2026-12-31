@@ -274,13 +274,32 @@ async fn run_service(config: Config, env: Env) -> i32 {
         telegram.send(&format!("⚠️ 控制台保存的这些设置和设置文件冲突，已删掉（改用设置文件的值）：{}", dropped.join("、")));
         warn!("控制台保存的设置和设置文件冲突，已删掉：{}", dropped.join("、"));
     }
-    let _ = running.await;
-    telegram.send("🛑 规则吃单服务停止");
+    let ended = running.await;
+    let (code, word) = ending(&ended);
+    if let Err(e) = &ended {
+        warn!("主循环没有正常结束（{e}）：进程退出，等 systemd 重启");
+        telegram.alarm(&word);
+    } else {
+        telegram.send(&word);
+    }
     telegram.stop();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(8), tg).await;
     let waiter = me.borrow().store.flush_waiter(10.0);
     store::flush_async(waiter).await;
-    0
+    code
+}
+
+/// The service's exit code and its last word once the main loop is over: stopped as asked — or ended by a fault of the
+/// program (a panic), which went out as "服务停止" with exit code 0, as if someone had stopped it.
+fn ending(ended: &Result<(), tokio::task::JoinError>) -> (i32, String) {
+    match ended {
+        Ok(()) => (0, "🛑 规则吃单服务停止".into()),
+        Err(e) => {
+            let how = if e.is_panic() { "出错退出了（程序错误）" } else { "被中断了" };
+            let then = "服务会在几秒内自动重启，重启后按订单日志接着跟没结束的单；原因在日志里（bash deploy/gcp/rt.sh logs）";
+            (1, format!("🚨 规则吃单主循环{how}，不是有人停的。{then}"))
+        }
+    }
 }
 
 fn spread(xs: &[f64]) -> String {

@@ -315,10 +315,22 @@ impl Taker {
         pace * self.track.values().filter(|w| Self::rushing(&w.borrow())).count().max(1) as f64
     }
 
-    /// Whether any rule buys in its windows' course by the settings in force: the index feed keeps its connection only then.
+    /// Whether a rule needs Binance's index by the settings in force: it buys in its windows' course, or chooses by the index.
+    fn by_index(&self, r: &Rule) -> bool {
+        self.live_cents(r) > 0 || ((r.follow || r.momentum) && live_rule(&self.settings, r))
+    }
+
+    /// Whether any rule needs the index by the settings in force: the index feed keeps its connection only then.
     pub fn index_wanted(&self) -> bool {
-        self.settings.mode != "off"
-            && RULES.iter().any(|r| self.live_cents(r) > 0 || ((r.follow || r.momentum) && live_rule(&self.settings, r)))
+        self.settings.mode != "off" && RULES.iter().any(|r| self.by_index(r))
+    }
+
+    /// The rules index_wanted() is true for (the self-check's line of the index is theirs: the same rules, not a list of its own).
+    pub fn index_rules(&self) -> Vec<&'static Rule> {
+        if self.settings.mode == "off" {
+            return vec![];
+        }
+        RULES.iter().filter(|r| self.by_index(r)).collect()
     }
 
     /// Whether a window in (or about to begin) its course needs the index now: the REST read's pace.
@@ -852,13 +864,14 @@ impl Taker {
             return (now - w.probe_ms) as f64 >= every * 1000.0;
         };
         if now < w.look_ms {
-            self.stream.changed.borrow_mut().remove(&mid);
+            self.take_mark(&mid);
+            w.changed = false;
             // (the looks a push of Binance's or a pre-sent order's fate asked for, not run: the next one is not theirs)
             w.indexed = 0;
             w.freed = 0;
             return false;
         }
-        if self.stream.changed.borrow().contains(&mid) {
+        if w.changed || self.stream.changed.borrow().contains(&mid) {
             return true;
         }
         let every = if self.fast {
@@ -1340,7 +1353,7 @@ pub fn on_change(me: &Me, mid: &str) -> bool {
     if windows.is_empty() {
         return false;
     }
-    for (i, (slug, w)) in windows.into_iter().enumerate() {
+    for (slug, w) in windows {
         {
             let Ok(mut b) = w.try_borrow_mut() else { continue };
             if b.busy {
@@ -1348,10 +1361,7 @@ pub fn on_change(me: &Me, mid: &str) -> bool {
                 continue;
             }
         }
-        if i > 0 {
-            // (the change is each window's to see: the look before took the market's mark)
-            me.borrow().stream.changed.borrow_mut().insert(mid.to_string());
-        }
+        // (the change is each window's to see: the look before took the market's mark and passed it on — Taker::take_mark)
         me.borrow_mut().first_ticks += 1;
         if let Some(task) = start_now(look_now(me.clone(), slug, w)) {
             me.borrow_mut().side_tasks.push(task);
@@ -1474,7 +1484,9 @@ pub fn hold_word(hold_s: f64, left: i64) -> String {
 }
 
 /// The index of a card just moved (or the start line of its window was read): the window in its course is looked at as the
-/// index comes. Not ``moved`` — a newer sample of the same prices —: only the windows whose run still has to hold count it.
+/// index comes. Not ``moved`` — a newer sample of the same prices —: only the windows whose run still has to hold are looked
+/// at; a run that has held is carried on to it as a look would have (the same prices say the same) — or it would be a thing
+/// of the past HOLD_GAP_MS after its last look, and the offer that shows then would wait the whole hold over again.
 pub fn on_index(me: &Me, symbol: &str, at_ms: i64, moved: bool) {
     let mids = {
         let Ok(mut t) = me.try_borrow_mut() else { return };
@@ -1487,12 +1499,14 @@ pub fn on_index(me: &Me, symbol: &str, at_ms: i64, moved: bool) {
             return;
         }
         let mut hit: Vec<W> = vec![];
+        let mut carried: Vec<(W, i64)> = vec![];
         let mut late = 0;
         for (slug, w) in &t.track {
             let b = w.borrow();
-            if !moved && (b.streak_from == 0 || still_to_hold(&b, hold_ms) == 0) {
+            if !moved && b.streak_from == 0 {
                 continue;
             }
+            let held = !moved && still_to_hold(&b, hold_ms) == 0;
             let rule = b.rule();
             // (a follow rule's window before its start, in its seconds: its side moves with the index as well)
             let course = t.phase(&b, now) == "live";
@@ -1505,10 +1519,22 @@ pub fn on_index(me: &Me, symbol: &str, at_ms: i64, moved: bool) {
                 continue;
             }
             if at_ms != 0 && now - at_ms > INDEX_FRESH_MS {
-                late += 1;
+                late += u64::from(!held);
+                continue;
+            }
+            if held {
+                carried.push((w.clone(), t.sample_at(rule)));
                 continue;
             }
             hit.push(w.clone());
+        }
+        for (w, at) in carried {
+            // (what hold_left does with a sample of the run's own side: one further off than the gap is left to the next look,
+            // which begins the run again)
+            let mut b = w.borrow_mut();
+            if at - b.streak_seen <= HOLD_GAP_MS {
+                b.streak_seen = b.streak_seen.max(at);
+            }
         }
         t.index_late += late;
         if hit.is_empty() || (t.settings.mode == "on" && !t.block(0.0, None).is_empty()) || t.cooling() > 0.0 {
@@ -1565,6 +1591,7 @@ pub async fn turn(me: &Me) {
             t.stream.changed.borrow_mut().clear();
             for w in t.track.values() {
                 let mut b = w.borrow_mut();
+                b.changed = false;
                 b.indexed = 0;
                 b.freed = 0;
             }
