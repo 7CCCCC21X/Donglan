@@ -744,7 +744,7 @@ pub async fn look(me: &Me, slug: &str, w: &W) -> Res<()> {
         let now = t.now();
         let mut b = w.borrow_mut();
         if !course && now < t.follow_from(&b) {
-            b.word = format!("开场前 {} 秒起才按币安价差看", g(t.settings.follow.from_s));
+            b.word = format!("开场前 {} 秒起才按币安价差看", g(t.settings.follow.from_at(b.start)));
             b.look_ms = now; // (looked at: the next due by the window's pace, not at every turn)
             return Ok(());
         }

@@ -608,11 +608,9 @@ pub fn shut_each_text(settings: &RuleSettings, now_ms: i64) -> Option<String> {
     if settings.shut_each.iter().all(Option::is_none) {
         return None;
     }
-    let to_beijing = 8 - crate::clock::us_eastern_offset(now_ms);
     let parts: Vec<String> = (0..4)
         .map(|slot| {
-            let minutes = (17 * 60 + 15 * slot as i64 + to_beijing * 60).rem_euclid(24 * 60);
-            let label = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+            let label = shut_label(slot, now_ms);
             match settings.shut_each[slot].unwrap_or_else(|| settings.price("gold_shut")) {
                 c if c > 0 => format!("{label} ≤{c}¢"),
                 _ => format!("{label} 开场前不买"),
@@ -620,6 +618,26 @@ pub fn shut_each_text(settings: &RuleSettings, now_ms: i64) -> Option<String> {
         })
         .collect();
     Some(parts.join("、"))
+}
+
+/// Beijing's time of CME's break's quarter hour ``slot`` (0 … 3: New York 17:00 … 17:45) in the season of ``now_ms``: "06:00" …
+/// "06:45" in winter, "05:00" … "05:45" in summer.
+pub fn shut_label(slot: usize, now_ms: i64) -> String {
+    let to_beijing = 8 - crate::clock::us_eastern_offset(now_ms);
+    let minutes = (17 * 60 + 15 * slot as i64 + to_beijing * 60).rem_euclid(24 * 60);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// From when 原油休市 4 档 buys before its windows' start, in words: "开场前 300 秒起" — with a window's own seconds
+/// (Follow::from_each) that are not the others', each window's, Beijing's times in the season of ``now_ms``: "开场前 06:00 930
+/// 秒、06:15 930 秒、06:30 930 秒、06:45 480 秒起".
+pub fn follow_from_text(follow: &crate::config::Follow, now_ms: i64) -> String {
+    let all = follow.from_all();
+    if all.iter().all(|s| *s == all[0]) {
+        return format!("开场前 {} 秒起", g(all[0]));
+    }
+    let parts: Vec<String> = all.iter().enumerate().map(|(slot, s)| format!("{} {} 秒", shut_label(slot, now_ms), g(*s))).collect();
+    format!("开场前 {}起", parts.join("、"))
 }
 
 /// The rule's name as a page shows it beside its (highest) price: with each window's own price where they have one, and whether it

@@ -36,6 +36,11 @@ pub const RULE_DEFAULT_CENTS: [(&str, i64); 9] = [
 pub const SHUT_EACH_KEYS: [&str; 4] =
     ["RULE_GOLD_SHUT_1700_CENTS", "RULE_GOLD_SHUT_1715_CENTS", "RULE_GOLD_SHUT_1730_CENTS", "RULE_GOLD_SHUT_1745_CENTS"];
 
+/// 原油休市 4 档's windows' own seconds before their start from which they buy: New York 17:00, 17:15, 17:30, 17:45 — Beijing
+/// 06:00 … 06:45 in winter, 05:00 … 05:45 in summer. Unset: RULE_OIL_SHUT_FROM_S's.
+pub const FOLLOW_FROM_KEYS: [&str; 4] =
+    ["RULE_OIL_SHUT_1700_FROM_S", "RULE_OIL_SHUT_1715_FROM_S", "RULE_OIL_SHUT_1730_FROM_S", "RULE_OIL_SHUT_1745_FROM_S"];
+
 /// Which of CME's break's quarter hours (New York 17:00 … 17:45) a window starting at ``start_ms`` is: 0 … 3; None for another.
 pub fn shut_slot(start_ms: i64) -> Option<usize> {
     let (_, hour, minute) = clock::et_parts(start_ms);
@@ -269,17 +274,23 @@ impl Default for Presend {
 /// counted, which says more than the premium alone (CLUSDT 2026-05-11 … 12-16, a minute in: 2 basis points or more ahead 84%
 /// right, 96% from 11-02 on, where 2 before the start is 74% / 75%). Rule settings as the others are: the settings file's,
 /// or saved over it by the bot's /set — in force at once.
+///
+/// ``from_each``: a window's own seconds (FOLLOW_FROM_KEYS), None: ``from_s``. The premium says less the earlier it is read,
+/// and not the same of each window (CLUSDT 2026-05-01 … 12-29, 132 evenings, the first minute past 5 basis points deciding;
+/// from 5 / 8 / 15 minutes before: 17:00 74% / 73% / 72% right, 17:15 81% / 77% / 66%, 17:30 75% / 75% / 67%, 17:45 67% / 66% /
+/// 58%) — while the makers' offers are taken by whoever looks first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Follow {
     pub bps: f64,
     pub live_bps: f64,
     pub mid_bps: f64,
     pub from_s: f64,
+    pub from_each: [Option<f64>; 4],
 }
 
 impl Default for Follow {
     fn default() -> Follow {
-        Follow { bps: 5.0, live_bps: 2.0, mid_bps: -1.0, from_s: 300.0 }
+        Follow { bps: 5.0, live_bps: 2.0, mid_bps: -1.0, from_s: 300.0, from_each: [None; 4] }
     }
 }
 
@@ -330,7 +341,22 @@ impl Follow {
         let live_bps = bounded(e, "RULE_OIL_SHUT_LIVE_BPS", 2.0, 0.5, 100.0, false)?;
         let mid_bps = bounded(e, "RULE_OIL_SHUT_MID_BPS", -1.0, -50.0, 50.0, false)?;
         let from_s = bounded(e, "RULE_OIL_SHUT_FROM_S", 300.0, 20.0, FOLLOW_FROM_MAX_S, false)?;
-        Ok(Follow { bps, live_bps, mid_bps, from_s })
+        let mut from_each = [None; 4];
+        for (slot, name) in FOLLOW_FROM_KEYS.iter().enumerate() {
+            if !get(e, name, "").trim().is_empty() {
+                from_each[slot] = Some(bounded(e, name, from_s, 20.0, FOLLOW_FROM_MAX_S, false)?);
+            }
+        }
+        Ok(Follow { bps, live_bps, mid_bps, from_s, from_each })
+    }
+    /// How many seconds before its start the window starting at ``start_ms`` begins to buy: its own (FOLLOW_FROM_KEYS) when
+    /// set, else RULE_OIL_SHUT_FROM_S's.
+    pub fn from_at(&self, start_ms: i64) -> f64 {
+        shut_slot(start_ms).and_then(|slot| self.from_each[slot]).unwrap_or(self.from_s)
+    }
+    /// The four windows' seconds in force (New York 17:00 … 17:45).
+    pub fn from_all(&self) -> [f64; 4] {
+        self.from_each.map(|own| own.unwrap_or(self.from_s))
     }
     /// The threshold in force: in the window's course (``course``) RULE_OIL_SHUT_LIVE_BPS, before it RULE_OIL_SHUT_BPS.
     pub fn bps_at(&self, course: bool) -> f64 {

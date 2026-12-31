@@ -668,7 +668,7 @@ impl Taker {
                         rule.name,
                         rule.spec().symbol,
                         if cents > 0 {
-                            format!("≤{cents}¢（开场前 {} 秒起）", g(f.from_s))
+                            format!("≤{cents}¢（{}）", crate::rules::follow_from_text(f, now))
                         } else {
                             "盘前不买".into()
                         }

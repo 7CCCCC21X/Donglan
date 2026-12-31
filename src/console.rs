@@ -339,6 +339,46 @@ pub fn groups() -> Vec<(&'static str, Vec<Field>)> {
                     "20～3600：开场前这么多秒起按价差买（到开场前 15 秒为止）",
                 ),
                 f(
+                    "RULE_OIL_SHUT_1700_FROM_S",
+                    "休市 4 档·第 1 场（纽约 17:00）：提前多少秒开始",
+                    "number",
+                    json!(["300", "480", "930"]),
+                    "秒",
+                    "",
+                    "20～3600：北京冬令时 06:00（夏令时 05:00）这一场自己提前多少秒开始；空 = 和上面“提前多少秒开始”一样（/reset 设置名 回到空）。越早越容易先抢到卖单，但价差越早看越不准。\
+                     2026 年 5–12 月这一场从前 5 / 8 / 15 分钟看起，方向对 74% / 73% / 72%（按币安指数算）",
+                ),
+                f(
+                    "RULE_OIL_SHUT_1715_FROM_S",
+                    "休市 4 档·第 2 场（纽约 17:15）：提前多少秒开始",
+                    "number",
+                    json!(["300", "480", "930"]),
+                    "秒",
+                    "",
+                    "20～3600：北京冬令时 06:15（夏令时 05:15）这一场自己提前多少秒开始；空 = 和上面一样。\
+                     2026 年 5–12 月这一场从前 5 / 8 / 15 分钟看起，方向对 81% / 77% / 66%（按币安指数算）",
+                ),
+                f(
+                    "RULE_OIL_SHUT_1730_FROM_S",
+                    "休市 4 档·第 3 场（纽约 17:30）：提前多少秒开始",
+                    "number",
+                    json!(["300", "480", "930"]),
+                    "秒",
+                    "",
+                    "20～3600：北京冬令时 06:30（夏令时 05:30）这一场自己提前多少秒开始；空 = 和上面一样。\
+                     2026 年 5–12 月这一场从前 5 / 8 / 15 分钟看起，方向对 75% / 75% / 67%（按币安指数算）",
+                ),
+                f(
+                    "RULE_OIL_SHUT_1745_FROM_S",
+                    "休市 4 档·第 4 场（纽约 17:45）：提前多少秒开始",
+                    "number",
+                    json!(["300", "480", "930"]),
+                    "秒",
+                    "",
+                    "20～3600：北京冬令时 06:45（夏令时 05:45）这一场自己提前多少秒开始；空 = 和上面一样。\
+                     2026 年 5–12 月这一场从前 5 / 8 / 15 分钟看起，方向对 67% / 66% / 58%（按币安指数算）",
+                ),
+                f(
                     "RULE_OIL_0045_CENTS",
                     "纽约 00:45：买跌不高于",
                     "number",
@@ -865,8 +905,16 @@ pub fn loosened(before: (&RuleSettings, f64), after: (&RuleSettings, f64)) -> Ve
                     say(format!("{}{what}的门槛降低：{} → {} 基点", rule.name, g(was), g(now)));
                 }
             }
-            if now.from_s > was.from_s {
-                say(format!("{}提早开始买：开场前 {} → {} 秒", rule.name, g(was.from_s), g(now.from_s)));
+            // (how early each of its four windows begins: one line when all four moved alike, else each window's that begins earlier)
+            let froms: Vec<(f64, f64)> = was.from_all().into_iter().zip(now.from_all()).collect();
+            if froms.iter().all(|p| *p == froms[0]) {
+                if froms[0].1 > froms[0].0 {
+                    say(format!("{}提早开始买：开场前 {} → {} 秒", rule.name, g(froms[0].0), g(froms[0].1)));
+                }
+            } else {
+                for (slot, (was, now)) in froms.iter().enumerate().filter(|(_, (was, now))| now > was) {
+                    say(format!("{}第 {} 场提早开始买：开场前 {} → {} 秒", rule.name, slot + 1, g(*was), g(*now)));
+                }
             }
             if now.mid_bps != was.mid_bps {
                 say(format!("{}的中性点改了（会改变选涨还是选跌）：{} → {} 基点", rule.name, g(was.mid_bps), g(now.mid_bps)));
@@ -1025,6 +1073,9 @@ pub fn current(settings: &RuleSettings, cap: f64) -> IndexMap<String, String> {
     out.insert("RULE_OIL_SHUT_LIVE_BPS".into(), num(f.live_bps));
     out.insert("RULE_OIL_SHUT_MID_BPS".into(), num(f.mid_bps));
     out.insert("RULE_OIL_SHUT_FROM_S".into(), num(f.from_s));
+    for (own, name) in f.from_each.iter().zip(crate::config::FOLLOW_FROM_KEYS) {
+        out.insert(name.to_string(), own.map(num).unwrap_or_default());
+    }
     out.insert("RULE_INDEX_HOLD_S".into(), num(settings.index_hold_s));
     let st = &settings.stock;
     out.insert("RULE_STOCK".into(), st.mode.clone());

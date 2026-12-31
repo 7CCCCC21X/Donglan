@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 mod confirm;
+mod early;
 mod ledger;
 mod missed;
 mod opening;
@@ -2927,7 +2928,7 @@ fn the_review_shows_the_oil_break_rule_s_sides_apart() {
 fn the_oil_break_rule_s_settings_are_checked_and_set_from_the_bot() {
     use crate::config::{Env, Follow, RuleSettings};
     let s = RuleSettings::parse(&Env::new(), None).unwrap();
-    assert_eq!(s.follow, Follow { bps: 5.0, live_bps: 2.0, mid_bps: -1.0, from_s: 300.0 });
+    assert_eq!(s.follow, Follow { bps: 5.0, live_bps: 2.0, mid_bps: -1.0, from_s: 300.0, from_each: [None; 4] });
     assert_eq!(s.live_price("oil_shut"), 0);
     for (k, v, want) in [
         ("RULE_OIL_SHUT_BPS", "0.2", "RULE_OIL_SHUT_BPS 应在 0.5～100 之间，现在是 0.2"),
@@ -2970,7 +2971,7 @@ fn the_oil_break_rule_s_settings_are_checked_and_set_from_the_bot() {
     let (s, _) = crate::console::build(&Env::new(), &saved, "paper").unwrap();
     assert_eq!(
         (s.follow.clone(), s.live_price("oil_shut")),
-        (Follow { bps: 8.0, live_bps: 1.5, mid_bps: 3.5, from_s: 120.0 }, 75)
+        (Follow { bps: 8.0, live_bps: 1.5, mid_bps: 3.5, from_s: 120.0, from_each: [None; 4] }, 75)
     );
     let now = crate::console::current(&s, 0.0);
     for (k, v) in &saved {

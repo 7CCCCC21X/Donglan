@@ -71,9 +71,10 @@ impl Taker {
         if lead > 0 && !rule.follow && !rule.momentum && !rule.stock() && !rule.opening() { w.start - lead } else { 0 }
     }
 
-    /// Where a follow rule's window begins to buy before its start (RULE_OIL_SHUT_FROM_S before it), ms.
+    /// Where a follow rule's window begins to buy before its start (RULE_OIL_SHUT_FROM_S before it, or the window's own seconds:
+    /// config::FOLLOW_FROM_KEYS), ms.
     pub fn follow_from(&self, w: &Win) -> i64 {
-        w.start - (self.settings.follow.from_s * 1000.0).round() as i64
+        w.start - (self.settings.follow.from_at(w.start) * 1000.0).round() as i64
     }
 
     /// Whether window ``w`` is a follow rule's in its seconds before the start (RULE_OIL_SHUT_FROM_S on, its price set).

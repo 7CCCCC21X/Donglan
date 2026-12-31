@@ -239,13 +239,15 @@ fn settings_match_python() {
         }
     }
     let base = env_of(&v["base"]);
-    // (the pre-sent orders' settings, the oil break rule's on Binance's premium, gold's in-play judge and the gold break windows' own
-    // prices are this version's alone on the console: the frozen Python version's base has none)
+    // (the pre-sent orders' settings, the oil break rule's on Binance's premium — its windows' own seconds with them —, gold's
+    // in-play judge and the gold break windows' own prices are this version's alone on the console: the frozen Python version's
+    // base has none)
     let mine: Env = crate::console::current(&RuleSettings::parse(&Env::new(), None).unwrap(), 0.0)
         .into_iter()
         .filter(|(k, _)| {
             !k.starts_with("RULE_PRESEND_")
                 && !k.starts_with("RULE_GOLD_SHUT_17")
+                && !k.starts_with("RULE_OIL_SHUT_17")
                 && !k.starts_with("RULE_GOLD_HEDGE_")
                 && !k.starts_with("RULE_GOLD_START")
                 && k != "RULE_PAPER_RULES"
